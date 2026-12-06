@@ -11,6 +11,7 @@
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed-admin": "npm run db:generate && node --import tsx --env-file-if-exists=.env server/seed-admin.ts",
+    "build:client": "vite build",
     "build:server": "npm run db:generate && tsc -p tsconfig.server.json",
     "build": "npm run build:server && vite build",
     "start": "node --env-file-if-exists=.env dist-server/index.js",

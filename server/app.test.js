@@ -89,6 +89,43 @@ test('registration explains password and international phone requirements', asyn
   })
 })
 
+test('registration accepts an empty optional phone string', async () => {
+  const user = {
+    id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+    email: 'nophone@example.test',
+    firstName: 'Asha',
+    lastName: 'Rao',
+    role: 'PATIENT',
+    whatsappConsent: false,
+  }
+  const prisma = {
+    user: {
+      create: async ({ data }) => {
+        assert.equal(data.phone, undefined)
+        return user
+      },
+    },
+  }
+
+  await withApp(prisma, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: user.email,
+        password: 'a-strong-password-123',
+        firstName: user.firstName,
+        lastName: user.lastName,
+        phone: '',
+        whatsappConsent: false,
+      }),
+    })
+
+    assert.equal(response.status, 201)
+    assert.deepEqual((await response.json()).user, user)
+  })
+})
+
 test('administrator can log in with a case-insensitive username', async () => {
   const password = 'a-strong-admin-password-2026'
   const user = {

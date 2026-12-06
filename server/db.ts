@@ -3,7 +3,7 @@ import { PrismaClient } from './generated/prisma/client.js'
 
 const globalForPrisma = globalThis as typeof globalThis & { clinicPrisma?: PrismaClient }
 
-function configuredDatabaseUrl() {
+function configuredDatabase() {
   const databaseUrl = process.env.DATABASE_URL
 
   if (!databaseUrl) {
@@ -16,15 +16,24 @@ function configuredDatabaseUrl() {
     parsedUrl.hostname = process.env.DATABASE_HOST
   }
 
-  return parsedUrl.toString()
+  const requiresSsl = parsedUrl.hostname.endsWith('.render.com')
+    || parsedUrl.searchParams.get('sslmode') === 'require'
+
+  return {
+    connectionString: parsedUrl.toString(),
+    ssl: requiresSsl ? { rejectUnauthorized: false } : undefined,
+  }
 }
+
+const databaseConfig = configuredDatabase()
 
 export const prisma = globalForPrisma.clinicPrisma ?? new PrismaClient({
   adapter: new PrismaPg({
-    connectionString: configuredDatabaseUrl(),
+    connectionString: databaseConfig.connectionString,
+    ssl: databaseConfig.ssl,
     max: 10,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5000,
+    connectionTimeoutMillis: 10_000,
   }),
 })
 

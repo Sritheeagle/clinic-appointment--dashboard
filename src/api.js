@@ -1,3 +1,5 @@
+const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+
 export class ApiError extends Error {
   constructor(message, status) {
     super(message)
@@ -14,10 +16,11 @@ export async function api(path, options = {}) {
     headers.set('Content-Type', 'application/json')
   }
 
-  const response = await fetch(path, {
+  const targetUrl = path.startsWith('/') ? `${apiBaseUrl}${path}` : path
+  const response = await fetch(targetUrl, {
     ...options,
     headers,
-    credentials: 'same-origin',
+    credentials: apiBaseUrl ? 'include' : 'same-origin',
   })
   const payload = response.status === 204 ? null : await response.json()
 

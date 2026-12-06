@@ -1,7 +1,6 @@
 import { AppointmentStatus, Prisma, type PrismaClient } from './generated/prisma/client.js'
 import { prisma } from './db.js'
 import {
-  formatClinicTime,
   formatDatabaseTime,
   getClinicDateKey,
   getClinicWeekday,

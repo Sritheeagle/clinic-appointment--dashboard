@@ -14,10 +14,13 @@ const staffUserSchema = z.object({
   password: z.string().min(12).max(128),
   firstName: z.string().trim().min(1).max(80),
   lastName: z.string().trim().min(1).max(80),
-  phone: z.string().trim().regex(
-    /^\+[1-9]\d{7,14}$/,
-    'Phone must use international format with a country code.',
-  ).optional(),
+  phone: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().trim().regex(
+      /^\+[1-9]\d{7,14}$/,
+      'Phone must use international format with a country code.',
+    ).optional(),
+  ),
   role: z.enum([UserRole.DOCTOR, UserRole.STAFF]),
   specialtyId: z.string().uuid().optional(),
 })

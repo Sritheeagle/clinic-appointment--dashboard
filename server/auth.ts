@@ -10,10 +10,13 @@ const cookieName = 'clinic_session'
 const sessionLifetimeMs = 8 * 60 * 60 * 1000
 const dummyPasswordHash = bcrypt.hash(randomBytes(32).toString('hex'), 12)
 const roleSchema = z.nativeEnum(UserRole)
-const phoneSchema = z.string().trim().regex(
-  /^\+[1-9]\d{7,14}$/,
-  'Phone must use international format with a country code (for example, +919876543210).',
-).optional()
+const phoneSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z.string().trim().regex(
+    /^\+[1-9]\d{7,14}$/,
+    'Phone must use international format with a country code (for example, +919876543210).',
+  ).optional(),
+)
 const registerSchema = z.object({
   email: z.string().email().max(254).transform((value) => value.trim().toLowerCase()),
   password: z.string()

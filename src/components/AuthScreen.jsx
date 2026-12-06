@@ -26,9 +26,19 @@ function AuthScreen({ onAuthenticated }) {
 
     try {
       const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register'
+      const payload = mode === 'login'
+        ? { email: form.email, password: form.password }
+        : {
+          email: form.email,
+          password: form.password,
+          firstName: form.firstName,
+          lastName: form.lastName,
+          phone: form.phone.trim() || undefined,
+          whatsappConsent: form.whatsappConsent,
+        }
       const data = await api(path, {
         method: 'POST',
-        body: JSON.stringify(form),
+        body: JSON.stringify(payload),
       })
       onAuthenticated(data.user)
     } catch (requestError) {
