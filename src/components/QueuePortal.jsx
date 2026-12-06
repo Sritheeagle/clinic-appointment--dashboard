@@ -1,0 +1,298 @@
+import { useCallback, useEffect, useState } from 'react'
+import { api } from '../api.js'
+
+const refreshIntervalMs = 10_000
+const emptyRecord = {
+  symptoms: '',
+  diagnosis: '',
+  prescriptions: '',
+  notes: '',
+  followUpDate: '',
+}
+
+function formatTime(value, timeZone) {
+  return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone }).format(new Date(value))
+}
+
+function formatDate(value) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value))
+}
+
+function QueuePortal({ user }) {
+  const [queue, setQueue] = useState([])
+  const [doctor, setDoctor] = useState(null)
+  const [timeZone, setTimeZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [refreshedAt, setRefreshedAt] = useState('')
+  const [error, setError] = useState('')
+  const [busyId, setBusyId] = useState('')
+  const [historyByPatientId, setHistoryByPatientId] = useState({})
+  const [historyOpenPatientId, setHistoryOpenPatientId] = useState('')
+  const [historyLoadingId, setHistoryLoadingId] = useState('')
+  const [recordAppointment, setRecordAppointment] = useState(null)
+  const [recordForm, setRecordForm] = useState(emptyRecord)
+  const [recordBusy, setRecordBusy] = useState(false)
+  const [returningPatientAlert, setReturningPatientAlert] = useState('')
+
+  const refresh = useCallback(async () => {
+    const data = await api('/api/queue/today')
+    setQueue(data.queue)
+    setRefreshedAt(data.refreshedAt)
+    setTimeZone(data.timeZone)
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    let timer
+    const loadQueue = async () => {
+      try {
+        await refresh()
+      } catch (requestError) {
+        if (active) setError(requestError.message)
+      }
+
+      if (active) timer = setTimeout(loadQueue, refreshIntervalMs)
+    }
+
+    loadQueue()
+    if (user.role === 'DOCTOR') {
+      api('/api/doctors/me')
+        .then((data) => { if (active) setDoctor(data.doctor) })
+        .catch((requestError) => { if (active) setError(requestError.message) })
+    }
+
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [refresh, user.role])
+
+  async function changeStatus(appointment, status) {
+    setBusyId(appointment.id)
+    setError('')
+    try {
+      await api(`/api/appointments/${appointment.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      })
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function changeAvailability(event) {
+    const isAvailable = event.target.checked
+    try {
+      const data = await api('/api/doctors/me/availability', {
+        method: 'PATCH',
+        body: JSON.stringify({ isAvailable }),
+      })
+      setDoctor((current) => ({ ...current, ...data.doctor }))
+    } catch (requestError) {
+      setError(requestError.message)
+      event.target.checked = !isAvailable
+    }
+  }
+
+  async function toggleHistory(appointment) {
+    const patientId = appointment.patient.id
+
+    if (historyOpenPatientId === patientId) {
+      setHistoryOpenPatientId('')
+      return
+    }
+
+    setHistoryOpenPatientId(patientId)
+    if (Object.hasOwn(historyByPatientId, patientId)) return
+
+    setHistoryLoadingId(patientId)
+    setError('')
+    try {
+      const data = await api(`/api/doctor/patient-history/${patientId}`)
+      setHistoryByPatientId((current) => ({ ...current, [patientId]: data.records }))
+    } catch (requestError) {
+      setError(requestError.message)
+      setHistoryOpenPatientId('')
+    } finally {
+      setHistoryLoadingId('')
+    }
+  }
+
+  async function saveVisitRecord(event) {
+    event.preventDefault()
+    if (!recordAppointment) return
+
+    setRecordBusy(true)
+    setError('')
+    try {
+      const result = await api('/api/doctor/records', {
+        method: 'POST',
+        body: JSON.stringify({
+          appointmentId: recordAppointment.id,
+          ...recordForm,
+          followUpDate: recordForm.followUpDate || null,
+        }),
+      })
+      setHistoryByPatientId((current) => {
+        const updated = { ...current }
+        delete updated[recordAppointment.patient.id]
+        return updated
+      })
+      setRecordAppointment(null)
+      setRecordForm(emptyRecord)
+      setReturningPatientAlert(
+        result.returningPatient
+          ? 'Returning patient: a visit was recorded within the last 7 days.'
+          : '',
+      )
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setRecordBusy(false)
+    }
+  }
+
+  return (
+    <div className="portal-page min-h-screen" id="overview">
+      <header className="portal-heading">
+        <div>
+          <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'STAFF PORTAL'}</p>
+          <h1>Live clinic queue</h1>
+          <p>Queue updates refresh every 10 seconds. Status changes are saved immediately.</p>
+        </div>
+        <div className="queue-heading-actions">
+          {user.role === 'DOCTOR' && (
+            <a className="portal-secondary-button" href="/api/doctor/export">Export records (CSV)</a>
+          )}
+          {doctor && (
+            <label className="availability-toggle">
+              <input type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
+              Available for appointments
+            </label>
+          )}
+        </div>
+      </header>
+
+      {error && <div className="portal-error" role="alert">{error}</div>}
+      {returningPatientAlert && (
+        <div className="portal-success" role="status">{returningPatientAlert}</div>
+      )}
+      <section className="portal-card" id="appointments">
+        <div className="portal-section-heading">
+          <div>
+            <h2>Today&apos;s queue</h2>
+            <p>{queue.length} active appointment{queue.length === 1 ? '' : 's'} · Last updated {refreshedAt ? formatTime(refreshedAt, timeZone) : '—'}</p>
+          </div>
+          <button type="button" className="portal-secondary-button" onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
+            Refresh
+          </button>
+        </div>
+        {queue.length === 0 ? (
+          <p className="portal-empty">There are no active appointments in today&apos;s queue.</p>
+        ) : (
+          <div className="queue-list">
+            {queue.map((appointment) => {
+              const status = appointment.status
+              const canCheckIn = status === 'CONFIRMED'
+              const canStart = status === 'IN_QUEUE' && user.role === 'DOCTOR'
+              const canComplete = status === 'IN_CONSULTATION' && user.role === 'DOCTOR'
+              const canNoShow = ['CONFIRMED', 'IN_QUEUE'].includes(status)
+              const name = `${appointment.patient.firstName} ${appointment.patient.lastName}`
+              const patientHistory = historyByPatientId[appointment.patient.id]
+
+              return (
+                <article className="queue-row" key={appointment.id}>
+                  <div className="token-number">#{appointment.tokenNumber}</div>
+                  <div className="queue-patient">
+                    <strong>{name}</strong>
+                    <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                  </div>
+                  <div className="queue-time">
+                    <strong>{formatTime(appointment.startTime, timeZone)}</strong>
+                    <span>{appointment.waitMinutes === null ? 'Scheduled' : `${appointment.waitMinutes} min estimated wait`}</span>
+                  </div>
+                  <span className={`status-badge status-${status.toLowerCase()}`}>{status.replaceAll('_', ' ')}</span>
+                  <div className="queue-actions">
+                    {user.role === 'DOCTOR' && (
+                      <button
+                        type="button"
+                        className="portal-secondary-button"
+                        aria-expanded={historyOpenPatientId === appointment.patient.id}
+                        disabled={historyLoadingId === appointment.patient.id}
+                        onClick={() => toggleHistory(appointment)}
+                      >
+                        {historyLoadingId === appointment.patient.id
+                          ? 'Loading history…'
+                          : historyOpenPatientId === appointment.patient.id ? 'Hide history' : 'View history'}
+                      </button>
+                    )}
+                    {canCheckIn && <button type="button" className="portal-secondary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'IN_QUEUE')}>Check in</button>}
+                    {canStart && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'IN_CONSULTATION')}>Start visit</button>}
+                    {canComplete && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => { setError(''); setRecordForm(emptyRecord); setRecordAppointment(appointment) }}>Record &amp; complete</button>}
+                    {canNoShow && <button type="button" className="portal-danger-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'NO_SHOW')}>No-show</button>}
+                  </div>
+                  {historyOpenPatientId === appointment.patient.id && (
+                    <div className="queue-row-details">
+                      <h3>Medical history</h3>
+                      {patientHistory?.length ? patientHistory.map((record) => (
+                        <article className="history-record" key={record.id}>
+                          <strong>{formatDate(record.appointment.appointmentDate)} · {record.diagnosis}</strong>
+                          <span>Symptoms: {record.symptoms}</span>
+                          <span>Prescriptions: {record.prescriptions || 'None recorded'}</span>
+                          {record.notes && <span>Notes: {record.notes}</span>}
+                          <span>Follow-up: {record.followUpDate ? formatDate(record.followUpDate) : 'Not scheduled'}</span>
+                          <small>Dr. {record.doctor.user.firstName} {record.doctor.user.lastName}</small>
+                        </article>
+                      )) : (
+                        <p className="portal-empty">
+                          {historyLoadingId === appointment.patient.id ? 'Loading records…' : 'No previous visit records.'}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {recordAppointment?.id === appointment.id && (
+                    <form className="visit-record-form" onSubmit={saveVisitRecord}>
+                      <div>
+                        <h3>Visit record for {name}</h3>
+                        <p>Saving this record will complete the appointment.</p>
+                      </div>
+                      <label>
+                        Symptoms
+                        <textarea required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
+                      </label>
+                      <label>
+                        Diagnosis
+                        <textarea required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
+                      </label>
+                      <label>
+                        Prescriptions / medicines
+                        <textarea maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
+                      </label>
+                      <label>
+                        Notes
+                        <textarea maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
+                      </label>
+                      <label>
+                        Follow-up date
+                        <input type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
+                      </label>
+                      <div className="visit-record-actions">
+                        <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
+                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>{recordBusy ? 'Saving…' : 'Save record & complete'}</button>
+                      </div>
+                    </form>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+export default QueuePortal

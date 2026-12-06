@@ -1,6 +1,13 @@
-function AppointmentCard({ appointment, onStatusChange }) {
+function AppointmentCard({ appointment, onStatusChange, isUpdating }) {
   const { id, patient, initials, color, service, provider, time, duration, status } = appointment
   const isCompleted = status === 'Completed'
+  const providerInitials = provider
+    .replace(/^Dr\.\s*/i, '')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part[0])
+    .join('')
+    .toUpperCase()
 
   return (
     <article className={`appointment-card${isCompleted ? ' appointment-completed' : ''}`}>
@@ -17,7 +24,7 @@ function AppointmentCard({ appointment, onStatusChange }) {
       </div>
       <div className="appointment-provider">
         <span className="provider-label">PROVIDER</span>
-        <span className="provider-name"><span className="provider-avatar">{provider === 'Dr. James Wilson' ? 'JW' : 'SC'}</span>{provider}</span>
+        <span className="provider-name"><span className="provider-avatar">{providerInitials}</span>{provider}</span>
       </div>
       <div className="appointment-status">
         <span className={`status-badge status-${status.toLowerCase()}`}>
@@ -30,7 +37,7 @@ function AppointmentCard({ appointment, onStatusChange }) {
             type="button"
             className={`action-button confirm-button${status === 'Confirmed' ? ' action-current' : ''}`}
             onClick={() => onStatusChange(id, 'Confirmed')}
-            disabled={status === 'Confirmed'}
+            disabled={status === 'Confirmed' || isUpdating}
           >
             {status === 'Confirmed' ? 'Confirmed' : 'Confirm'}
           </button>
@@ -39,7 +46,7 @@ function AppointmentCard({ appointment, onStatusChange }) {
           type="button"
           className={`action-button complete-button${isCompleted ? ' action-current' : ''}`}
           onClick={() => onStatusChange(id, 'Completed')}
-          disabled={isCompleted}
+          disabled={isCompleted || isUpdating}
         >
           {isCompleted ? 'Completed' : 'Complete'}
         </button>

@@ -1,0 +1,287 @@
+import bcrypt from 'bcryptjs'
+import { randomBytes } from 'node:crypto'
+import { Router, type NextFunction, type Request, type Response } from 'express'
+import rateLimit from 'express-rate-limit'
+import jwt from 'jsonwebtoken'
+import { UserRole, type PrismaClient } from './generated/prisma/client.js'
+import { z } from 'zod'
+
+const cookieName = 'clinic_session'
+const sessionLifetimeMs = 8 * 60 * 60 * 1000
+const dummyPasswordHash = bcrypt.hash(randomBytes(32).toString('hex'), 12)
+const roleSchema = z.nativeEnum(UserRole)
+const phoneSchema = z.string().trim().regex(
+  /^\+[1-9]\d{7,14}$/,
+  'Phone must use international format with a country code (for example, +919876543210).',
+).optional()
+const registerSchema = z.object({
+  email: z.string().email().max(254).transform((value) => value.trim().toLowerCase()),
+  password: z.string()
+    .min(12, 'Password must be at least 12 characters.')
+    .max(128, 'Password must be 128 characters or fewer.'),
+  firstName: z.string().trim().min(1).max(80),
+  lastName: z.string().trim().min(1).max(80),
+  phone: phoneSchema,
+  whatsappConsent: z.boolean().default(false),
+})
+const loginSchema = z.object({
+  email: z.string().trim().min(1).max(254).transform((value) => value.toLowerCase()),
+  password: z.string().min(1).max(128),
+})
+const loginEmailSchema = z.string().email()
+
+export type AuthUser = {
+  id: string
+  role: UserRole
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      authUser?: AuthUser
+    }
+  }
+}
+
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET
+
+  if (!secret || Buffer.byteLength(secret) < 32) {
+    throw new Error('JWT_SECRET must contain at least 32 bytes.')
+  }
+
+  return secret
+}
+
+function sessionCookieSecure() {
+  return process.env.COOKIE_SECURE === 'true'
+    || (process.env.COOKIE_SECURE !== 'false' && process.env.NODE_ENV === 'production')
+}
+
+export function setSessionCookie(response: Response, user: AuthUser) {
+  const token = jwt.sign(
+    { role: user.role },
+    getJwtSecret(),
+    {
+      subject: user.id,
+      expiresIn: '8h',
+      issuer: 'clinic-api',
+      audience: 'clinic-web',
+    },
+  )
+
+  response.cookie(cookieName, token, {
+    httpOnly: true,
+    secure: sessionCookieSecure(),
+    sameSite: 'strict',
+    path: '/',
+    maxAge: sessionLifetimeMs,
+  })
+}
+
+export function clearSessionCookie(response: Response) {
+  response.clearCookie(cookieName, {
+    httpOnly: true,
+    secure: sessionCookieSecure(),
+    sameSite: 'strict',
+    path: '/',
+  })
+}
+
+export function authenticate(request: Request, response: Response, next: NextFunction) {
+  const token = request.cookies?.[cookieName]
+
+  if (typeof token !== 'string') {
+    response.status(401).json({ error: 'Authentication required.' })
+    return
+  }
+
+  try {
+    const verified = jwt.verify(token, getJwtSecret(), {
+      issuer: 'clinic-api',
+      audience: 'clinic-web',
+    })
+
+    if (typeof verified === 'string' || typeof verified.sub !== 'string') {
+      response.status(401).json({ error: 'Invalid session.' })
+      return
+    }
+
+    const role = roleSchema.safeParse(verified.role)
+
+    if (!role.success) {
+      response.status(401).json({ error: 'Invalid session.' })
+      return
+    }
+
+    request.authUser = { id: verified.sub, role: role.data }
+    next()
+  } catch {
+    response.status(401).json({ error: 'Invalid or expired session.' })
+  }
+}
+
+export function authorize(...roles: UserRole[]) {
+  return (request: Request, response: Response, next: NextFunction) => {
+    if (!request.authUser) {
+      response.status(401).json({ error: 'Authentication required.' })
+      return
+    }
+
+    if (!roles.includes(request.authUser.role)) {
+      response.status(403).json({ error: 'You do not have permission to perform this action.' })
+      return
+    }
+
+    next()
+  }
+}
+
+export function createAuthRouter(prisma: PrismaClient) {
+  const router = Router()
+  const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+  })
+  const registrationLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+  })
+
+  router.post('/register', registrationLimiter, async (request, response) => {
+    const body = registerSchema.safeParse(request.body)
+
+    if (!body.success) {
+      response.status(400).json({
+        error: body.error.issues.map(({ message }) => message).join(' '),
+        details: body.error.flatten(),
+      })
+      return
+    }
+
+    if (body.data.whatsappConsent && !body.data.phone) {
+      response.status(400).json({ error: 'A phone number is required to consent to WhatsApp notifications.' })
+      return
+    }
+
+    const passwordHash = await bcrypt.hash(body.data.password, 12)
+    const user = await prisma.user.create({
+      data: {
+        email: body.data.email,
+        passwordHash,
+        firstName: body.data.firstName,
+        lastName: body.data.lastName,
+        phone: body.data.phone,
+        whatsappConsent: body.data.whatsappConsent,
+        role: UserRole.PATIENT,
+      },
+      select: { id: true, email: true, firstName: true, lastName: true, role: true, whatsappConsent: true },
+    })
+
+    setSessionCookie(response, user)
+    response.status(201).json({ user })
+  })
+
+  router.post('/login', loginLimiter, async (request, response) => {
+    const body = loginSchema.safeParse(request.body)
+
+    if (!body.success) {
+      response.status(400).json({ error: 'Invalid email/username or password.' })
+      return
+    }
+
+    const email = loginEmailSchema.safeParse(body.data.email)
+    const user = email.success
+      ? await prisma.user.findUnique({ where: { email: email.data } })
+      : await prisma.user.findUnique({ where: { username: body.data.email } })
+    const storedHash = user?.passwordHash ?? await dummyPasswordHash
+    const passwordMatches = await bcrypt.compare(body.data.password, storedHash)
+
+    if (!user || !user.isActive || !passwordMatches) {
+      response.status(401).json({ error: 'Invalid email/username or password.' })
+      return
+    }
+
+    setSessionCookie(response, user)
+    response.json({
+      user: {
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        role: user.role,
+        whatsappConsent: user.whatsappConsent,
+      },
+    })
+  })
+
+  router.post('/logout', (_request, response) => {
+    clearSessionCookie(response)
+    response.status(204).end()
+  })
+
+  router.patch('/whatsapp-consent', authenticate, async (request, response) => {
+    const body = z.object({ consent: z.boolean() }).safeParse(request.body)
+
+    if (!body.success) {
+      response.status(400).json({ error: 'consent must be a boolean.' })
+      return
+    }
+
+    if (body.data.consent) {
+      const currentUser = await prisma.user.findUnique({
+        where: { id: request.authUser!.id },
+        select: { phone: true },
+      })
+
+      if (!currentUser?.phone) {
+        response.status(400).json({ error: 'A phone number is required to consent to WhatsApp notifications.' })
+        return
+      }
+    }
+
+    const user = await prisma.user.update({
+      where: { id: request.authUser!.id },
+      data: { whatsappConsent: body.data.consent },
+      select: { id: true, whatsappConsent: true },
+    })
+
+    response.json({ user })
+  })
+
+  router.get('/me', authenticate, async (request, response) => {
+    const user = await prisma.user.findUnique({
+      where: { id: request.authUser!.id },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        whatsappConsent: true,
+      },
+    })
+
+    if (!user) {
+      clearSessionCookie(response)
+      response.status(401).json({ error: 'Session user no longer exists.' })
+      return
+    }
+
+    response.json({ user })
+  })
+
+  return router
+}
+
+export function requireAuthUser(request: Request) {
+  if (!request.authUser) {
+    throw new Error('Authenticated request is missing its user context.')
+  }
+
+  return request.authUser
+}

@@ -1,0 +1,127 @@
+import { NotificationType } from '../generated/prisma/client.js'
+import { z } from 'zod'
+
+export type WhatsAppPayload = {
+  to: string
+  firstName: string
+  doctorName: string
+  specialty: string
+  appointmentDate: string
+  appointmentTime: string
+  tokenNumber: number
+  estimatedWaitMinutes?: number
+}
+const whatsAppPayloadSchema = z.object({
+  to: z.string().min(1).max(20),
+  firstName: z.string().min(1).max(80),
+  doctorName: z.string().min(1).max(170),
+  specialty: z.string().min(1).max(80),
+  appointmentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  appointmentTime: z.string().regex(/^\d{2}:\d{2}$/),
+  tokenNumber: z.number().int().positive(),
+  estimatedWaitMinutes: z.number().int().nonnegative().optional(),
+})
+
+type MetaConfiguration = {
+  accessToken: string
+  phoneNumberId: string
+  graphApiVersion: string
+  templates: Record<NotificationType, string>
+}
+
+const configurationKeys = [
+  'META_ACCESS_TOKEN',
+  'META_PHONE_NUMBER_ID',
+  'META_GRAPH_API_VERSION',
+  'META_TEMPLATE_BOOKING',
+  'META_TEMPLATE_QUEUE_READY',
+  'META_TEMPLATE_DELAY_ALERT',
+] as const
+
+export function getMetaConfiguration(environment = process.env): MetaConfiguration | null {
+  const values = configurationKeys.map((key) => environment[key]?.trim() ?? '')
+  const configuredCount = values.filter(Boolean).length
+
+  if (configuredCount === 0) {
+    return null
+  }
+
+  if (configuredCount !== configurationKeys.length) {
+    throw new Error(`Configure all Meta WhatsApp settings: ${configurationKeys.join(', ')}.`)
+  }
+
+  return {
+    accessToken: values[0],
+    phoneNumberId: values[1],
+    graphApiVersion: values[2],
+    templates: {
+      [NotificationType.BOOKING_CONFIRMATION]: values[3],
+      [NotificationType.QUEUE_READY]: values[4],
+      [NotificationType.DELAY_ALERT]: values[5],
+    },
+  }
+}
+
+export function parseWhatsAppPayload(value: unknown) {
+  return whatsAppPayloadSchema.parse(value)
+}
+
+function templateParameters(type: NotificationType, payload: WhatsAppPayload) {
+  switch (type) {
+    case NotificationType.BOOKING_CONFIRMATION:
+      return [
+        payload.firstName,
+        payload.doctorName,
+        payload.specialty,
+        payload.appointmentDate,
+        payload.appointmentTime,
+        String(payload.tokenNumber),
+      ]
+    case NotificationType.QUEUE_READY:
+      return [payload.firstName, String(payload.tokenNumber)]
+    case NotificationType.DELAY_ALERT:
+      return [
+        payload.firstName,
+        String(payload.tokenNumber),
+        String(payload.estimatedWaitMinutes ?? 0),
+      ]
+  }
+}
+
+export async function sendWhatsAppTemplate(
+  configuration: MetaConfiguration,
+  type: NotificationType,
+  payload: WhatsAppPayload,
+) {
+  const response = await fetch(
+    `https://graph.facebook.com/${configuration.graphApiVersion}/${configuration.phoneNumberId}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${configuration.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: payload.to,
+        type: 'template',
+        template: {
+          name: configuration.templates[type],
+          language: { code: 'en_US' },
+          components: [{
+            type: 'body',
+            parameters: templateParameters(type, payload).map((text) => ({
+              type: 'text',
+              text,
+            })),
+          }],
+        },
+      }),
+    },
+  )
+
+  if (!response.ok) {
+    throw new Error(`Meta WhatsApp request failed with HTTP ${response.status}.`)
+  }
+}

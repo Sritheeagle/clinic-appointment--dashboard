@@ -1,94 +1,92 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { ApiError, api } from './api.js'
+import { getLandingPathForRole } from './auth-routing.js'
 import Layout from './components/Layout.jsx'
-import Dashboard from './components/Dashboard.jsx'
 import './App.css'
 
-const initialAppointments = [
-  {
-    id: 1,
-    patient: 'Olivia Rhye',
-    initials: 'OR',
-    color: 'lavender',
-    service: 'Dental cleaning',
-    provider: 'Dr. James Wilson',
-    time: '09:00 AM',
-    duration: '30 min',
-    status: 'Confirmed',
-  },
-  {
-    id: 2,
-    patient: 'Phoenix Baker',
-    initials: 'PB',
-    color: 'peach',
-    service: 'Annual check-up',
-    provider: 'Dr. Sophia Chen',
-    time: '09:45 AM',
-    duration: '45 min',
-    status: 'Pending',
-  },
-  {
-    id: 3,
-    patient: 'Lana Steiner',
-    initials: 'LS',
-    color: 'blue',
-    service: 'Dermatology consult',
-    provider: 'Dr. James Wilson',
-    time: '10:30 AM',
-    duration: '30 min',
-    status: 'Pending',
-  },
-  {
-    id: 4,
-    patient: 'Demi Wilkinson',
-    initials: 'DW',
-    color: 'rose',
-    service: 'Follow-up visit',
-    provider: 'Dr. Sophia Chen',
-    time: '11:15 AM',
-    duration: '20 min',
-    status: 'Completed',
-  },
-  {
-    id: 5,
-    patient: 'Candice Wu',
-    initials: 'CW',
-    color: 'mint',
-    service: 'Eye examination',
-    provider: 'Dr. James Wilson',
-    time: '01:00 PM',
-    duration: '40 min',
-    status: 'Confirmed',
-  },
-]
+const AdminPortal = lazy(() => import('./components/AdminPortal.jsx'))
+const AuthScreen = lazy(() => import('./components/AuthScreen.jsx'))
+const PatientPortal = lazy(() => import('./components/PatientPortal.jsx'))
+const QueuePortal = lazy(() => import('./components/QueuePortal.jsx'))
 
-function getInitialAppointments() {
-  const savedAppointments =
-    window.localStorage.getItem('clinic_appointments') ??
-    window.localStorage.getItem('clinic-appointments')
-  return savedAppointments ? JSON.parse(savedAppointments) : initialAppointments
+function LoadingView() {
+  return <div className="auth-loading" role="status">Loading your workspace…</div>
+}
+
+function navigateToRoleHome(authenticatedUser) {
+  const path = getLandingPathForRole(authenticatedUser.role)
+
+  if (window.location.pathname !== path) {
+    window.history.replaceState(null, '', path)
+  }
 }
 
 function App() {
-  const [appointments, setAppointments] = useState(getInitialAppointments)
+  const [user, setUser] = useState(null)
+  const [checkingSession, setCheckingSession] = useState(true)
+  const [sessionError, setSessionError] = useState('')
 
   useEffect(() => {
-    window.localStorage.setItem('clinic_appointments', JSON.stringify(appointments))
-  }, [appointments])
+    let active = true
+    api('/api/auth/me')
+      .then(({ user: sessionUser }) => {
+        if (active) {
+          navigateToRoleHome(sessionUser)
+          setUser(sessionUser)
+        }
+      })
+      .catch((error) => {
+        if (!active) return
+        if (!(error instanceof ApiError) || error.status !== 401) {
+          setSessionError(error.message)
+        }
+      })
+      .finally(() => {
+        if (active) setCheckingSession(false)
+      })
 
-  const updateAppointmentStatus = (id, status) => {
-    setAppointments((currentAppointments) =>
-      currentAppointments.map((appointment) =>
-        appointment.id === id ? { ...appointment, status } : appointment,
-      ),
+    return () => { active = false }
+  }, [])
+
+  async function logout() {
+    try {
+      await api('/api/auth/logout', { method: 'POST' })
+      setUser(null)
+      setSessionError('')
+      window.history.replaceState(null, '', '/')
+    } catch (error) {
+      setSessionError(error.message)
+    }
+  }
+
+  if (checkingSession) {
+    return <main className="auth-page"><div className="auth-loading">Checking your secure session…</div></main>
+  }
+
+  if (!user) {
+    return (
+      <Suspense fallback={<main className="auth-page"><LoadingView /></main>}>
+        {sessionError && <div className="portal-error session-error" role="alert">{sessionError}</div>}
+        <AuthScreen onAuthenticated={(authenticatedUser) => {
+          setSessionError('')
+          navigateToRoleHome(authenticatedUser)
+          setUser(authenticatedUser)
+        }} />
+      </Suspense>
     )
   }
 
+  const portal = {
+    PATIENT: <PatientPortal user={user} onUserUpdate={(updates) => setUser((current) => ({ ...current, ...updates }))} />,
+    DOCTOR: <QueuePortal user={user} />,
+    STAFF: <QueuePortal user={user} />,
+    ADMIN: <AdminPortal />,
+  }[user.role]
+
   return (
-    <Layout>
-      <Dashboard
-        appointments={appointments}
-        onStatusChange={updateAppointmentStatus}
-      />
+    <Layout user={user} onLogout={logout}>
+      {sessionError && <div className="portal-error session-error" role="alert">{sessionError}</div>}
+      <Suspense fallback={<LoadingView />}>{portal}</Suspense>
     </Layout>
   )
 }

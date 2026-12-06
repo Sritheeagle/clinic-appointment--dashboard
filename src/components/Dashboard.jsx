@@ -3,8 +3,19 @@ import AppointmentCard from './AppointmentCard.jsx'
 
 const filters = ['All visits', 'Upcoming', 'Completed']
 
-function Dashboard({ appointments, onStatusChange }) {
+function Dashboard({ appointments, date, error, loading, onRetry, onStatusChange, updatingIds }) {
   const [filter, setFilter] = useState('All visits')
+  const displayDate = new Date(`${date}T12:00:00`)
+  const dateLabel = new Intl.DateTimeFormat('en-US', {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(displayDate).toUpperCase()
+  const shortDate = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+  }).format(displayDate)
   const confirmedCount = appointments.filter((appointment) => appointment.status === 'Confirmed').length
   const completedCount = appointments.filter((appointment) => appointment.status === 'Completed').length
   const upcomingCount = appointments.filter((appointment) => appointment.status !== 'Completed').length
@@ -17,15 +28,16 @@ function Dashboard({ appointments, onStatusChange }) {
 
   return (
     <div className="dashboard" id="overview">
+      {error && <div className="dashboard-error" role="alert">{error}</div>}
       <section className="welcome-row">
         <div>
-          <div className="eyebrow"><span className="eyebrow-dot" /> SUNDAY, DECEMBER 6, 2026</div>
+          <div className="eyebrow"><span className="eyebrow-dot" /> {dateLabel}</div>
           <h1>Good morning, James <span className="wave" role="img" aria-label="wave">✦</span></h1>
           <p className="welcome-copy">Here&apos;s what&apos;s happening at your clinic today.</p>
         </div>
         <button type="button" className="date-picker">
           <span className="date-icon"><span /><span /></span>
-          Today, Dec 6
+          Today, {shortDate}
           <span className="date-caret">⌄</span>
         </button>
       </section>
@@ -37,8 +49,7 @@ function Dashboard({ appointments, onStatusChange }) {
             <span className="stat-icon stat-icon-green"><span className="calendar-small" /></span>
           </div>
           <div className="stat-value">{appointments.length}<span className="stat-unit">visits</span></div>
-          <div className="stat-foot"><span className="trend-up">↗ 12%</span><span>vs. last week</span></div>
-          <div className="stat-sparkline" aria-hidden="true"><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /></div>
+          <div className="stat-foot">Scheduled for {shortDate}</div>
         </article>
         <article className="stat-card">
           <div className="stat-top">
@@ -115,12 +126,22 @@ function Dashboard({ appointments, onStatusChange }) {
               appointment={appointment}
               key={appointment.id}
               onStatusChange={onStatusChange}
+              isUpdating={updatingIds.has(appointment.id)}
             />
-          )) : (
+          )) : loading ? (
+            <div className="empty-state" aria-live="polite">
+              <strong>Loading appointments…</strong>
+            </div>
+          ) : error ? (
+            <div className="empty-state">
+              <strong>Appointments unavailable</strong>
+              <button type="button" className="retry-button" onClick={onRetry}>Try again</button>
+            </div>
+          ) : (
             <div className="empty-state">
               <span className="empty-check">✓</span>
-              <strong>All caught up</strong>
-              <span>No appointments in this list right now.</span>
+              <strong>No appointments scheduled</strong>
+              <span>There are no visits for {shortDate}.</span>
             </div>
           )}
         </div>

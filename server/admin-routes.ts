@@ -1,0 +1,325 @@
+import bcrypt from 'bcryptjs'
+import { AppointmentStatus, UserRole, type PrismaClient } from './generated/prisma/client.js'
+import { Router } from 'express'
+import { z } from 'zod'
+import { authenticate, authorize } from './auth.js'
+import { getClinicDateKey } from './time.js'
+
+const specialtySchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  description: z.string().trim().max(500).optional(),
+})
+const staffUserSchema = z.object({
+  email: z.string().email().max(254).transform((value) => value.trim().toLowerCase()),
+  password: z.string().min(12).max(128),
+  firstName: z.string().trim().min(1).max(80),
+  lastName: z.string().trim().min(1).max(80),
+  phone: z.string().trim().regex(
+    /^\+[1-9]\d{7,14}$/,
+    'Phone must use international format with a country code.',
+  ).optional(),
+  role: z.enum([UserRole.DOCTOR, UserRole.STAFF]),
+  specialtyId: z.string().uuid().optional(),
+})
+const scheduleSchema = z.object({
+  startTime: z.string().regex(/^\d{2}:\d{2}$/).refine(isClockTime),
+  endTime: z.string().regex(/^\d{2}:\d{2}$/).refine(isClockTime),
+  breakStart: z.string().regex(/^\d{2}:\d{2}$/).refine(isClockTime).nullable(),
+  breakEnd: z.string().regex(/^\d{2}:\d{2}$/).refine(isClockTime).nullable(),
+  slotDurationMinutes: z.number().int().min(5).max(120),
+})
+const currentQueueStatuses = [
+  AppointmentStatus.CONFIRMED,
+  AppointmentStatus.IN_QUEUE,
+  AppointmentStatus.IN_CONSULTATION,
+]
+
+function isClockTime(value: string) {
+  const [hour, minute] = value.split(':').map(Number)
+  return hour < 24 && minute < 60
+}
+
+function timeAsDate(value: string) {
+  const [hour, minute] = value.split(':').map(Number)
+
+  if (hour > 23 || minute > 59) {
+    throw new RangeError('Time must be a valid 24-hour time.')
+  }
+
+  return new Date(Date.UTC(1970, 0, 1, hour, minute))
+}
+
+function timeToMinutes(value: string) {
+  const [hour, minute] = value.split(':').map(Number)
+  return hour * 60 + minute
+}
+
+export function createAdminRouter(prisma: PrismaClient) {
+  const router = Router()
+  router.use(authenticate, authorize(UserRole.ADMIN))
+
+  router.get('/specialties', async (_request, response) => {
+    const specialties = await prisma.specialty.findMany({ orderBy: { name: 'asc' } })
+    response.json({ specialties })
+  })
+
+  router.post('/specialties', async (request, response) => {
+    const parsed = specialtySchema.safeParse(request.body)
+
+    if (!parsed.success) {
+      response.status(400).json({ error: 'Invalid specialty details.', details: parsed.error.flatten() })
+      return
+    }
+
+    const specialty = await prisma.specialty.create({ data: parsed.data })
+    response.status(201).json({ specialty })
+  })
+
+  router.patch('/specialties/:id', async (request, response) => {
+    const parsed = specialtySchema.partial().extend({ isActive: z.boolean().optional() }).safeParse(request.body)
+
+    if (!z.string().uuid().safeParse(request.params.id).success || !parsed.success || Object.keys(parsed.data).length === 0) {
+      response.status(400).json({ error: 'Invalid specialty update.' })
+      return
+    }
+
+    const specialty = await prisma.specialty.update({
+      where: { id: request.params.id },
+      data: parsed.data,
+    })
+    response.json({ specialty })
+  })
+
+  router.get('/users', async (request, response) => {
+    const role = request.query.role
+
+    if (role !== undefined && role !== UserRole.DOCTOR && role !== UserRole.STAFF) {
+      response.status(400).json({ error: 'role must be DOCTOR or STAFF.' })
+      return
+    }
+
+    const today = new Date(`${getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')}T00:00:00.000Z`)
+    const [users, queueGroups] = await Promise.all([
+      prisma.user.findMany({
+        where: role ? { role: role as UserRole } : { role: { in: [UserRole.DOCTOR, UserRole.STAFF] } },
+        select: {
+          id: true,
+          email: true,
+          firstName: true,
+          lastName: true,
+          role: true,
+          isActive: true,
+          doctorProfile: {
+            select: {
+              id: true,
+              isAvailable: true,
+              averageConsultationMinutes: true,
+              schedules: true,
+              specialty: { select: { id: true, name: true } },
+            },
+          },
+        },
+        orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
+      }),
+      prisma.appointment.groupBy({
+        by: ['doctorId', 'status'],
+        where: {
+          appointmentDate: today,
+          status: { in: currentQueueStatuses },
+        },
+        _count: { _all: true },
+      }),
+    ])
+    const queueByDoctor = new Map<string, Partial<Record<AppointmentStatus, number>>>()
+
+    for (const group of queueGroups) {
+      const counts = queueByDoctor.get(group.doctorId) ?? {}
+      counts[group.status] = group._count._all
+      queueByDoctor.set(group.doctorId, counts)
+    }
+
+    response.json({
+      users: users.map((user) => {
+        if (!user.doctorProfile) return user
+
+        const counts = queueByDoctor.get(user.doctorProfile.id) ?? {}
+        return {
+          ...user,
+          doctorProfile: {
+            ...user.doctorProfile,
+            currentQueue: {
+              confirmed: counts[AppointmentStatus.CONFIRMED] ?? 0,
+              inQueue: counts[AppointmentStatus.IN_QUEUE] ?? 0,
+              inConsultation: counts[AppointmentStatus.IN_CONSULTATION] ?? 0,
+            },
+          },
+        }
+      }),
+    })
+  })
+
+  router.post('/users', async (request, response) => {
+    const parsed = staffUserSchema.safeParse(request.body)
+
+    if (!parsed.success) {
+      response.status(400).json({ error: 'Invalid staff account details.', details: parsed.error.flatten() })
+      return
+    }
+
+    if (parsed.data.role === UserRole.DOCTOR && !parsed.data.specialtyId) {
+      response.status(400).json({ error: 'specialtyId is required for doctor accounts.' })
+      return
+    }
+
+    if (parsed.data.role === UserRole.DOCTOR && !parsed.data.phone) {
+      response.status(400).json({ error: 'Phone is required for doctor accounts.' })
+      return
+    }
+
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12)
+    const user = await prisma.$transaction(async (transaction) => {
+      const created = await transaction.user.create({
+        data: {
+          email: parsed.data.email,
+          passwordHash,
+          firstName: parsed.data.firstName,
+          lastName: parsed.data.lastName,
+          phone: parsed.data.phone,
+          role: parsed.data.role,
+          doctorProfile: parsed.data.role === UserRole.DOCTOR
+            ? { create: { specialtyId: parsed.data.specialtyId! } }
+            : undefined,
+        },
+        select: {
+          id: true,
+          email: true,
+          firstName: true,
+          lastName: true,
+          role: true,
+          doctorProfile: { select: { id: true, specialtyId: true } },
+        },
+      })
+
+      return created
+    })
+
+    response.status(201).json({ user })
+  })
+
+  router.put('/doctors/:doctorId/schedule/:dayOfWeek', async (request, response) => {
+    const dayOfWeek = Number(request.params.dayOfWeek)
+    const { doctorId } = request.params
+    const parsed = scheduleSchema.safeParse(request.body)
+
+    if (
+      !z.string().uuid().safeParse(doctorId).success
+      || !Number.isInteger(dayOfWeek)
+      || dayOfWeek < 0
+      || dayOfWeek > 6
+      || !parsed.success
+    ) {
+      response.status(400).json({ error: 'Invalid doctor schedule.' })
+      return
+    }
+
+    const { startTime, endTime, breakStart, breakEnd, slotDurationMinutes } = parsed.data
+    const startMinutes = timeToMinutes(startTime)
+    const endMinutes = timeToMinutes(endTime)
+    const breakStartMinutes = breakStart ? timeToMinutes(breakStart) : null
+    const breakEndMinutes = breakEnd ? timeToMinutes(breakEnd) : null
+
+    if (
+      startMinutes >= endMinutes
+      || (breakStartMinutes !== null && breakEndMinutes !== null
+        && (breakStartMinutes < startMinutes || breakEndMinutes > endMinutes || breakStartMinutes >= breakEndMinutes))
+      || ((breakStartMinutes === null) !== (breakEndMinutes === null))
+    ) {
+      response.status(400).json({ error: 'Schedule times and break must form valid ranges within working hours.' })
+      return
+    }
+
+    const schedule = await prisma.doctorSchedule.upsert({
+      where: { doctorId_dayOfWeek: { doctorId, dayOfWeek } },
+      create: {
+        doctorId,
+        dayOfWeek,
+        startTime: timeAsDate(startTime),
+        endTime: timeAsDate(endTime),
+        breakStart: breakStart ? timeAsDate(breakStart) : null,
+        breakEnd: breakEnd ? timeAsDate(breakEnd) : null,
+        slotDurationMinutes,
+      },
+      update: {
+        startTime: timeAsDate(startTime),
+        endTime: timeAsDate(endTime),
+        breakStart: breakStart ? timeAsDate(breakStart) : null,
+        breakEnd: breakEnd ? timeAsDate(breakEnd) : null,
+        slotDurationMinutes,
+      },
+    })
+    response.json({ schedule })
+  })
+
+  router.patch('/doctors/:doctorId/availability', async (request, response) => {
+    const { doctorId } = request.params
+    const parsed = z.object({ isAvailable: z.boolean() }).safeParse(request.body)
+
+    if (!z.string().uuid().safeParse(doctorId).success || !parsed.success) {
+      response.status(400).json({ error: 'Invalid doctor availability update.' })
+      return
+    }
+
+    const doctor = await prisma.doctorProfile.update({
+      where: { id: doctorId },
+      data: { isAvailable: parsed.data.isAvailable },
+      select: { id: true, isAvailable: true },
+    })
+    response.json({ doctor })
+  })
+
+  router.patch('/doctors/:doctorId/average-consultation', async (request, response) => {
+    const { doctorId } = request.params
+    const parsed = z.object({
+      averageConsultationMinutes: z.number().int().min(5).max(240),
+    }).safeParse(request.body)
+
+    if (!z.string().uuid().safeParse(doctorId).success || !parsed.success) {
+      response.status(400).json({ error: 'averageConsultationMinutes must be between 5 and 240.' })
+      return
+    }
+
+    const doctor = await prisma.doctorProfile.update({
+      where: { id: doctorId },
+      data: { averageConsultationMinutes: parsed.data.averageConsultationMinutes },
+      select: { id: true, averageConsultationMinutes: true },
+    })
+    response.json({ doctor })
+  })
+
+  router.get('/analytics', async (_request, response) => {
+    const clinicDate = getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')
+    const today = new Date(`${clinicDate}T00:00:00.000Z`)
+    const [activeSpecialties, availableDoctors, appointmentCounts] = await Promise.all([
+      prisma.specialty.count({ where: { isActive: true } }),
+      prisma.doctorProfile.count({ where: { isAvailable: true, user: { isActive: true } } }),
+      prisma.appointment.groupBy({
+        by: ['status'],
+        where: { appointmentDate: today },
+        _count: { _all: true },
+      }),
+    ])
+
+    response.json({
+      activeSpecialties,
+      availableDoctors,
+      appointmentsToday: Object.fromEntries(
+        Object.values(AppointmentStatus).map((status) => [
+          status,
+          appointmentCounts.find((entry) => entry.status === status)?._count._all ?? 0,
+        ]),
+      ),
+    })
+  })
+
+  return router
+}

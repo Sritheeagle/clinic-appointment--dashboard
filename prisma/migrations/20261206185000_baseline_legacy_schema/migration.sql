@@ -1,0 +1,1 @@
+-- Existing legacy tables are preserved; the next migration creates the clinic platform tables.
