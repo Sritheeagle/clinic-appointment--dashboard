@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api } from '../api.js'
 
-function AuthScreen({ onAuthenticated }) {
+function AuthScreen({ onAuthenticated, onSignInIntent }) {
   const [mode, setMode] = useState('login')
   const [form, setForm] = useState({
     email: '',
@@ -23,6 +23,7 @@ function AuthScreen({ onAuthenticated }) {
     event.preventDefault()
     setError('')
     setBusy(true)
+    onSignInIntent?.(form.email)
 
     try {
       const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register'

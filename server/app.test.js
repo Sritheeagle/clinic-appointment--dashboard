@@ -292,3 +292,92 @@ test('WhatsApp consent cannot be enabled without a phone number', async () => {
     assert.match((await response.json()).error, /phone number is required/i)
   })
 })
+
+test('registration hashes passwords with bcrypt cost factor 10', async () => {
+  const user = {
+    id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+    email: 'fast-hash@example.test',
+    firstName: 'Asha',
+    lastName: 'Rao',
+    role: 'PATIENT',
+    whatsappConsent: false,
+  }
+  let capturedHash = ''
+  const prisma = {
+    user: {
+      create: async ({ data }) => {
+        capturedHash = data.passwordHash
+        return user
+      },
+    },
+  }
+
+  await withApp(prisma, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: user.email,
+        password: 'a-strong-password-123',
+        firstName: user.firstName,
+        lastName: user.lastName,
+      }),
+    })
+
+    assert.equal(response.status, 201)
+    assert.equal(bcrypt.getRounds(capturedHash), 10)
+  })
+})
+
+test('patient appointments endpoint selects only required dashboard fields', async () => {
+  const user = {
+    id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+    email: 'patient-select@example.test',
+    firstName: 'Asha',
+    lastName: 'Rao',
+    role: 'PATIENT',
+    whatsappConsent: false,
+  }
+  let capturedSelect = null
+  const prisma = {
+    user: {
+      create: async () => user,
+    },
+    appointment: {
+      findMany: async ({ select }) => {
+        capturedSelect = select
+        return []
+      },
+    },
+  }
+
+  await withApp(prisma, async (baseUrl) => {
+    const registration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: user.email,
+        password: 'a-strong-password-123',
+        firstName: user.firstName,
+        lastName: user.lastName,
+      }),
+    })
+    const cookie = registration.headers.get('set-cookie').split(';')[0]
+    const response = await fetch(`${baseUrl}/api/appointments`, {
+      headers: { Cookie: cookie },
+    })
+
+    assert.equal(response.status, 200)
+    assert.deepEqual(capturedSelect, {
+      id: true,
+      appointmentDate: true,
+      startTime: true,
+      status: true,
+      tokenNumber: true,
+      estimatedStartTime: true,
+      patient: { select: { id: true } },
+      doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+      specialty: { select: { id: true, name: true } },
+    })
+  })
+})

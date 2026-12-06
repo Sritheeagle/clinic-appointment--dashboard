@@ -179,7 +179,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const passwordHash = await bcrypt.hash(parsed.data.password, 12)
+    const passwordHash = await bcrypt.hash(parsed.data.password, 10)
     const user = await prisma.$transaction(async (transaction) => {
       const created = await transaction.user.create({
         data: {

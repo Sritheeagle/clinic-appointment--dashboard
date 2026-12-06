@@ -2397,3 +2397,33 @@ button {
     display: none;
   }
 }
+
+.portal-skeleton {
+  display: block;
+  border-radius: 10px;
+  background: linear-gradient(90deg, #edf2ee 25%, #e2ebe5 50%, #edf2ee 75%);
+  background-size: 200% 100%;
+  animation: portal-skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+.skeleton-chip {
+  height: 40px;
+  min-width: 112px;
+}
+
+.skeleton-card {
+  height: 116px;
+}
+
+.skeleton-row {
+  height: 70px;
+}
+
+@keyframes portal-skeleton-pulse {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}

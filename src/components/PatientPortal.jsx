@@ -17,6 +17,7 @@ function PatientPortal({ user, onUserUpdate }) {
   const [date, setDate] = useState(today)
   const [specialties, setSpecialties] = useState([])
   const [loadingSpecialties, setLoadingSpecialties] = useState(true)
+  const [loadingAppointments, setLoadingAppointments] = useState(true)
   const [specialtyId, setSpecialtyId] = useState('')
   const [doctors, setDoctors] = useState([])
   const [appointments, setAppointments] = useState([])
@@ -35,14 +36,27 @@ function PatientPortal({ user, onUserUpdate }) {
   }, [])
 
   useEffect(() => {
-    api('/api/specialties')
+    let active = true
+    const specialtiesRequest = api('/api/specialties')
       .then(({ specialties: availableSpecialties }) => {
+        if (!active) return
         setSpecialties(availableSpecialties)
         setSpecialtyId((current) => current || availableSpecialties[0]?.id || '')
       })
-      .catch((requestError) => setError(requestError.message))
-      .finally(() => setLoadingSpecialties(false))
-  }, [])
+      .finally(() => {
+        if (active) setLoadingSpecialties(false)
+      })
+    const appointmentsRequest = refreshAppointments()
+      .finally(() => {
+        if (active) setLoadingAppointments(false)
+      })
+
+    Promise.all([specialtiesRequest, appointmentsRequest]).catch((requestError) => {
+      if (active) setError(requestError.message)
+    })
+
+    return () => { active = false }
+  }, [refreshAppointments])
 
   useEffect(() => {
     if (!specialtyId || !date) {
@@ -72,15 +86,12 @@ function PatientPortal({ user, onUserUpdate }) {
 
   useEffect(() => {
     let active = true
-    const loadAppointments = () => refreshAppointments().catch((requestError) => {
-      if (active) setError(requestError.message)
-    })
-
-    loadAppointments()
     const timer = setInterval(() => {
       if (active) {
         setNow(Date.now())
-        loadAppointments()
+        refreshAppointments().catch((requestError) => {
+          if (active) setError(requestError.message)
+        })
       }
     }, 15_000)
 
@@ -158,7 +169,14 @@ function PatientPortal({ user, onUserUpdate }) {
           <fieldset className="portal-specialty-picker">
             <legend>Specialty</legend>
             <div className="specialty-choice-grid" role="group" aria-label="Choose a specialty">
-              {specialties.map((specialty) => (
+              {loadingSpecialties && specialties.length === 0 ? (
+                <>
+                  <span className="portal-skeleton skeleton-chip" aria-hidden="true" />
+                  <span className="portal-skeleton skeleton-chip" aria-hidden="true" />
+                  <span className="portal-skeleton skeleton-chip" aria-hidden="true" />
+                  <span className="portal-skeleton skeleton-chip" aria-hidden="true" />
+                </>
+              ) : specialties.map((specialty) => (
                 <button
                   type="button"
                   className={`specialty-choice${specialtyId === specialty.id ? ' selected' : ''}`}
@@ -176,8 +194,12 @@ function PatientPortal({ user, onUserUpdate }) {
             <input type="date" min={today} value={date} onChange={(event) => { setSelectedSlot(null); setDate(event.target.value) }} />
           </label>
         </div>
-        {loadingSpecialties && <p className="portal-muted" role="status">Loading clinic services…</p>}
-        {loadingSlots && <p className="portal-muted" aria-live="polite">Checking availability…</p>}
+        {loadingSlots && doctors.length === 0 && (
+          <div className="doctor-slot-grid" role="status" aria-label="Checking availability">
+            <div className="portal-skeleton skeleton-card" aria-hidden="true" />
+            <div className="portal-skeleton skeleton-card" aria-hidden="true" />
+          </div>
+        )}
         {!loadingSpecialties && !loadingSlots && specialtyId && doctors.length === 0 && (
           <p className="portal-empty">No doctors have available schedules for this specialty and date.</p>
         )}
@@ -229,7 +251,12 @@ function PatientPortal({ user, onUserUpdate }) {
             WhatsApp appointment updates
           </label>
         </div>
-        {appointments.length === 0 ? (
+        {loadingAppointments ? (
+          <div className="patient-appointment-list" role="status" aria-label="Loading appointments">
+            <div className="portal-skeleton skeleton-row" aria-hidden="true" />
+            <div className="portal-skeleton skeleton-row" aria-hidden="true" />
+          </div>
+        ) : appointments.length === 0 ? (
           <p className="portal-empty">You don&apos;t have any appointments yet.</p>
         ) : (
           <div className="patient-appointment-list">

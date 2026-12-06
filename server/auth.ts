@@ -7,8 +7,9 @@ import { UserRole, type PrismaClient } from './generated/prisma/client.js'
 import { z } from 'zod'
 
 const cookieName = 'clinic_session'
+const bcryptSaltRounds = 10
 const sessionLifetimeMs = 8 * 60 * 60 * 1000
-const dummyPasswordHash = bcrypt.hash(randomBytes(32).toString('hex'), 12)
+const dummyPasswordHash = bcrypt.hash(randomBytes(32).toString('hex'), bcryptSaltRounds)
 const roleSchema = z.nativeEnum(UserRole)
 const phoneSchema = z.preprocess(
   (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
@@ -171,7 +172,7 @@ export function createAuthRouter(prisma: PrismaClient) {
       return
     }
 
-    const passwordHash = await bcrypt.hash(body.data.password, 12)
+    const passwordHash = await bcrypt.hash(body.data.password, bcryptSaltRounds)
     const user = await prisma.user.create({
       data: {
         email: body.data.email,
@@ -198,15 +199,34 @@ export function createAuthRouter(prisma: PrismaClient) {
     }
 
     const email = loginEmailSchema.safeParse(body.data.email)
+    const loginSelect = {
+      id: true,
+      email: true,
+      passwordHash: true,
+      firstName: true,
+      lastName: true,
+      role: true,
+      whatsappConsent: true,
+      isActive: true,
+    } as const
     const user = email.success
-      ? await prisma.user.findUnique({ where: { email: email.data } })
-      : await prisma.user.findUnique({ where: { username: body.data.email } })
+      ? await prisma.user.findUnique({ where: { email: email.data }, select: loginSelect })
+      : await prisma.user.findUnique({ where: { username: body.data.email }, select: loginSelect })
     const storedHash = user?.passwordHash ?? await dummyPasswordHash
     const passwordMatches = await bcrypt.compare(body.data.password, storedHash)
 
     if (!user || !user.isActive || !passwordMatches) {
       response.status(401).json({ error: 'Invalid email/username or password.' })
       return
+    }
+
+    if (bcrypt.getRounds(user.passwordHash) > bcryptSaltRounds && typeof prisma.user?.update === 'function') {
+      void bcrypt.hash(body.data.password, bcryptSaltRounds)
+        .then((passwordHash) => prisma.user.update({
+          where: { id: user.id },
+          data: { passwordHash },
+        }))
+        .catch(() => undefined)
     }
 
     setSessionCookie(response, user)

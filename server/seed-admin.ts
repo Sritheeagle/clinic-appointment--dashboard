@@ -57,7 +57,7 @@ async function seedInitialAdmin() {
     throw new Error('Set a strong ADMIN_PASSWORD (at least 12 characters) before creating the administrator.')
   }
 
-  const passwordHash = await bcrypt.hash(parsedSetup.data.ADMIN_PASSWORD, 12)
+  const passwordHash = await bcrypt.hash(parsedSetup.data.ADMIN_PASSWORD, 10)
   const user = await prisma.user.upsert({
     where: { email: adminEmail },
     update: { username: parsedUsername.data },

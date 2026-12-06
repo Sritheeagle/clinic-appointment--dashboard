@@ -4,13 +4,29 @@ import { getLandingPathForRole } from './auth-routing.js'
 import Layout from './components/Layout.jsx'
 import './App.css'
 
-const AdminPortal = lazy(() => import('./components/AdminPortal.jsx'))
-const AuthScreen = lazy(() => import('./components/AuthScreen.jsx'))
-const PatientPortal = lazy(() => import('./components/PatientPortal.jsx'))
-const QueuePortal = lazy(() => import('./components/QueuePortal.jsx'))
+const loadAdminPortal = () => import('./components/AdminPortal.jsx')
+const loadAuthScreen = () => import('./components/AuthScreen.jsx')
+const loadPatientPortal = () => import('./components/PatientPortal.jsx')
+const loadQueuePortal = () => import('./components/QueuePortal.jsx')
+
+const AdminPortal = lazy(loadAdminPortal)
+const AuthScreen = lazy(loadAuthScreen)
+const PatientPortal = lazy(loadPatientPortal)
+const QueuePortal = lazy(loadQueuePortal)
+
+function preloadDashboardChunk(role) {
+  if (role === 'ADMIN') return loadAdminPortal()
+  if (role === 'DOCTOR' || role === 'STAFF') return loadQueuePortal()
+  return loadPatientPortal()
+}
 
 function LoadingView() {
-  return <div className="auth-loading" role="status">Loading your workspace…</div>
+  return (
+    <div className="auth-loading" role="status" aria-label="Loading workspace">
+      <div className="portal-skeleton skeleton-chip" />
+      <span>Loading your workspace…</span>
+    </div>
+  )
 }
 
 function navigateToRoleHome(authenticatedUser) {
@@ -28,9 +44,19 @@ function App() {
 
   useEffect(() => {
     let active = true
+    const path = window.location.pathname
+    if (path.startsWith('/admin')) {
+      void loadAdminPortal()
+    } else if (path.startsWith('/doctor') || path.startsWith('/queue')) {
+      void loadQueuePortal()
+    } else if (path.startsWith('/appointments')) {
+      void loadPatientPortal()
+    }
+
     api('/api/auth/me')
       .then(({ user: sessionUser }) => {
         if (active) {
+          void preloadDashboardChunk(sessionUser.role)
           navigateToRoleHome(sessionUser)
           setUser(sessionUser)
         }
@@ -67,11 +93,22 @@ function App() {
     return (
       <Suspense fallback={<main className="auth-page"><LoadingView /></main>}>
         {sessionError && <div className="portal-error session-error" role="alert">{sessionError}</div>}
-        <AuthScreen onAuthenticated={(authenticatedUser) => {
-          setSessionError('')
-          navigateToRoleHome(authenticatedUser)
-          setUser(authenticatedUser)
-        }} />
+        <AuthScreen
+          onSignInIntent={(identifier) => {
+            const normalized = String(identifier || '').trim().toLowerCase()
+            if (normalized.includes('admin')) {
+              void loadAdminPortal()
+            } else {
+              void loadPatientPortal()
+            }
+          }}
+          onAuthenticated={(authenticatedUser) => {
+            setSessionError('')
+            void preloadDashboardChunk(authenticatedUser.role)
+            navigateToRoleHome(authenticatedUser)
+            setUser(authenticatedUser)
+          }}
+        />
       </Suspense>
     )
   }

@@ -301,21 +301,33 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
     const appointments = await prisma.appointment.findMany({
       where,
-      select: {
-        id: true,
-        patientId: true,
-        doctorId: true,
-        specialtyId: true,
-        appointmentDate: true,
-        startTime: true,
-        endTime: true,
-        status: true,
-        tokenNumber: true,
-        estimatedStartTime: true,
-        patient: { select: { id: true, firstName: true, lastName: true } },
-        doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
-        specialty: { select: { id: true, name: true } },
-      },
+      select: user.role === UserRole.PATIENT
+        ? {
+          id: true,
+          appointmentDate: true,
+          startTime: true,
+          status: true,
+          tokenNumber: true,
+          estimatedStartTime: true,
+          patient: { select: { id: true } },
+          doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+          specialty: { select: { id: true, name: true } },
+        }
+        : {
+          id: true,
+          patientId: true,
+          doctorId: true,
+          specialtyId: true,
+          appointmentDate: true,
+          startTime: true,
+          endTime: true,
+          status: true,
+          tokenNumber: true,
+          estimatedStartTime: true,
+          patient: { select: { id: true, firstName: true, lastName: true } },
+          doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+          specialty: { select: { id: true, name: true } },
+        },
       orderBy: [{ appointmentDate: 'asc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
     })
 
