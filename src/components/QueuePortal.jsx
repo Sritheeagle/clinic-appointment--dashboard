@@ -18,10 +18,11 @@ function formatDate(value) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value))
 }
 
-function QueuePortal({ user }) {
+function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [queue, setQueue] = useState([])
   const [doctor, setDoctor] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [queueFilter, setQueueFilter] = useState('all')
   const [timeZone, setTimeZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [refreshedAt, setRefreshedAt] = useState('')
   const [error, setError] = useState('')
@@ -169,12 +170,79 @@ function QueuePortal({ user }) {
     }
   }
 
+  const filteredQueue = queueFilter === 'all'
+    ? queue
+    : queue.filter((appointment) => appointment.status === queueFilter)
+
+  if (view === 'settings') {
+    const weekDays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+    return (
+      <div className="portal-page min-h-screen" id="settings">
+        <header className="portal-heading">
+          <div>
+            <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR SETTINGS' : 'STAFF SETTINGS'}</p>
+            <h1>Workspace settings</h1>
+            <p>Manage availability, view assigned consultation hours, and export visit records.</p>
+          </div>
+          <div className="queue-heading-actions">
+            {onNavigate && (
+              <button
+                type="button"
+                className="portal-secondary-button"
+                onClick={() => onNavigate(user.role === 'DOCTOR' ? '/doctor/dashboard' : '/appointments')}
+              >
+                Back to dashboard
+              </button>
+            )}
+            {user.role === 'DOCTOR' && (
+              <a className="portal-secondary-button" href="/api/doctor/export">Export records (CSV)</a>
+            )}
+          </div>
+        </header>
+
+        {error && <div className="portal-error" role="alert">{error}</div>}
+
+        <section className="portal-card">
+          <div className="portal-section-heading">
+            <div>
+              <h2>{user.firstName} {user.lastName}</h2>
+              <p>{doctor ? `${doctor.specialty.name} · ${doctor.isAvailable ? 'Available' : 'Unavailable'}` : user.email}</p>
+            </div>
+            {doctor && (
+              <label className="availability-toggle">
+                <input type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
+                Available for appointments
+              </label>
+            )}
+          </div>
+          {doctor && (
+            <div className="admin-list">
+              {doctor.schedules.length === 0 ? (
+                <p className="portal-empty">No weekly schedule configured yet. Contact your clinic administrator.</p>
+              ) : doctor.schedules.map((schedule) => (
+                <div className="admin-list-row" key={schedule.dayOfWeek}>
+                  <div>
+                    <strong>{weekDays[schedule.dayOfWeek]}</strong>
+                    <span>
+                      {new Date(schedule.startTime).toISOString().slice(11, 16)}–{new Date(schedule.endTime).toISOString().slice(11, 16)}
+                      {' · '}Slot: {schedule.slotDurationMinutes} min
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    )
+  }
+
   return (
     <div className="portal-page min-h-screen" id="overview">
       <header className="portal-heading">
         <div>
           <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'STAFF PORTAL'}</p>
-          <h1>Live clinic queue</h1>
+          <h1>{view === 'queue' ? 'Active patient queue' : 'Live clinic queue'}</h1>
           <p>Queue updates refresh every 10 seconds. Status changes are saved immediately.</p>
         </div>
         <div className="queue-heading-actions">
@@ -198,22 +266,43 @@ function QueuePortal({ user }) {
         <div className="portal-section-heading">
           <div>
             <h2>Today&apos;s queue</h2>
-            <p>{queue.length} active appointment{queue.length === 1 ? '' : 's'} · Last updated {refreshedAt ? formatTime(refreshedAt, timeZone) : '—'}</p>
+            <p>{filteredQueue.length} active appointment{filteredQueue.length === 1 ? '' : 's'} · Last updated {refreshedAt ? formatTime(refreshedAt, timeZone) : '—'}</p>
           </div>
-          <button type="button" className="portal-secondary-button" onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
-            Refresh
-          </button>
+          <div className="queue-heading-actions">
+            {view === 'queue' && (
+              <div className="history-filter-tabs" role="group" aria-label="Filter queue status">
+                {[
+                  { id: 'all', label: 'All' },
+                  { id: 'CONFIRMED', label: 'Confirmed' },
+                  { id: 'IN_QUEUE', label: 'Waiting' },
+                  { id: 'IN_CONSULTATION', label: 'In consultation' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className={`specialty-choice${queueFilter === tab.id ? ' selected' : ''}`}
+                    onClick={() => setQueueFilter(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button type="button" className="portal-secondary-button" onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
+              Refresh
+            </button>
+          </div>
         </div>
         {loading ? (
           <div className="queue-list" role="status" aria-label="Loading queue">
             <div className="portal-skeleton skeleton-row" aria-hidden="true" />
             <div className="portal-skeleton skeleton-row" aria-hidden="true" />
           </div>
-        ) : queue.length === 0 ? (
+        ) : filteredQueue.length === 0 ? (
           <p className="portal-empty">There are no active appointments in today&apos;s queue.</p>
         ) : (
           <div className="queue-list">
-            {queue.map((appointment) => {
+            {filteredQueue.map((appointment) => {
               const status = appointment.status
               const canCheckIn = status === 'CONFIRMED'
               const canStart = status === 'IN_QUEUE' && user.role === 'DOCTOR'

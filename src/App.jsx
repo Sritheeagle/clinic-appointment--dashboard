@@ -32,8 +32,16 @@ function LoadingView() {
   )
 }
 
+const allowedPathsByRole = {
+  PATIENT: ['/appointments', '/appointments/history', '/appointments/settings', '/dashboard'],
+  ADMIN: ['/admin/dashboard', '/admin/queue', '/admin/team', '/admin/settings'],
+  DOCTOR: ['/doctor/dashboard', '/doctor/queue', '/doctor/settings'],
+  STAFF: ['/appointments', '/queue', '/settings'],
+}
+
 function getAuthenticatedPath(role, currentPath) {
-  if (role === 'PATIENT' && (currentPath === '/appointments/history' || currentPath === '/dashboard')) {
+  const allowed = allowedPathsByRole[role] ?? []
+  if (allowed.includes(currentPath)) {
     return currentPath
   }
   return getLandingPathForRole(role)
@@ -167,7 +175,28 @@ function App() {
     )
   }
 
-  const patientView = currentPath === '/appointments/history' ? 'history' : 'dashboard'
+  const patientView = currentPath === '/appointments/history'
+    ? 'history'
+    : currentPath === '/appointments/settings'
+      ? 'settings'
+      : 'dashboard'
+  const adminView = currentPath === '/admin/queue'
+    ? 'queue'
+    : currentPath === '/admin/team'
+      ? 'team'
+      : currentPath === '/admin/settings'
+        ? 'settings'
+        : 'dashboard'
+  const doctorView = currentPath === '/doctor/queue'
+    ? 'queue'
+    : currentPath === '/doctor/settings'
+      ? 'settings'
+      : 'dashboard'
+  const staffView = currentPath === '/queue'
+    ? 'queue'
+    : currentPath === '/settings'
+      ? 'settings'
+      : 'dashboard'
   const portal = {
     PATIENT: (
       <PatientPortal
@@ -177,9 +206,9 @@ function App() {
         onUserUpdate={(updates) => setUser((current) => ({ ...current, ...updates }))}
       />
     ),
-    DOCTOR: <DoctorDashboard user={user} />,
-    STAFF: <QueuePortal user={user} />,
-    ADMIN: <AdminPortal />,
+    DOCTOR: <DoctorDashboard user={user} view={doctorView} onNavigate={(path) => navigate(path)} />,
+    STAFF: <QueuePortal user={user} view={staffView} onNavigate={(path) => navigate(path)} />,
+    ADMIN: <AdminPortal view={adminView} onNavigate={(path) => navigate(path)} />,
   }[user.role]
 
   return (

@@ -214,6 +214,50 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
   const selectedSpecialty = specialties.find((specialty) => specialty.id === specialtyId)
 
+  if (view === 'settings') {
+    return (
+      <div className="portal-page min-h-screen" id="settings">
+        <header className="portal-heading">
+          <div>
+            <p className="eyebrow">PATIENT SETTINGS</p>
+            <h1>Account &amp; notifications</h1>
+            <p>Manage your notification preferences and profile details.</p>
+          </div>
+          <button
+            type="button"
+            className="portal-secondary-button"
+            onClick={() => onNavigate?.('/appointments')}
+          >
+            Back to dashboard
+          </button>
+        </header>
+
+        {error && <div className="portal-error" role="alert">{error}</div>}
+
+        <section className="portal-card">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Profile &amp; alerts</h2>
+              <p>Signed in as {user.firstName} {user.lastName} ({user.email}).</p>
+            </div>
+          </div>
+          <div className="admin-list">
+            <div className="admin-list-row">
+              <div>
+                <strong>WhatsApp appointment updates</strong>
+                <span>Receive booking confirmations and live queue notifications on WhatsApp.</span>
+              </div>
+              <label className="consent-setting">
+                <input type="checkbox" checked={user.whatsappConsent} onChange={updateConsent} />
+                {user.whatsappConsent ? 'Enabled' : 'Disabled'}
+              </label>
+            </div>
+          </div>
+        </section>
+      </div>
+    )
+  }
+
   if (view === 'history') {
     return (
       <div className="portal-page min-h-screen" id="appointments">

@@ -27,9 +27,10 @@ function scheduleValues(doctor, dayOfWeek) {
   }
 }
 
-function AdminPortal() {
+function AdminPortal({ view = 'dashboard', onNavigate }) {
   const [specialties, setSpecialties] = useState([])
   const [users, setUsers] = useState([])
+  const [queueItems, setQueueItems] = useState([])
   const [analytics, setAnalytics] = useState(emptyAnalytics)
   const [specialtyName, setSpecialtyName] = useState('')
   const [specialtyDescription, setSpecialtyDescription] = useState('')
@@ -69,14 +70,16 @@ function AdminPortal() {
   const refresh = useCallback(async () => {
     setLoading(true)
     try {
-      const [specialtyData, userData, analyticsData] = await Promise.all([
+      const [specialtyData, userData, analyticsData, queueData] = await Promise.all([
         api('/api/admin/specialties'),
         api('/api/admin/users'),
         api('/api/admin/analytics'),
+        api('/api/queue/today'),
       ])
       setSpecialties(specialtyData.specialties)
       setUsers(userData.users)
       setAnalytics(analyticsData)
+      setQueueItems(queueData.queue ?? [])
     } finally {
       setLoading(false)
     }
@@ -299,19 +302,77 @@ function AdminPortal() {
     }
   }
 
+  async function updateQueueStatus(appointment, status) {
+    setError('')
+    setNotice('')
+    setDoctorBusyId(appointment.id)
+    try {
+      await api(`/api/appointments/${appointment.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      })
+      setNotice(`Token #${appointment.tokenNumber} updated to ${status.replaceAll('_', ' ').toLowerCase()}.`)
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setDoctorBusyId('')
+    }
+  }
+
   const appointmentCount = Object.values(analytics.appointmentsToday).reduce((sum, count) => sum, 0)
+  const headingCopy = {
+    dashboard: {
+      eyebrow: 'ADMINISTRATION',
+      title: 'Clinic operations',
+      description: 'Manage specialties, team accounts, schedules, and today\'s activity.',
+    },
+    queue: {
+      eyebrow: 'LIVE QUEUE',
+      title: 'Today\'s clinic queue',
+      description: 'Monitor active appointments and manage patient check-ins across all doctors.',
+    },
+    team: {
+      eyebrow: 'TEAM & SCHEDULES',
+      title: 'Doctors, staff & schedules',
+      description: 'Onboard practitioners, configure weekly hours, and manage doctor status.',
+    },
+    settings: {
+      eyebrow: 'CLINIC SETTINGS',
+      title: 'Departments & configuration',
+      description: 'Manage active clinic specialties and view operational defaults.',
+    },
+  }[view] ?? {
+    eyebrow: 'ADMINISTRATION',
+    title: 'Clinic operations',
+    description: 'Manage specialties, team accounts, schedules, and today\'s activity.',
+  }
+
+  const showSpecialties = view === 'dashboard' || view === 'settings'
+  const showOnboarding = view === 'dashboard' || view === 'team'
+  const showSchedules = view === 'dashboard' || view === 'team'
+  const showTeam = view === 'dashboard' || view === 'team'
+  const showActiveDoctors = view === 'dashboard' || view === 'queue'
+  const showLiveQueue = view === 'queue'
 
   return (
     <div className="portal-page min-h-screen" id="overview">
       <header className="portal-heading">
         <div>
-          <p className="eyebrow">ADMINISTRATION</p>
-          <h1>Clinic operations</h1>
-          <p>Manage specialties, team accounts, schedules, and today&apos;s activity.</p>
+          <p className="eyebrow">{headingCopy.eyebrow}</p>
+          <h1>{headingCopy.title}</h1>
+          <p>{headingCopy.description}</p>
         </div>
-        <button type="button" className="portal-secondary-button" disabled={loading} onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
-          {loading ? 'Refreshing…' : 'Refresh data'}
-        </button>
+        <div className="queue-heading-actions">
+          {view !== 'dashboard' && onNavigate && (
+            <button type="button" className="portal-secondary-button" onClick={() => onNavigate('/admin/dashboard')}>
+              Back to overview
+            </button>
+          )}
+          <button type="button" className="portal-secondary-button" disabled={loading} onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
+            {loading ? 'Refreshing…' : 'Refresh data'}
+          </button>
+        </div>
       </header>
 
       {error && <div className="portal-error" role="alert">{error}</div>}
@@ -335,6 +396,58 @@ function AdminPortal() {
       )}
 
       <div className="admin-grid">
+        {showLiveQueue && (
+          <section className="portal-card" id="admin-live-queue" style={{ gridColumn: '1 / -1' }}>
+            <div className="portal-section-heading">
+              <div>
+                <h2>Active appointments today</h2>
+                <p>{queueItems.length} active appointment{queueItems.length === 1 ? '' : 's'} in today&apos;s queue.</p>
+              </div>
+            </div>
+            {queueItems.length === 0 ? (
+              <p className="portal-empty">No active appointments in today&apos;s queue right now.</p>
+            ) : (
+              <div className="queue-list">
+                {queueItems.map((appointment) => (
+                  <article className="queue-row" key={appointment.id}>
+                    <div className="token-number">#{appointment.tokenNumber}</div>
+                    <div className="queue-patient">
+                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}</strong>
+                      <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                    </div>
+                    <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
+                      {appointment.status.replaceAll('_', ' ')}
+                    </span>
+                    <div className="queue-actions">
+                      {appointment.status === 'CONFIRMED' && (
+                        <button
+                          type="button"
+                          className="portal-secondary-button"
+                          disabled={doctorBusyId === appointment.id}
+                          onClick={() => updateQueueStatus(appointment, 'IN_QUEUE')}
+                        >
+                          Check in
+                        </button>
+                      )}
+                      {['CONFIRMED', 'IN_QUEUE'].includes(appointment.status) && (
+                        <button
+                          type="button"
+                          className="portal-danger-button"
+                          disabled={doctorBusyId === appointment.id}
+                          onClick={() => updateQueueStatus(appointment, 'NO_SHOW')}
+                        >
+                          No-show
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {showSpecialties && (
         <section className="portal-card">
           <div className="portal-section-heading"><div><h2>Specialties</h2><p>Create or deactivate departments.</p></div></div>
           <form className="portal-form" noValidate onSubmit={submitSpecialty}>
@@ -374,7 +487,9 @@ function AdminPortal() {
             {!loading && specialties.length === 0 && <p className="portal-empty">Add the clinic&apos;s first specialty to begin.</p>}
           </div>
         </section>
+        )}
 
+        {showOnboarding && (
         <section className="portal-card">
           <div className="portal-section-heading"><div><h2>Doctor onboarding</h2><p>Create a doctor account and assign a specialty.</p></div></div>
           <form className="portal-form" noValidate onSubmit={submitUser}>
@@ -474,7 +589,9 @@ function AdminPortal() {
             </button>
           </form>
         </section>
+        )}
 
+        {showSchedules && (
         <section className="portal-card">
           <div className="portal-section-heading"><div><h2>Doctor schedules</h2><p>Set weekly work hours, breaks, and slot length.</p></div></div>
           {doctors.length === 0 ? <p className="portal-empty">Create an active doctor account before setting schedules.</p> : (
@@ -532,7 +649,9 @@ function AdminPortal() {
             </form>
           )}
         </section>
+        )}
 
+        {showTeam && (
         <section className="portal-card" id="admin-team">
           <div className="portal-section-heading"><div><h2>Team</h2><p>Manage doctor status, availability, and mapped specialties.</p></div></div>
           <div className="admin-list">
@@ -578,7 +697,9 @@ function AdminPortal() {
             {!loading && users.length === 0 && <p className="portal-empty">No team accounts created yet.</p>}
           </div>
         </section>
+        )}
 
+        {showActiveDoctors && (
         <section className="portal-card" id="admin-doctor-queue">
           <div className="portal-section-heading"><div><h2>Active doctors</h2><p>Specialty and current queue status for today.</p></div></div>
           <div className="admin-list">
@@ -599,6 +720,32 @@ function AdminPortal() {
             {!loading && doctors.length === 0 && <p className="portal-empty">No active doctors are onboarded yet.</p>}
           </div>
         </section>
+        )}
+
+        {view === 'settings' && (
+          <section className="portal-card">
+            <div className="portal-section-heading"><div><h2>Portal settings</h2><p>Quick actions and operational configuration.</p></div></div>
+            <div className="admin-list">
+              <div className="admin-list-row">
+                <div>
+                  <strong>Administrator username</strong>
+                  <span>Sign in with Admin@svt or admin@clinic.com</span>
+                </div>
+              </div>
+              <div className="admin-list-row">
+                <div>
+                  <strong>Active clinic departments</strong>
+                  <span>{analytics.activeSpecialties} active specialt{analytics.activeSpecialties === 1 ? 'y' : 'ies'}</span>
+                </div>
+                {onNavigate && (
+                  <button type="button" className="portal-secondary-button" onClick={() => onNavigate('/admin/team')}>
+                    Manage team
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
       </div>
     </div>
   )

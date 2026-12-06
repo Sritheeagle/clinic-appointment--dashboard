@@ -24,6 +24,51 @@ function Icon({ name }) {
   )
 }
 
+function getNavigationForRole(role) {
+  if (role === 'PATIENT') {
+    return {
+      homePath: '/appointments',
+      settingsPath: '/appointments/settings',
+      items: [
+        { label: 'Dashboard', icon: 'grid', path: '/appointments', matchPaths: ['/appointments', '/dashboard'] },
+        { label: 'Appointments', icon: 'calendar', path: '/appointments/history', matchPaths: ['/appointments/history'] },
+      ],
+    }
+  }
+
+  if (role === 'ADMIN') {
+    return {
+      homePath: '/admin/dashboard',
+      settingsPath: '/admin/settings',
+      items: [
+        { label: 'Dashboard', icon: 'grid', path: '/admin/dashboard', matchPaths: ['/admin/dashboard'] },
+        { label: 'Live queue', icon: 'calendar', path: '/admin/queue', matchPaths: ['/admin/queue'] },
+        { label: 'Team & schedules', icon: 'people', path: '/admin/team', matchPaths: ['/admin/team'] },
+      ],
+    }
+  }
+
+  if (role === 'DOCTOR') {
+    return {
+      homePath: '/doctor/dashboard',
+      settingsPath: '/doctor/settings',
+      items: [
+        { label: 'Dashboard', icon: 'grid', path: '/doctor/dashboard', matchPaths: ['/doctor/dashboard'] },
+        { label: 'Live queue', icon: 'calendar', path: '/doctor/queue', matchPaths: ['/doctor/queue'] },
+      ],
+    }
+  }
+
+  return {
+    homePath: '/appointments',
+    settingsPath: '/settings',
+    items: [
+      { label: 'Dashboard', icon: 'grid', path: '/appointments', matchPaths: ['/appointments'] },
+      { label: 'Live queue', icon: 'calendar', path: '/queue', matchPaths: ['/queue'] },
+    ],
+  }
+}
+
 function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
   const fullName = `${user.firstName} ${user.lastName}`
   const initials = `${user.firstName[0]}${user.lastName[0]}`.toUpperCase()
@@ -33,24 +78,19 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
     STAFF: 'Clinic staff',
     ADMIN: 'Clinic administrator',
   }[user.role]
-  const isPatientHistory = user.role === 'PATIENT' && currentPath === '/appointments/history'
-  const navigation = user.role === 'PATIENT'
-    ? [
-      { label: 'Dashboard', icon: 'grid', href: '/appointments', path: '/appointments', active: !isPatientHistory },
-      { label: 'Appointments', icon: 'calendar', href: '/appointments/history', path: '/appointments/history', active: isPatientHistory },
-    ]
-    : [
-      { label: 'Dashboard', icon: 'grid', href: '#overview', active: true },
-      { label: 'Live queue', icon: 'calendar', href: '#appointments' },
-      ...(user.role === 'ADMIN' ? [{ label: 'Team & schedules', icon: 'people', href: '#admin-team' }] : []),
-    ]
-  const activeNavLabel = navigation.find((item) => item.active)?.label ?? 'Dashboard'
+  const { homePath, settingsPath, items } = getNavigationForRole(user.role)
+  const settingsActive = currentPath === settingsPath
+  const navigation = items.map((item, index) => ({
+    ...item,
+    active: item.matchPaths.includes(currentPath) || (!settingsActive && !items.some((entry) => entry.matchPaths.includes(currentPath)) && index === 0),
+  }))
+  const activeNavLabel = settingsActive
+    ? 'Settings'
+    : (navigation.find((item) => item.active)?.label ?? 'Dashboard')
 
-  function handleNavClick(event, item) {
-    if (item.path && onNavigate) {
-      event.preventDefault()
-      onNavigate(item.path)
-    }
+  function navigateTo(event, path) {
+    event.preventDefault()
+    onNavigate?.(path)
   }
 
   return (
@@ -58,14 +98,9 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
       <aside className="sidebar">
         <a
           className="brand"
-          href={user.role === 'PATIENT' ? '/appointments' : '#overview'}
+          href={homePath}
           aria-label="Carepoint home"
-          onClick={(event) => {
-            if (user.role === 'PATIENT' && onNavigate) {
-              event.preventDefault()
-              onNavigate('/appointments')
-            }
-          }}
+          onClick={(event) => navigateTo(event, homePath)}
         >
           <span className="brand-mark" aria-hidden="true">
             <span />
@@ -79,11 +114,11 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
           {navigation.map((item) => (
             <a
               className={`nav-link${item.active ? ' active' : ''}`}
-              href={item.href}
-              key={item.label}
+              href={item.path}
+              key={item.path}
               aria-label={item.label}
               aria-current={item.active ? 'page' : undefined}
-              onClick={(event) => handleNavClick(event, item)}
+              onClick={(event) => navigateTo(event, item.path)}
             >
               <Icon name={item.icon} />
               <span>{item.label}</span>
@@ -92,18 +127,16 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
         </nav>
 
         <div className="sidebar-bottom">
-          <a className="nav-link" href="#settings" aria-label="Settings">
+          <a
+            className={`nav-link${settingsActive ? ' active' : ''}`}
+            href={settingsPath}
+            aria-label="Settings"
+            aria-current={settingsActive ? 'page' : undefined}
+            onClick={(event) => navigateTo(event, settingsPath)}
+          >
             <Icon name="settings" />
             <span>Settings</span>
           </a>
-          <div className="sidebar-help">
-            <div className="help-orb">?</div>
-            <div>
-              <strong>Need a hand?</strong>
-              <span>Visit our help center</span>
-            </div>
-            <Icon name="chevron" />
-          </div>
           <div className="sidebar-profile">
             <div className="profile-avatar">{initials}</div>
             <div className="profile-copy">
