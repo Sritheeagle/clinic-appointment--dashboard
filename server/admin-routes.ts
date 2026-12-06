@@ -81,7 +81,10 @@ export function createAdminRouter(prisma: PrismaClient) {
   router.use(authenticate, authorize(UserRole.ADMIN))
 
   router.get('/specialties', async (_request, response) => {
-    const specialties = await prisma.specialty.findMany({ orderBy: { name: 'asc' } })
+    const specialties = await prisma.specialty.findMany({
+      select: { id: true, name: true, description: true, isActive: true },
+      orderBy: { name: 'asc' },
+    })
     response.json({ specialties })
   })
 
@@ -327,10 +330,17 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const existing = await prisma.doctorProfile.findUnique({
+    let existing = await prisma.doctorProfile.findUnique({
       where: { id: doctorId },
       select: { id: true, userId: true },
     })
+
+    if (!existing && typeof prisma.doctorProfile.findFirst === 'function') {
+      existing = await prisma.doctorProfile.findFirst({
+        where: { userId: doctorId },
+        select: { id: true, userId: true },
+      })
+    }
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
@@ -360,10 +370,17 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const existing = await prisma.doctorProfile.findUnique({
+    let existing = await prisma.doctorProfile.findUnique({
       where: { id: doctorId },
       select: { id: true, userId: true },
     })
+
+    if (!existing && typeof prisma.doctorProfile.findFirst === 'function') {
+      existing = await prisma.doctorProfile.findFirst({
+        where: { userId: doctorId },
+        select: { id: true, userId: true },
+      })
+    }
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
@@ -371,8 +388,8 @@ export function createAdminRouter(prisma: PrismaClient) {
     }
 
     const [appointmentCount, recordCount] = await Promise.all([
-      prisma.appointment.count({ where: { doctorId } }),
-      prisma.medicalHistory.count({ where: { doctorId } }),
+      prisma.appointment.count({ where: { doctorId: existing.id } }),
+      prisma.medicalHistory.count({ where: { doctorId: existing.id } }),
     ])
 
     if (appointmentCount > 0 || recordCount > 0) {

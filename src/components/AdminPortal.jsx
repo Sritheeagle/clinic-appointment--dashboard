@@ -70,20 +70,25 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   const refresh = useCallback(async () => {
     setLoading(true)
     try {
-      const [specialtyData, userData, analyticsData, queueData] = await Promise.all([
+      const requests = [
         api('/api/admin/specialties'),
         api('/api/admin/users'),
         api('/api/admin/analytics'),
-        api('/api/queue/today'),
-      ])
+      ]
+      if (view === 'queue') {
+        requests.push(api('/api/queue/today'))
+      }
+      const [specialtyData, userData, analyticsData, queueData] = await Promise.all(requests)
       setSpecialties(specialtyData.specialties)
       setUsers(userData.users)
       setAnalytics(analyticsData)
-      setQueueItems(queueData.queue ?? [])
+      if (queueData) {
+        setQueueItems(queueData.queue ?? [])
+      }
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [view])
 
   useEffect(() => {
     refresh().catch((requestError) => setError(requestError.message))

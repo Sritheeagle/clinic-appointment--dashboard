@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { ApiError, api } from './api.js'
+import { ApiError, api, setUnauthorizedHandler } from './api.js'
 import { getLandingPathForRole } from './auth-routing.js'
 import Layout from './components/Layout.jsx'
 import './App.css'
@@ -69,6 +69,14 @@ function App() {
     const path = getAuthenticatedPath(authenticatedUser.role, window.location.pathname)
     navigate(path, { replace: true })
   }
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null)
+      setSessionError('Your session expired or was signed out. Please sign in again.')
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [])
 
   useEffect(() => {
     const onPopState = () => setCurrentPath(window.location.pathname)

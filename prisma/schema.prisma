@@ -56,6 +56,7 @@ model User {
   appointments  Appointment[]  @relation("PatientAppointments")
   medicalHistory MedicalHistory[]
 
+  @@index([role, isActive])
   @@map("clinic_users")
 }
 
@@ -128,6 +129,7 @@ model Appointment {
   @@unique([doctorId, appointmentDate, tokenNumber])
   @@index([doctorId, appointmentDate, status, tokenNumber])
   @@index([patientId, appointmentDate])
+  @@index([patientId, appointmentDate, startTime, tokenNumber])
   @@index([appointmentDate, status])
   @@map("clinic_appointments")
 }

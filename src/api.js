@@ -1,4 +1,9 @@
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+let onUnauthorizedHandler = null
+
+export function setUnauthorizedHandler(handler) {
+  onUnauthorizedHandler = handler
+}
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -25,6 +30,15 @@ export async function api(path, options = {}) {
   const payload = response.status === 204 ? null : await response.json()
 
   if (!response.ok) {
+    if (
+      response.status === 401
+      && onUnauthorizedHandler
+      && !path.startsWith('/api/auth/login')
+      && !path.startsWith('/api/auth/register')
+      && !path.startsWith('/api/auth/me')
+    ) {
+      onUnauthorizedHandler()
+    }
     throw new ApiError(payload?.error ?? `Request failed with status ${response.status}.`, response.status)
   }
 
