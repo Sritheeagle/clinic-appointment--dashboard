@@ -331,7 +331,72 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       orderBy: [{ appointmentDate: 'asc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
     })
 
-    response.json({ appointments, timeZone })
+    if (user.role !== UserRole.PATIENT || appointments.length === 0) {
+      response.json({ appointments, timeZone })
+      return
+    }
+
+    const activeQueueStatuses: AppointmentStatus[] = [
+      AppointmentStatus.CONFIRMED,
+      AppointmentStatus.IN_QUEUE,
+      AppointmentStatus.IN_CONSULTATION,
+    ]
+    const activeEntries = appointments.filter((entry) => activeQueueStatuses.includes(entry.status))
+
+    if (activeEntries.length === 0) {
+      response.json({
+        appointments: appointments.map((entry) => ({ ...entry, servingTokenNumber: null })),
+        timeZone,
+      })
+      return
+    }
+
+    const uniqueDoctorDates = Array.from(
+      new Map(
+        activeEntries.map((entry) => [
+          `${entry.doctor.id}:${entry.appointmentDate.toISOString().slice(0, 10)}`,
+          { doctorId: entry.doctor.id, appointmentDate: entry.appointmentDate },
+        ]),
+      ).values(),
+    )
+
+    const servingRows = await prisma.appointment.findMany({
+      where: {
+        OR: uniqueDoctorDates,
+        status: { in: [AppointmentStatus.IN_CONSULTATION, AppointmentStatus.IN_QUEUE] },
+      },
+      select: {
+        doctorId: true,
+        appointmentDate: true,
+        status: true,
+        tokenNumber: true,
+      },
+      orderBy: [{ tokenNumber: 'asc' }],
+    })
+
+    const servingByDoctorDate = new Map<string, number>()
+
+    for (const row of servingRows) {
+      const key = `${row.doctorId}:${row.appointmentDate.toISOString().slice(0, 10)}`
+      if (row.status === AppointmentStatus.IN_CONSULTATION) {
+        servingByDoctorDate.set(key, row.tokenNumber)
+      } else if (!servingByDoctorDate.has(key)) {
+        servingByDoctorDate.set(key, row.tokenNumber)
+      }
+    }
+
+    response.json({
+      appointments: appointments.map((entry) => {
+        const key = `${entry.doctor.id}:${entry.appointmentDate.toISOString().slice(0, 10)}`
+        return {
+          ...entry,
+          servingTokenNumber: activeQueueStatuses.includes(entry.status)
+            ? (servingByDoctorDate.get(key) ?? null)
+            : null,
+        }
+      }),
+      timeZone,
+    })
   })
 
   router.patch('/appointments/:id/status', authenticate, async (request, response) => {

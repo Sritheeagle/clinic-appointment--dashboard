@@ -21,6 +21,7 @@ function formatDate(value) {
 function QueuePortal({ user }) {
   const [queue, setQueue] = useState([])
   const [doctor, setDoctor] = useState(null)
+  const [loading, setLoading] = useState(true)
   const [timeZone, setTimeZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [refreshedAt, setRefreshedAt] = useState('')
   const [error, setError] = useState('')
@@ -43,22 +44,35 @@ function QueuePortal({ user }) {
   useEffect(() => {
     let active = true
     let timer
-    const loadQueue = async () => {
+
+    const initialRequests = [refresh()]
+    if (user.role === 'DOCTOR') {
+      initialRequests.push(
+        api('/api/doctors/me').then((data) => {
+          if (active) setDoctor(data.doctor)
+        }),
+      )
+    }
+
+    Promise.all(initialRequests)
+      .catch((requestError) => {
+        if (active) setError(requestError.message)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+
+    const pollQueue = async () => {
       try {
         await refresh()
       } catch (requestError) {
         if (active) setError(requestError.message)
       }
 
-      if (active) timer = setTimeout(loadQueue, refreshIntervalMs)
+      if (active) timer = setTimeout(pollQueue, refreshIntervalMs)
     }
 
-    loadQueue()
-    if (user.role === 'DOCTOR') {
-      api('/api/doctors/me')
-        .then((data) => { if (active) setDoctor(data.doctor) })
-        .catch((requestError) => { if (active) setError(requestError.message) })
-    }
+    timer = setTimeout(pollQueue, refreshIntervalMs)
 
     return () => {
       active = false
@@ -190,7 +204,12 @@ function QueuePortal({ user }) {
             Refresh
           </button>
         </div>
-        {queue.length === 0 ? (
+        {loading ? (
+          <div className="queue-list" role="status" aria-label="Loading queue">
+            <div className="portal-skeleton skeleton-row" aria-hidden="true" />
+            <div className="portal-skeleton skeleton-row" aria-hidden="true" />
+          </div>
+        ) : queue.length === 0 ? (
           <p className="portal-empty">There are no active appointments in today&apos;s queue.</p>
         ) : (
           <div className="queue-list">

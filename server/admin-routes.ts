@@ -57,6 +57,25 @@ function timeToMinutes(value: string) {
   return hour * 60 + minute
 }
 
+async function getDoctorAvailabilityStats(prisma: PrismaClient) {
+  const [totalDoctors, activeDoctors, availableDoctors] = await Promise.all([
+    prisma.doctorProfile.count(),
+    prisma.doctorProfile.count({
+      where: { user: { isActive: true }, specialty: { isActive: true } },
+    }),
+    prisma.doctorProfile.count({
+      where: { isAvailable: true, user: { isActive: true }, specialty: { isActive: true } },
+    }),
+  ])
+
+  return {
+    activeDoctors,
+    inactiveDoctors: Math.max(0, totalDoctors - activeDoctors),
+    availableDoctors,
+    totalDoctors,
+  }
+}
+
 export function createAdminRouter(prisma: PrismaClient) {
   const router = Router()
   router.use(authenticate, authorize(UserRole.ADMIN))
@@ -299,12 +318,85 @@ export function createAdminRouter(prisma: PrismaClient) {
     response.json({ doctor })
   })
 
+  router.patch('/doctors/:doctorId/status', async (request, response) => {
+    const { doctorId } = request.params
+    const parsed = z.object({ isActive: z.boolean() }).safeParse(request.body)
+
+    if (!z.string().uuid().safeParse(doctorId).success || !parsed.success) {
+      response.status(400).json({ error: 'Invalid doctor status update.' })
+      return
+    }
+
+    const existing = await prisma.doctorProfile.findUnique({
+      where: { id: doctorId },
+      select: { id: true, userId: true },
+    })
+
+    if (!existing) {
+      response.status(404).json({ error: 'Doctor not found.' })
+      return
+    }
+
+    const updatedUser = await prisma.user.update({
+      where: { id: existing.userId },
+      data: { isActive: parsed.data.isActive },
+      select: { id: true, isActive: true },
+    })
+
+    response.status(200).json({
+      doctor: {
+        id: existing.id,
+        userId: updatedUser.id,
+        isActive: updatedUser.isActive,
+      },
+    })
+  })
+
+  router.delete('/doctors/:doctorId', async (request, response) => {
+    const { doctorId } = request.params
+
+    if (!z.string().uuid().safeParse(doctorId).success) {
+      response.status(400).json({ error: 'Invalid doctor id.' })
+      return
+    }
+
+    const existing = await prisma.doctorProfile.findUnique({
+      where: { id: doctorId },
+      select: { id: true, userId: true },
+    })
+
+    if (!existing) {
+      response.status(404).json({ error: 'Doctor not found.' })
+      return
+    }
+
+    const [appointmentCount, recordCount] = await Promise.all([
+      prisma.appointment.count({ where: { doctorId } }),
+      prisma.medicalHistory.count({ where: { doctorId } }),
+    ])
+
+    if (appointmentCount > 0 || recordCount > 0) {
+      response.status(409).json({
+        error: 'Cannot delete a doctor with existing appointments or medical records. Deactivate the doctor instead.',
+      })
+      return
+    }
+
+    await prisma.user.delete({ where: { id: existing.userId } })
+    response.status(200).json({ deleted: true, id: existing.id })
+  })
+
+  router.get('/doctors/stats', async (_request, response) => {
+    const stats = await getDoctorAvailabilityStats(prisma)
+    response.json(stats)
+  })
+
   router.get('/analytics', async (_request, response) => {
     const clinicDate = getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')
     const today = new Date(`${clinicDate}T00:00:00.000Z`)
-    const [activeSpecialties, availableDoctors, appointmentCounts] = await Promise.all([
+    const [activeSpecialties, doctorStats, appointmentCounts] = await Promise.all([
       prisma.specialty.count({ where: { isActive: true } }),
-      prisma.doctorProfile.count({ where: { isAvailable: true, user: { isActive: true } } }),
+      getDoctorAvailabilityStats(prisma),
       prisma.appointment.groupBy({
         by: ['status'],
         where: { appointmentDate: today },
@@ -314,7 +406,7 @@ export function createAdminRouter(prisma: PrismaClient) {
 
     response.json({
       activeSpecialties,
-      availableDoctors,
+      ...doctorStats,
       appointmentsToday: Object.fromEntries(
         Object.values(AppointmentStatus).map((status) => [
           status,

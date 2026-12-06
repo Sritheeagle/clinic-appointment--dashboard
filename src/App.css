@@ -2427,3 +2427,123 @@ button {
     background-position: -200% 0;
   }
 }
+
+.auth-portal-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  background: #f1f5f2;
+  border: 1px solid #e1e9e3;
+}
+
+.auth-portal-tab {
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #54665d;
+  background: transparent;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.auth-portal-tab.active {
+  background: #fff;
+  color: #17684f;
+  box-shadow: 0 1px 3px rgba(16, 40, 30, 0.08);
+}
+
+.auth-footer-links {
+  display: grid;
+  gap: 6px;
+}
+
+.auth-switch a {
+  color: #17684f;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.field-error {
+  color: #b42318;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.admin-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.token-tracker-card {
+  border: 1px solid #cfe6d8;
+  background: linear-gradient(180deg, #f8fcfa 0%, #ffffff 100%);
+}
+
+.token-tracker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.token-stat-box {
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #e4ede7;
+}
+
+.token-stat-box span {
+  font-size: 12px;
+  color: #63736b;
+  font-weight: 600;
+}
+
+.token-stat-box strong {
+  font-size: 24px;
+  color: #16362c;
+  letter-spacing: -0.5px;
+}
+
+.token-stat-box small {
+  font-size: 12px;
+  color: #5a6c63;
+}
+
+.countdown-readout {
+  font-variant-numeric: tabular-nums;
+}
+
+.token-progress-track {
+  margin-top: 14px;
+  height: 8px;
+  border-radius: 999px;
+  background: #e6efe9;
+  overflow: hidden;
+}
+
+.token-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #1b7259;
+  transition: width 350ms ease;
+}
+
+.history-filter-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 780px) {
+  .token-tracker-grid {
+    grid-template-columns: 1fr;
+  }
+}

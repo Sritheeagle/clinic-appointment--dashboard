@@ -24,7 +24,7 @@ function Icon({ name }) {
   )
 }
 
-function Layout({ user, onLogout, children }) {
+function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
   const fullName = `${user.firstName} ${user.lastName}`
   const initials = `${user.firstName[0]}${user.lastName[0]}`.toUpperCase()
   const roleLabel = {
@@ -33,16 +33,40 @@ function Layout({ user, onLogout, children }) {
     STAFF: 'Clinic staff',
     ADMIN: 'Clinic administrator',
   }[user.role]
-  const navigation = [
-    { label: 'Dashboard', icon: 'grid', href: '#overview', active: true },
-    { label: user.role === 'PATIENT' ? 'Appointments' : 'Live queue', icon: 'calendar', href: '#appointments' },
-    ...(user.role === 'ADMIN' ? [{ label: 'Team & schedules', icon: 'people', href: '#admin-team' }] : []),
-  ]
+  const isPatientHistory = user.role === 'PATIENT' && currentPath === '/appointments/history'
+  const navigation = user.role === 'PATIENT'
+    ? [
+      { label: 'Dashboard', icon: 'grid', href: '/appointments', path: '/appointments', active: !isPatientHistory },
+      { label: 'Appointments', icon: 'calendar', href: '/appointments/history', path: '/appointments/history', active: isPatientHistory },
+    ]
+    : [
+      { label: 'Dashboard', icon: 'grid', href: '#overview', active: true },
+      { label: 'Live queue', icon: 'calendar', href: '#appointments' },
+      ...(user.role === 'ADMIN' ? [{ label: 'Team & schedules', icon: 'people', href: '#admin-team' }] : []),
+    ]
+  const activeNavLabel = navigation.find((item) => item.active)?.label ?? 'Dashboard'
+
+  function handleNavClick(event, item) {
+    if (item.path && onNavigate) {
+      event.preventDefault()
+      onNavigate(item.path)
+    }
+  }
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a className="brand" href="#overview" aria-label="Carepoint home">
+        <a
+          className="brand"
+          href={user.role === 'PATIENT' ? '/appointments' : '#overview'}
+          aria-label="Carepoint home"
+          onClick={(event) => {
+            if (user.role === 'PATIENT' && onNavigate) {
+              event.preventDefault()
+              onNavigate('/appointments')
+            }
+          }}
+        >
           <span className="brand-mark" aria-hidden="true">
             <span />
             <span />
@@ -59,6 +83,7 @@ function Layout({ user, onLogout, children }) {
               key={item.label}
               aria-label={item.label}
               aria-current={item.active ? 'page' : undefined}
+              onClick={(event) => handleNavClick(event, item)}
             >
               <Icon name={item.icon} />
               <span>{item.label}</span>
@@ -91,7 +116,7 @@ function Layout({ user, onLogout, children }) {
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb"><span>Workspace</span><Icon name="chevron" /><strong>Dashboard</strong></div>
+          <div className="breadcrumb"><span>Workspace</span><Icon name="chevron" /><strong>{activeNavLabel}</strong></div>
           <div className="topbar-actions">
             <div className="topbar-user">
               <div className="profile-avatar">{initials}</div>

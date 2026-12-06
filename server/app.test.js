@@ -381,3 +381,66 @@ test('patient appointments endpoint selects only required dashboard fields', asy
     })
   })
 })
+
+test('patient appointments endpoint includes servingTokenNumber for active bookings', async () => {
+  const user = {
+    id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+    email: 'patient-tracker@example.test',
+    firstName: 'Asha',
+    lastName: 'Rao',
+    role: 'PATIENT',
+    whatsappConsent: false,
+  }
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const appointmentDate = new Date('2026-12-07T00:00:00.000Z')
+  let callIndex = 0
+  const prisma = {
+    user: {
+      create: async () => user,
+    },
+    appointment: {
+      findMany: async () => {
+        callIndex += 1
+        if (callIndex === 1) {
+          return [{
+            id: '11111111-1111-4111-8111-111111111111',
+            appointmentDate,
+            startTime: new Date('2026-12-07T04:30:00.000Z'),
+            status: 'IN_QUEUE',
+            tokenNumber: 5,
+            estimatedStartTime: new Date('2026-12-07T04:45:00.000Z'),
+            patient: { id: user.id },
+            doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
+            specialty: { id: '00000000-0000-4000-8000-000000000001', name: 'Ophthalmology' },
+          }]
+        }
+        return [
+          { doctorId, appointmentDate, status: 'IN_QUEUE', tokenNumber: 4 },
+          { doctorId, appointmentDate, status: 'IN_CONSULTATION', tokenNumber: 3 },
+        ]
+      },
+    },
+  }
+
+  await withApp(prisma, async (baseUrl) => {
+    const registration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: user.email,
+        password: 'a-strong-password-123',
+        firstName: user.firstName,
+        lastName: user.lastName,
+      }),
+    })
+    const cookie = registration.headers.get('set-cookie').split(';')[0]
+    const response = await fetch(`${baseUrl}/api/appointments`, {
+      headers: { Cookie: cookie },
+    })
+    const payload = await response.json()
+
+    assert.equal(response.status, 200)
+    assert.equal(payload.appointments[0].tokenNumber, 5)
+    assert.equal(payload.appointments[0].servingTokenNumber, 3)
+  })
+})

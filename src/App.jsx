@@ -6,17 +6,20 @@ import './App.css'
 
 const loadAdminPortal = () => import('./components/AdminPortal.jsx')
 const loadAuthScreen = () => import('./components/AuthScreen.jsx')
+const loadDoctorDashboard = () => import('./components/DoctorDashboard.jsx')
 const loadPatientPortal = () => import('./components/PatientPortal.jsx')
 const loadQueuePortal = () => import('./components/QueuePortal.jsx')
 
 const AdminPortal = lazy(loadAdminPortal)
 const AuthScreen = lazy(loadAuthScreen)
+const DoctorDashboard = lazy(loadDoctorDashboard)
 const PatientPortal = lazy(loadPatientPortal)
 const QueuePortal = lazy(loadQueuePortal)
 
 function preloadDashboardChunk(role) {
   if (role === 'ADMIN') return loadAdminPortal()
-  if (role === 'DOCTOR' || role === 'STAFF') return loadQueuePortal()
+  if (role === 'DOCTOR') return loadDoctorDashboard()
+  if (role === 'STAFF') return loadQueuePortal()
   return loadPatientPortal()
 }
 
@@ -24,32 +27,57 @@ function LoadingView() {
   return (
     <div className="auth-loading" role="status" aria-label="Loading workspace">
       <div className="portal-skeleton skeleton-chip" />
-      <span>Loading your workspace…</span>
+      <div className="portal-skeleton skeleton-card" />
     </div>
   )
 }
 
-function navigateToRoleHome(authenticatedUser) {
-  const path = getLandingPathForRole(authenticatedUser.role)
-
-  if (window.location.pathname !== path) {
-    window.history.replaceState(null, '', path)
+function getAuthenticatedPath(role, currentPath) {
+  if (role === 'PATIENT' && (currentPath === '/appointments/history' || currentPath === '/dashboard')) {
+    return currentPath
   }
+  return getLandingPathForRole(role)
 }
 
 function App() {
   const [user, setUser] = useState(null)
+  const [currentPath, setCurrentPath] = useState(() => window.location.pathname)
   const [checkingSession, setCheckingSession] = useState(true)
   const [sessionError, setSessionError] = useState('')
+
+  function navigate(path, { replace = false } = {}) {
+    if (window.location.pathname !== path) {
+      if (replace) {
+        window.history.replaceState(null, '', path)
+      } else {
+        window.history.pushState(null, '', path)
+      }
+    }
+    setCurrentPath(path)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  function navigateToRoleHome(authenticatedUser) {
+    const path = getAuthenticatedPath(authenticatedUser.role, window.location.pathname)
+    navigate(path, { replace: true })
+  }
+
+  useEffect(() => {
+    const onPopState = () => setCurrentPath(window.location.pathname)
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
 
   useEffect(() => {
     let active = true
     const path = window.location.pathname
     if (path.startsWith('/admin')) {
       void loadAdminPortal()
-    } else if (path.startsWith('/doctor') || path.startsWith('/queue')) {
+    } else if (path.startsWith('/doctor')) {
+      void loadDoctorDashboard()
+    } else if (path.startsWith('/queue')) {
       void loadQueuePortal()
-    } else if (path.startsWith('/appointments')) {
+    } else if (path.startsWith('/appointments') || path === '/dashboard') {
       void loadPatientPortal()
     }
 
@@ -57,7 +85,11 @@ function App() {
       .then(({ user: sessionUser }) => {
         if (active) {
           void preloadDashboardChunk(sessionUser.role)
-          navigateToRoleHome(sessionUser)
+          const targetPath = getAuthenticatedPath(sessionUser.role, window.location.pathname)
+          if (window.location.pathname !== targetPath) {
+            window.history.replaceState(null, '', targetPath)
+          }
+          setCurrentPath(targetPath)
           setUser(sessionUser)
         }
       })
@@ -79,24 +111,46 @@ function App() {
       await api('/api/auth/logout', { method: 'POST' })
       setUser(null)
       setSessionError('')
-      window.history.replaceState(null, '', '/')
+      navigate('/', { replace: true })
     } catch (error) {
       setSessionError(error.message)
     }
   }
 
   if (checkingSession) {
-    return <main className="auth-page"><div className="auth-loading">Checking your secure session…</div></main>
+    return <main className="auth-page"><LoadingView /></main>
   }
 
   if (!user) {
+    const initialPortal = currentPath === '/doctor/login' || currentPath === '/doctor/dashboard'
+      ? 'doctor'
+      : 'patient'
+
     return (
       <Suspense fallback={<main className="auth-page"><LoadingView /></main>}>
         {sessionError && <div className="portal-error session-error" role="alert">{sessionError}</div>}
         <AuthScreen
-          onSignInIntent={(identifier) => {
+          initialPortal={initialPortal}
+          onPortalSelect={(portal) => {
+            if (portal === 'doctor') {
+              void loadDoctorDashboard()
+              navigate('/doctor/login', { replace: true })
+            } else {
+              if (portal === 'admin') {
+                void loadAdminPortal()
+              } else {
+                void loadPatientPortal()
+              }
+              if (window.location.pathname === '/doctor/login') {
+                navigate('/', { replace: true })
+              }
+            }
+          }}
+          onSignInIntent={(identifier, portal) => {
             const normalized = String(identifier || '').trim().toLowerCase()
-            if (normalized.includes('admin')) {
+            if (portal === 'doctor') {
+              void loadDoctorDashboard()
+            } else if (portal === 'admin' || normalized.includes('admin')) {
               void loadAdminPortal()
             } else {
               void loadPatientPortal()
@@ -113,15 +167,23 @@ function App() {
     )
   }
 
+  const patientView = currentPath === '/appointments/history' ? 'history' : 'dashboard'
   const portal = {
-    PATIENT: <PatientPortal user={user} onUserUpdate={(updates) => setUser((current) => ({ ...current, ...updates }))} />,
-    DOCTOR: <QueuePortal user={user} />,
+    PATIENT: (
+      <PatientPortal
+        user={user}
+        view={patientView}
+        onNavigate={(path) => navigate(path)}
+        onUserUpdate={(updates) => setUser((current) => ({ ...current, ...updates }))}
+      />
+    ),
+    DOCTOR: <DoctorDashboard user={user} />,
     STAFF: <QueuePortal user={user} />,
     ADMIN: <AdminPortal />,
   }[user.role]
 
   return (
-    <Layout user={user} onLogout={logout}>
+    <Layout user={user} currentPath={currentPath} onNavigate={(path) => navigate(path)} onLogout={logout}>
       {sessionError && <div className="portal-error session-error" role="alert">{sessionError}</div>}
       <Suspense fallback={<LoadingView />}>{portal}</Suspense>
     </Layout>
