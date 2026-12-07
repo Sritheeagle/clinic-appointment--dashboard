@@ -311,8 +311,12 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       <section className="doctor-kpis" aria-label="Doctor today summary">
         <article className="portal-card metric-card">
           <span>Active OP Queue</span>
-          <strong>{queue.length}</strong>
-          <small>Waiting &amp; confirmed</small>
+          <strong>{queue.length + upcomingQueue.length}</strong>
+          <small>
+            {upcomingQueue.length > 0
+              ? `${queue.length} today · ${upcomingQueue.length} upcoming`
+              : 'Waiting & confirmed'}
+          </small>
         </article>
         <article className="portal-card metric-card">
           <span>In Consultation</span>

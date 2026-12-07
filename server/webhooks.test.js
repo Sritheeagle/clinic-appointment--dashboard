@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import jwt from 'jsonwebtoken'
 import { test } from 'node:test'
 import { createApp } from './app.ts'
 import { parseWhatsAppBookingMessage } from './webhooks.ts'
@@ -351,4 +352,182 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       else process.env[key] = value
     }
   }
+})
+
+test('WhatsApp patient details are strictly isolated to the chosen doctor in queue queries', async () => {
+  const docAUserId = 'a1111111-1111-4111-8111-111111111111'
+  const docAProfileId = 'a2222222-2222-4222-8222-222222222222'
+  const docBUserId = 'b1111111-1111-4111-8111-111111111111'
+  const docBProfileId = 'b2222222-2222-4222-8222-222222222222'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const schedule = {
+    startTime: new Date('1970-01-01T09:00:00.000Z'),
+    endTime: new Date('1970-01-01T17:00:00.000Z'),
+    breakStart: null,
+    breakEnd: null,
+    slotDurationMinutes: 30,
+  }
+  const doctors = [
+    {
+      id: docAProfileId,
+      userId: docAUserId,
+      specialtyId,
+      isAvailable: true,
+      user: { id: docAUserId, isActive: true, firstName: 'Maya', lastName: 'Sen' },
+      specialty: { id: specialtyId, name: 'Dentistry', isActive: true },
+      schedules: [schedule],
+    },
+    {
+      id: docBProfileId,
+      userId: docBUserId,
+      specialtyId,
+      isAvailable: true,
+      user: { id: docBUserId, isActive: true, firstName: 'Rohan', lastName: 'Kulkarni' },
+      specialty: { id: specialtyId, name: 'Dentistry', isActive: true },
+      schedules: [schedule],
+    },
+  ]
+  const sessions = new Map()
+  const appointments = []
+  const usersByPhone = new Map()
+  const prisma = {
+    whatsAppBookingSession: {
+      findUnique: async ({ where }) => sessions.get(where.phone) ?? null,
+      upsert: async ({ where, create, update }) => {
+        const next = sessions.has(where.phone)
+          ? { ...sessions.get(where.phone), ...update }
+          : { ...create }
+        sessions.set(where.phone, next)
+        return next
+      },
+      update: async ({ where, data }) => {
+        const next = { ...sessions.get(where.phone), ...data }
+        sessions.set(where.phone, next)
+        return next
+      },
+      deleteMany: async ({ where }) => {
+        sessions.delete(where.phone)
+        return { count: 1 }
+      },
+    },
+    doctorProfile: {
+      findMany: async () => doctors,
+      findUnique: async ({ where }) => {
+        if (where.userId) return doctors.find((entry) => entry.userId === where.userId) ?? null
+        return doctors.find((entry) => entry.id === where.id) ?? null
+      },
+    },
+    user: {
+      findUnique: async ({ where }) => usersByPhone.get(where.phone) ?? null,
+      create: async ({ data }) => {
+        const created = { id: patientId, ...data, isActive: true }
+        usersByPhone.set(data.phone, created)
+        return created
+      },
+      update: async ({ where, data }) => ({ id: where.id, ...data }),
+    },
+    appointment: {
+      findMany: async ({ where }) => appointments.filter((entry) => {
+        if (where?.doctorId && entry.doctorId !== where.doctorId) return false
+        if (where?.appointmentDate?.gt && !(entry.appointmentDate > where.appointmentDate.gt)) return false
+        if (where?.appointmentDate instanceof Date && entry.appointmentDate.getTime() !== where.appointmentDate.getTime()) return false
+        if (where?.status?.in && !where.status.in.includes(entry.status)) return false
+        return true
+      }),
+      findFirst: async ({ where }) => appointments.find((entry) => entry.doctorId === where?.doctorId) ?? null,
+      create: async ({ data }) => {
+        const chosenDoctor = doctors.find((entry) => entry.id === data.doctorId)
+        const record = {
+          id: `11111111-1111-4111-8111-11111111111${appointments.length + 1}`,
+          ...data,
+          estimatedStartTime: null,
+          patient: { id: data.patientId, firstName: 'Sita', lastName: 'Ram', phone: data.patientMobile, whatsappConsent: true },
+          doctor: { id: chosenDoctor.id, user: { firstName: chosenDoctor.user.firstName, lastName: chosenDoctor.user.lastName } },
+          specialty: { id: specialtyId, name: 'Dentistry' },
+          medicalHistory: null,
+        }
+        appointments.push(record)
+        return record
+      },
+    },
+    notificationOutbox: {
+      createMany: async () => ({ count: 1 }),
+    },
+    $queryRaw: async () => [{ id: docBProfileId }],
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const docAToken = jwt.sign(
+    { role: 'DOCTOR' },
+    process.env.JWT_SECRET,
+    { subject: docAUserId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+  const docBToken = jwt.sign(
+    { role: 'DOCTOR' },
+    process.env.JWT_SECRET,
+    { subject: docBUserId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const slotRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Dr. Rohan Kulkarni')),
+    })
+    assert.equal(slotRes.status, 200)
+    assert.equal((await slotRes.json()).status, 'slot_list_sent')
+
+    const tomorrowKey = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: `slot:${docBProfileId}:${tomorrowKey}:09:00`, title: '9:00 AM (09:00)' },
+      })),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Sita Ram')),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('31')),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('+919876543210')),
+    })
+    const booked = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Migraine')),
+    })
+    assert.equal((await booked.json()).status, 'booked')
+
+    const ackNoSessionRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Thank you so much!', '919999888877')),
+    })
+    assert.equal((await ackNoSessionRes.json()).status, 'acknowledged')
+
+    const [docAQueueRes, docBQueueRes] = await Promise.all([
+      fetch(`${baseUrl}/api/queue/today`, { headers: { Cookie: `clinic_session=${docAToken}` } }),
+      fetch(`${baseUrl}/api/queue/today`, { headers: { Cookie: `clinic_session=${docBToken}` } }),
+    ])
+    const docAQueue = await docAQueueRes.json()
+    const docBQueue = await docBQueueRes.json()
+
+    assert.equal(docAQueue.queue.length, 0)
+    assert.equal(docAQueue.upcomingQueue.length, 0)
+    assert.equal(docBQueue.upcomingQueue.length, 1)
+    assert.equal(docBQueue.upcomingQueue[0].patient.firstName, 'Sita')
+    assert.equal(docBQueue.upcomingQueue[0].patientAge, 31)
+    assert.equal(docBQueue.upcomingQueue[0].healthIssue, 'Migraine')
+  })
 })

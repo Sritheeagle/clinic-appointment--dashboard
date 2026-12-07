@@ -169,7 +169,7 @@ export function createAdminRouter(prisma: PrismaClient) {
     }
 
     const today = new Date(`${getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')}T00:00:00.000Z`)
-    const [users, queueGroups, openResetRequests] = await Promise.all([
+    const [users, queueGroups, upcomingAppointments, openResetRequests] = await Promise.all([
       prisma.user.findMany({
         where: role ? { role: role as UserRole } : { role: { in: [UserRole.DOCTOR, UserRole.STAFF] } },
         select: {
@@ -204,6 +204,15 @@ export function createAdminRouter(prisma: PrismaClient) {
         },
         _count: { _all: true },
       }),
+      typeof prisma.appointment.findMany === 'function'
+        ? prisma.appointment.findMany({
+          where: {
+            appointmentDate: { gt: today },
+            status: { in: activeQueueStatuses },
+          },
+          select: { doctorId: true },
+        })
+        : Promise.resolve([]),
       typeof prisma.passwordResetRequest?.findMany === 'function'
         ? prisma.passwordResetRequest.findMany({
           where: { status: 'OPEN' },
@@ -220,12 +229,17 @@ export function createAdminRouter(prisma: PrismaClient) {
         : Promise.resolve([]),
     ])
     const queueByDoctor = new Map<string, Partial<Record<AppointmentStatus, number>>>()
+    const upcomingByDoctor = new Map<string, number>()
     const resetByUserId = new Map<string, (typeof openResetRequests)[number]>()
 
     for (const group of queueGroups) {
       const counts = queueByDoctor.get(group.doctorId) ?? {}
       counts[group.status] = group._count._all
       queueByDoctor.set(group.doctorId, counts)
+    }
+
+    for (const upcoming of upcomingAppointments) {
+      upcomingByDoctor.set(upcoming.doctorId, (upcomingByDoctor.get(upcoming.doctorId) ?? 0) + 1)
     }
 
     for (const req of openResetRequests) {
@@ -248,6 +262,7 @@ export function createAdminRouter(prisma: PrismaClient) {
           doctorProfile: {
             ...user.doctorProfile,
             patientsSeenToday: counts[AppointmentStatus.COMPLETED] ?? 0,
+            upcomingOpsCount: upcomingByDoctor.get(user.doctorProfile.id) ?? 0,
             currentQueue: {
               confirmed: counts[AppointmentStatus.CONFIRMED] ?? 0,
               inQueue: counts[AppointmentStatus.IN_QUEUE] ?? 0,
@@ -766,6 +781,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       ...doctorStats,
       completedToday,
       upcomingOpsCount,
+      activeQueueTotal: activeAppointmentsToday + upcomingOpsCount,
       totalOpsToday: activeAppointmentsToday + completedToday,
       openPasswordResetRequests,
       appointmentsToday: Object.fromEntries(

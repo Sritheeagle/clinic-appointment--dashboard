@@ -13,6 +13,7 @@ const emptyAnalytics = {
   totalDoctors: 0,
   completedToday: 0,
   upcomingOpsCount: 0,
+  activeQueueTotal: 0,
   totalOpsToday: 0,
   openPasswordResetRequests: 0,
   appointmentsToday: {},
@@ -106,7 +107,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         api('/api/admin/users'),
         api('/api/admin/analytics'),
       ]
-      if (view === 'queue') {
+      if (view === 'dashboard' || view === 'queue') {
         requests.push(api('/api/queue/today'))
       }
       const [specialtyData, userData, analyticsData, queueData] = await Promise.all(requests)
@@ -131,7 +132,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   useEffect(() => {
     let active = true
     const hasWarmCache = Boolean(getCachedApi('/api/admin/analytics', 10_000))
-      && (view !== 'queue' || Boolean(getCachedApi('/api/queue/today', 10_000)))
+      && ((view !== 'dashboard' && view !== 'queue') || Boolean(getCachedApi('/api/queue/today', 10_000)))
 
     if (view === 'settings') {
       void loadAdminSettingsPanel()
@@ -417,10 +418,63 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     0,
   )
   const completedTodayCount = analytics.completedToday ?? 0
+  const upcomingOpsCount = analytics.upcomingOpsCount ?? upcomingQueue.length
+  const activeQueueTotal = analytics.activeQueueTotal ?? (activeAppointmentCount + upcomingOpsCount)
   const totalOpsToday = analytics.totalOpsToday ?? (activeAppointmentCount + completedTodayCount)
   const filteredQueue = queueFilter === 'all'
     ? queueItems
     : queueItems.filter((appointment) => appointment.status === queueFilter)
+
+  function renderUpcomingBookingRow(appointment) {
+    return (
+      <article className="queue-row" key={appointment.id}>
+        <div className="token-number">#{appointment.tokenNumber}</div>
+        <div className="queue-patient">
+          <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+          <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+          <small>
+            {formatQueueDate(appointment.appointmentDate)} · {formatQueueTime(appointment.startTime, queueTimeZone)}
+            {appointment.healthIssue ? ` · Issue: ${appointment.healthIssue}` : ''}
+          </small>
+        </div>
+        <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
+          {appointment.status.replaceAll('_', ' ')}
+        </span>
+        <div className="queue-actions">
+          {appointment.status === 'PENDING' && (
+            <>
+              <button
+                type="button"
+                className="portal-primary-button"
+                disabled={doctorBusyId === appointment.id}
+                onClick={() => updateQueueStatus(appointment, 'CONFIRMED')}
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                className="portal-danger-button"
+                disabled={doctorBusyId === appointment.id}
+                onClick={() => updateQueueStatus(appointment, 'CANCELLED')}
+              >
+                Cancel
+              </button>
+            </>
+          )}
+          {appointment.status === 'CONFIRMED' && (
+            <button
+              type="button"
+              className="portal-danger-button"
+              disabled={doctorBusyId === appointment.id}
+              onClick={() => updateQueueStatus(appointment, 'NO_SHOW')}
+            >
+              Cancel / No-show
+            </button>
+          )}
+        </div>
+      </article>
+    )
+  }
 
   const headingCopy = {
     dashboard: {
@@ -505,13 +559,17 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 <strong>{totalOpsToday}</strong>
                 <small>
                   {activeAppointmentCount} active · {completedTodayCount} seen
-                  {analytics.upcomingOpsCount > 0 ? ` · ${analytics.upcomingOpsCount} upcoming` : ''}
+                  {upcomingOpsCount > 0 ? ` · ${upcomingOpsCount} upcoming` : ''}
                 </small>
               </article>
               <article className="portal-card metric-card">
                 <span>Active OP Queue</span>
-                <strong>{activeAppointmentCount}</strong>
-                <small>Confirmed, waiting &amp; in visit</small>
+                <strong>{activeQueueTotal}</strong>
+                <small>
+                  {upcomingOpsCount > 0
+                    ? `${activeAppointmentCount} today · ${upcomingOpsCount} upcoming (confirmed, waiting & in visit)`
+                    : 'Confirmed, waiting & in visit'}
+                </small>
               </article>
               <article className="portal-card metric-card">
                 <span>Available Doctors</span>
@@ -561,6 +619,8 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                   {allDoctorAccounts.map((doctor) => {
                     const queue = doctor.doctorProfile.currentQueue
                     const seenToday = doctor.doctorProfile.patientsSeenToday ?? 0
+                    const doctorUpcomingCount = doctor.doctorProfile.upcomingOpsCount ?? 0
+                    const doctorTodayQueue = (queue?.confirmed ?? 0) + (queue?.inQueue ?? 0) + (queue?.inConsultation ?? 0)
                     const rowBusy = doctorBusyId === doctor.doctorProfile.id
                     const statusClass = !doctor.isActive
                       ? 'status-cancelled'
@@ -589,11 +649,12 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                           </div>
                           <div>
                             <span>Active queue</span>
-                            <strong>{(queue?.confirmed ?? 0) + (queue?.inQueue ?? 0) + (queue?.inConsultation ?? 0)}</strong>
+                            <strong>{doctorTodayQueue + doctorUpcomingCount}</strong>
                           </div>
                         </div>
                         <small className="doctor-status-breakdown">
                           {queue?.confirmed ?? 0} confirmed · {queue?.inQueue ?? 0} waiting · {queue?.inConsultation ?? 0} in consultation
+                          {doctorUpcomingCount > 0 ? ` · ${doctorUpcomingCount} upcoming` : ''}
                         </small>
                         {doctor.isActive && (
                           <div className="doctor-status-actions">
@@ -613,6 +674,43 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 </div>
               )}
             </section>
+
+            {(queueItems.length > 0 || upcomingQueue.length > 0) && (
+              <section className="portal-card" id="admin-overview-bookings" style={{ gridColumn: '1 / -1' }}>
+                <div className="portal-section-heading">
+                  <div>
+                    <h2>Booked OP patients (Today &amp; Upcoming)</h2>
+                    <p>
+                      {queueItems.length} active today · {upcomingQueue.length} scheduled for upcoming days.
+                    </p>
+                  </div>
+                  {onNavigate && (
+                    <button type="button" className="portal-secondary-button" onClick={() => onNavigate('/admin/queue')}>
+                      Manage full queue
+                    </button>
+                  )}
+                </div>
+                <div className="queue-list">
+                  {queueItems.map((appointment) => (
+                    <article className="queue-row" key={appointment.id}>
+                      <div className="token-number">#{appointment.tokenNumber}</div>
+                      <div className="queue-patient">
+                        <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                        <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                        <small>
+                          Today · {formatQueueTime(appointment.startTime, queueTimeZone)}
+                          {appointment.healthIssue ? ` · Issue: ${appointment.healthIssue}` : ''}
+                        </small>
+                      </div>
+                      <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
+                        {appointment.status.replaceAll('_', ' ')}
+                      </span>
+                    </article>
+                  ))}
+                  {upcomingQueue.map(renderUpcomingBookingRow)}
+                </div>
+              </section>
+            )}
           </div>
         </>
       )}
@@ -716,54 +814,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 </div>
               </div>
               <div className="queue-list">
-                {upcomingQueue.map((appointment) => (
-                  <article className="queue-row" key={appointment.id}>
-                    <div className="token-number">#{appointment.tokenNumber}</div>
-                    <div className="queue-patient">
-                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
-                      <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
-                      <small>
-                        {formatQueueDate(appointment.appointmentDate)} · {formatQueueTime(appointment.startTime, queueTimeZone)}
-                        {appointment.healthIssue ? ` · Issue: ${appointment.healthIssue}` : ''}
-                      </small>
-                    </div>
-                    <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
-                      {appointment.status.replaceAll('_', ' ')}
-                    </span>
-                    <div className="queue-actions">
-                      {appointment.status === 'PENDING' && (
-                        <>
-                          <button
-                            type="button"
-                            className="portal-primary-button"
-                            disabled={doctorBusyId === appointment.id}
-                            onClick={() => updateQueueStatus(appointment, 'CONFIRMED')}
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            className="portal-danger-button"
-                            disabled={doctorBusyId === appointment.id}
-                            onClick={() => updateQueueStatus(appointment, 'CANCELLED')}
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      )}
-                      {appointment.status === 'CONFIRMED' && (
-                        <button
-                          type="button"
-                          className="portal-danger-button"
-                          disabled={doctorBusyId === appointment.id}
-                          onClick={() => updateQueueStatus(appointment, 'NO_SHOW')}
-                        >
-                          Cancel / No-show
-                        </button>
-                      )}
-                    </div>
-                  </article>
-                ))}
+                {upcomingQueue.map(renderUpcomingBookingRow)}
               </div>
             </section>
           )}

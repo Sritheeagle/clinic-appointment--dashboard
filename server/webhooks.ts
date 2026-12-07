@@ -18,7 +18,7 @@ const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
 const maximumBookingDays = 90
 const resetCommands = /^(hi|hello|hey|start|menu|cancel|reset|book|op)$/i
 const availabilityCommands = /^(yes|op availability|availability)$/i
-const acknowledgmentCommands = /^(thank\s*you|thanks|thx|ty|ok|okay|k|noted|got\s*it|done|great|good|nice|awesome|fine|alright|bye|goodbye|welcome|🙏+|👍+|👌+)[!.\s]*$/i
+const acknowledgmentCommands = /^(?:ok(?:ay)?\s+)?(?:thank\s*you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|thx|ty|tq|ok|okay|k|noted|got\s*it|done|great|good|nice|awesome|fine|alright|bye|goodbye|welcome|🙏+|👍+|👌+)[!.\s]*$/i
 
 const webhookBodySchema = z.object({
   entry: z.array(z.object({
@@ -326,14 +326,17 @@ async function sendGreetingQuickReply(to: string, firstName: string) {
   ))
 }
 
-async function sendDoctorList(prisma: PrismaClient, to: string, now = new Date()) {
-  const todayKey = getClinicDateKey(now, timeZone)
-  let targetDate = todayKey
+async function resolveAvailableDoctorsForWindow(
+  prisma: PrismaClient,
+  startDate: string,
+  now = new Date(),
+) {
+  let targetDate = startDate
   let availableDoctors = await findAvailableDoctorsWithSlots(prisma, targetDate, now)
 
   if (availableDoctors.length === 0) {
     for (let offset = 1; offset <= 7; offset += 1) {
-      const candidateKey = addDays(todayKey, offset)
+      const candidateKey = addDays(startDate, offset)
       const candidateDoctors = await findAvailableDoctorsWithSlots(prisma, candidateKey, now)
       if (candidateDoctors.length > 0) {
         targetDate = candidateKey
@@ -342,6 +345,31 @@ async function sendDoctorList(prisma: PrismaClient, to: string, now = new Date()
       }
     }
   }
+
+  return { targetDate, availableDoctors }
+}
+
+function findMatchingDoctor(
+  availableDoctors: Awaited<ReturnType<typeof findAvailableDoctorsWithSlots>>,
+  doctorQuery: string | null,
+  specialtyQuery: string | null,
+) {
+  return availableDoctors.find((doctor) => {
+    if (doctorQuery) {
+      const query = doctorQuery.toLowerCase()
+      const name = doctor.doctorName.toLowerCase()
+      return name.includes(query) || query.includes(name)
+    }
+    if (specialtyQuery) {
+      return doctor.specialtyName.toLowerCase().includes(specialtyQuery.toLowerCase())
+    }
+    return false
+  })
+}
+
+async function sendDoctorList(prisma: PrismaClient, to: string, now = new Date()) {
+  const todayKey = getClinicDateKey(now, timeZone)
+  const { targetDate, availableDoctors } = await resolveAvailableDoctorsForWindow(prisma, todayKey, now)
 
   if (availableDoctors.length === 0) {
     await notifyWhatsAppReply(
@@ -963,7 +991,7 @@ export function createWebhookRouter(prisma: PrismaClient) {
     }
 
     const bookingRequest = parseWhatsAppBookingMessage(rawBody, contactName)
-    if ((!bookingRequest.doctorQuery && !bookingRequest.specialtyQuery) || !bookingRequest.appointmentTime) {
+    if (!bookingRequest.doctorQuery && !bookingRequest.specialtyQuery) {
       await sendGreetingQuickReply(phone, firstName)
       response.status(200).json({ status: 'greeting_sent' })
       return
@@ -975,18 +1003,34 @@ export function createWebhookRouter(prisma: PrismaClient) {
       return
     }
 
+    if (!bookingRequest.appointmentTime) {
+      const { targetDate, availableDoctors } = await resolveAvailableDoctorsForWindow(
+        prisma,
+        bookingRequest.appointmentDate,
+      )
+      const matchedDoctor = findMatchingDoctor(
+        availableDoctors,
+        bookingRequest.doctorQuery,
+        bookingRequest.specialtyQuery,
+      )
+
+      if (!matchedDoctor) {
+        await sendDoctorList(prisma, phone)
+        response.status(200).json({ status: 'doctor_not_found' })
+        return
+      }
+
+      const result = await sendDoctorSlotsList(prisma, phone, matchedDoctor.doctorId, targetDate)
+      response.status(200).json(result)
+      return
+    }
+
     const availableDoctors = await findAvailableDoctorsWithSlots(prisma, bookingRequest.appointmentDate)
-    const matchedDoctor = availableDoctors.find((doctor) => {
-      if (bookingRequest.doctorQuery) {
-        const query = bookingRequest.doctorQuery.toLowerCase()
-        const name = doctor.doctorName.toLowerCase()
-        return name.includes(query) || query.includes(name)
-      }
-      if (bookingRequest.specialtyQuery) {
-        return doctor.specialtyName.toLowerCase().includes(bookingRequest.specialtyQuery.toLowerCase())
-      }
-      return false
-    })
+    const matchedDoctor = findMatchingDoctor(
+      availableDoctors,
+      bookingRequest.doctorQuery,
+      bookingRequest.specialtyQuery,
+    )
 
     if (!matchedDoctor) {
       await sendDoctorList(prisma, phone)

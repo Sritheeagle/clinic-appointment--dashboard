@@ -657,3 +657,85 @@ test('saving doctor Monday slot duration persists across reads without altering 
     assert.equal(deleteDoc1Res.status, 409)
   })
 })
+
+test('admin users and analytics include per-doctor upcomingOpsCount and activeQueueTotal', async () => {
+  const doc1Id = 'd1111111-1111-4111-8111-111111111111'
+  const doc2Id = 'd2222222-2222-4222-8222-222222222222'
+  const prisma = {
+    specialty: { count: async () => 2 },
+    doctorProfile: { count: async () => 2 },
+    user: {
+      findMany: async () => [
+        {
+          id: 'u1111111-1111-4111-8111-111111111111',
+          email: 'doc1@example.test',
+          username: 'doc1',
+          phone: '+919876543211',
+          firstName: 'Maya',
+          lastName: 'Sen',
+          role: 'DOCTOR',
+          isActive: true,
+          lastLoginAt: null,
+          passwordResetAt: null,
+          createdAt: '2026-12-07T00:00:00.000Z',
+          doctorProfile: {
+            id: doc1Id,
+            isAvailable: true,
+            averageConsultationMinutes: 15,
+            schedules: [],
+            specialty: { id: '00000000-0000-4000-8000-000000000003', name: 'Dentistry' },
+          },
+        },
+        {
+          id: 'u2222222-2222-4222-8222-222222222222',
+          email: 'doc2@example.test',
+          username: 'doc2',
+          phone: '+919876543212',
+          firstName: 'Demo',
+          lastName: 'Doctor',
+          role: 'DOCTOR',
+          isActive: true,
+          lastLoginAt: null,
+          passwordResetAt: null,
+          createdAt: '2026-12-07T00:00:00.000Z',
+          doctorProfile: {
+            id: doc2Id,
+            isAvailable: true,
+            averageConsultationMinutes: 15,
+            schedules: [],
+            specialty: { id: '00000000-0000-4000-8000-000000000003', name: 'Dentistry' },
+          },
+        },
+      ],
+    },
+    appointment: {
+      groupBy: async () => [],
+      findMany: async () => [{ doctorId: doc2Id }],
+      count: async ({ where }) => (where?.appointmentDate?.gt ? 1 : 0),
+    },
+    passwordResetRequest: {
+      count: async () => 0,
+      findMany: async () => [],
+    },
+  }
+  const token = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: '7c7cfdfb-100f-45bf-b642-35b21ade30b1', issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const [usersRes, analyticsRes] = await Promise.all([
+      fetch(`${baseUrl}/api/admin/users`, { headers: { Cookie: `clinic_session=${token}` } }),
+      fetch(`${baseUrl}/api/admin/analytics`, { headers: { Cookie: `clinic_session=${token}` } }),
+    ])
+    const { users } = await usersRes.json()
+    const analytics = await analyticsRes.json()
+
+    assert.equal(users.find((entry) => entry.doctorProfile.id === doc1Id).doctorProfile.upcomingOpsCount, 0)
+    assert.equal(users.find((entry) => entry.doctorProfile.id === doc2Id).doctorProfile.upcomingOpsCount, 1)
+    assert.equal(analytics.upcomingOpsCount, 1)
+    assert.equal(analytics.activeQueueTotal, 1)
+    assert.equal(analytics.totalOpsToday, 0)
+  })
+})
