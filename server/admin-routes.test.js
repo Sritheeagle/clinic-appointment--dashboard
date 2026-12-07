@@ -493,3 +493,167 @@ test('admin doctor onboarding provisions default Monday-Saturday OP schedules au
     )
   })
 })
+
+test('saving doctor Monday slot duration persists across reads without altering other weekdays or doctors', async () => {
+  const doc1ProfileId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const doc2ProfileId = 'd9dd7a3c-664c-45f2-9842-7f36c5cef1b9'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const makeScheduleRow = (doctorId, dayOfWeek, slotDurationMinutes = 15) => ({
+    id: `sched-${doctorId}-${dayOfWeek}`,
+    doctorId,
+    dayOfWeek,
+    startTime: new Date(Date.UTC(1970, 0, 1, 9, 0)),
+    endTime: new Date(Date.UTC(1970, 0, 1, 17, 0)),
+    breakStart: new Date(Date.UTC(1970, 0, 1, 12, 0)),
+    breakEnd: new Date(Date.UTC(1970, 0, 1, 13, 0)),
+    slotDurationMinutes,
+  })
+  const schedules = [
+    makeScheduleRow(doc1ProfileId, 1, 15),
+    makeScheduleRow(doc1ProfileId, 2, 15),
+    makeScheduleRow(doc2ProfileId, 1, 15),
+  ]
+  const usersList = [
+    {
+      id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+      email: 'dummy.one@clinic.test',
+      username: null,
+      phone: '+15550101111',
+      firstName: 'Dummy',
+      lastName: 'One',
+      role: 'DOCTOR',
+      isActive: true,
+      lastLoginAt: null,
+      passwordResetAt: null,
+      createdAt: '2026-12-07T00:00:00.000Z',
+      doctorProfile: {
+        id: doc1ProfileId,
+        isAvailable: true,
+        averageConsultationMinutes: 15,
+        specialty: { id: specialtyId, name: 'Dentistry' },
+      },
+    },
+    {
+      id: '87bae10c-745b-4b37-a54b-2ebe3ab90aae',
+      email: 'dummy.two@clinic.test',
+      username: null,
+      phone: '+15550102222',
+      firstName: 'Dummy',
+      lastName: 'Two',
+      role: 'DOCTOR',
+      isActive: true,
+      lastLoginAt: null,
+      passwordResetAt: null,
+      createdAt: '2026-12-07T00:00:00.000Z',
+      doctorProfile: {
+        id: doc2ProfileId,
+        isAvailable: true,
+        averageConsultationMinutes: 15,
+        specialty: { id: specialtyId, name: 'Dentistry' },
+      },
+    },
+  ]
+
+  const prisma = {
+    doctorSchedule: {
+      upsert: async ({ where, create, update }) => {
+        const { doctorId, dayOfWeek } = where.doctorId_dayOfWeek
+        const index = schedules.findIndex((entry) => entry.doctorId === doctorId && entry.dayOfWeek === dayOfWeek)
+        if (index >= 0) {
+          schedules[index] = { ...schedules[index], ...update }
+          return schedules[index]
+        }
+        const created = { id: `sched-${doctorId}-${dayOfWeek}`, ...create }
+        schedules.push(created)
+        return created
+      },
+    },
+    doctorProfile: {
+      findUnique: async ({ where }) => {
+        const found = usersList.find((user) => user.doctorProfile.id === where.id)
+        return found ? { id: found.doctorProfile.id, userId: found.id } : null
+      },
+      update: async ({ where, data }) => {
+        const found = usersList.find((user) => user.doctorProfile.id === where.id)
+        if (found) Object.assign(found.doctorProfile, data)
+        return found?.doctorProfile
+      },
+    },
+    user: {
+      findMany: async () => usersList.map((user) => ({
+        ...user,
+        doctorProfile: {
+          ...user.doctorProfile,
+          schedules: schedules.filter((entry) => entry.doctorId === user.doctorProfile.id),
+        },
+      })),
+    },
+    appointment: {
+      groupBy: async () => [],
+      count: async ({ where }) => (where?.doctorId === doc1ProfileId ? 1 : 0),
+    },
+    medicalHistory: { count: async () => 0 },
+  }
+  const adminToken = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: '7c7cfdfb-100f-45bf-b642-35b21ade30b1', issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const saveRes = await fetch(`${baseUrl}/api/admin/doctors/${doc1ProfileId}/schedule/1`, {
+      method: 'PUT',
+      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        startTime: '09:00',
+        endTime: '17:00',
+        breakStart: '12:00',
+        breakEnd: '13:00',
+        slotDurationMinutes: 20,
+      }),
+    })
+    assert.equal(saveRes.status, 200)
+    assert.equal((await saveRes.json()).schedule.slotDurationMinutes, 20)
+
+    const invalidRes = await fetch(`${baseUrl}/api/admin/doctors/${doc1ProfileId}/schedule/1`, {
+      method: 'PUT',
+      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        startTime: '09:00',
+        endTime: '17:00',
+        breakStart: '12:00',
+        breakEnd: '13:00',
+        slotDurationMinutes: 200,
+      }),
+    })
+    assert.equal(invalidRes.status, 400)
+
+    const usersRes = await fetch(`${baseUrl}/api/admin/users`, {
+      headers: { Cookie: `clinic_session=${adminToken}` },
+    })
+    assert.equal(usersRes.status, 200)
+    const { users } = await usersRes.json()
+    const reloadedDoc1 = users.find((entry) => entry.doctorProfile.id === doc1ProfileId)
+    const reloadedDoc2 = users.find((entry) => entry.doctorProfile.id === doc2ProfileId)
+
+    assert.equal(
+      reloadedDoc1.doctorProfile.schedules.find((entry) => entry.dayOfWeek === 1).slotDurationMinutes,
+      20,
+    )
+    assert.equal(
+      reloadedDoc1.doctorProfile.schedules.find((entry) => entry.dayOfWeek === 2).slotDurationMinutes,
+      15,
+    )
+    assert.equal(
+      reloadedDoc2.doctorProfile.schedules.find((entry) => entry.dayOfWeek === 1).slotDurationMinutes,
+      15,
+    )
+
+    // Doctor with existing appointment still rejects non-force delete
+    const deleteDoc1Res = await fetch(`${baseUrl}/api/admin/doctors/${doc1ProfileId}`, {
+      method: 'DELETE',
+      headers: { Cookie: `clinic_session=${adminToken}` },
+    })
+    assert.equal(deleteDoc1Res.status, 409)
+  })
+})

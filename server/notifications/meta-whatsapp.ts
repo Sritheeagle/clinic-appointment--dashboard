@@ -124,7 +124,8 @@ async function postWhatsAppMessage(
   )
 
   if (!response.ok) {
-    throw new Error(`${errorLabel} with HTTP ${response.status}.`)
+    const errorBody = typeof response.text === 'function' ? await response.text().catch(() => '') : ''
+    throw new Error(`${errorLabel} with HTTP ${response.status}${errorBody ? `: ${errorBody.slice(0, 300)}` : '.'}`)
   }
 }
 
@@ -199,6 +200,23 @@ export async function sendWhatsAppInteractiveButtons(
   )
 }
 
+export function uniqueWhatsAppListTitles(titles: string[]) {
+  const seenCounts = new Map<string, number>()
+
+  return titles.map((rawTitle) => {
+    const base = rawTitle.trim().slice(0, 24) || 'Option'
+    const count = (seenCounts.get(base) ?? 0) + 1
+    seenCounts.set(base, count)
+
+    if (count === 1) {
+      return base
+    }
+
+    const suffix = ` (${count})`
+    return `${base.slice(0, Math.max(1, 24 - suffix.length))}${suffix}`
+  })
+}
+
 export async function sendWhatsAppInteractiveList(
   configuration: MetaConfiguration,
   to: string,
@@ -216,6 +234,9 @@ export async function sendWhatsAppInteractiveList(
     rows: InteractiveListRow[]
   },
 ) {
+  const trimmedRows = rows.slice(0, 10)
+  const uniqueTitles = uniqueWhatsAppListTitles(trimmedRows.map((row) => row.title))
+
   await postWhatsAppMessage(
     configuration,
     {
@@ -229,9 +250,9 @@ export async function sendWhatsAppInteractiveList(
           button: buttonLabel.slice(0, 20),
           sections: [{
             title: sectionTitle.slice(0, 24),
-            rows: rows.slice(0, 10).map((row) => ({
+            rows: trimmedRows.map((row, index) => ({
               id: row.id.slice(0, 200),
-              title: row.title.slice(0, 24),
+              title: uniqueTitles[index],
               ...(row.description ? { description: row.description.slice(0, 72) } : {}),
             })),
           }],

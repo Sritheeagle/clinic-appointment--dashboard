@@ -198,7 +198,10 @@ async function clearSession(prisma: PrismaClient, phone: string) {
   await prisma.whatsAppBookingSession.deleteMany({ where: { phone } })
 }
 
-async function sendSafeWhatsApp(action: (configuration: NonNullable<ReturnType<typeof getMetaConfiguration>>) => Promise<void>) {
+async function sendSafeWhatsApp(
+  action: (configuration: NonNullable<ReturnType<typeof getMetaConfiguration>>) => Promise<void>,
+  fallbackText?: { to: string; body: string },
+) {
   const configuration = getMetaConfiguration()
   if (!configuration) return
 
@@ -206,6 +209,16 @@ async function sendSafeWhatsApp(action: (configuration: NonNullable<ReturnType<t
     await action(configuration)
   } catch (error) {
     console.error('WhatsApp webhook reply failed:', error instanceof Error ? error.message : 'unknown error')
+    if (fallbackText) {
+      try {
+        await sendWhatsAppTextMessage(configuration, fallbackText.to, fallbackText.body)
+      } catch (fallbackError) {
+        console.error(
+          'WhatsApp fallback text reply failed:',
+          fallbackError instanceof Error ? fallbackError.message : 'unknown error',
+        )
+      }
+    }
   }
 }
 
@@ -296,17 +309,28 @@ async function sendDoctorList(prisma: PrismaClient, to: string, now = new Date()
     description: `${doctor.specialtyName} · ${doctor.availableSlots.length} slot${doctor.availableSlots.length === 1 ? '' : 's'} on ${targetDate}`.slice(0, 72),
   }))
 
-  await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveList(
-    configuration,
-    to,
-    {
-      headerText: 'Available OP Doctors',
-      bodyText: `Choose a doctor with open OP slots for ${targetDate}:`,
-      buttonLabel: 'Select Doctor',
-      sectionTitle: 'Doctors',
-      rows,
-    },
-  ))
+  const fallbackDoctorsText = [
+    `Available OP Doctors for ${targetDate}:`,
+    ...availableDoctors.slice(0, 10).map(
+      (doctor, index) => `${index + 1}. Dr. ${doctor.doctorName} (${doctor.specialtyName}) · ${doctor.availableSlots.length} open slots`,
+    ),
+    'Reply with doctor name and time (e.g. "Book Dr. Name 10:00") to reserve.',
+  ].join('\n')
+
+  await sendSafeWhatsApp(
+    (configuration) => sendWhatsAppInteractiveList(
+      configuration,
+      to,
+      {
+        headerText: 'Available OP Doctors',
+        bodyText: `Choose a doctor with open OP slots for ${targetDate}:`,
+        buttonLabel: 'Select Doctor',
+        sectionTitle: 'Doctors',
+        rows,
+      },
+    ),
+    { to, body: fallbackDoctorsText },
+  )
 
   return { status: 'doctor_list_sent' as const, date: targetDate, doctorCount: rows.length }
 }
@@ -360,17 +384,26 @@ async function sendDoctorSlotsList(
     }
   })
 
-  await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveList(
-    configuration,
-    to,
-    {
-      headerText: `Dr. ${doctorDisplayName}`.slice(0, 60),
-      bodyText: `Select an open ${doctor.specialty.name} time slot on ${appointmentDate}:`,
-      buttonLabel: 'Select Slot',
-      sectionTitle: 'Available Slots',
-      rows,
-    },
-  ))
+  const fallbackSlotsText = [
+    `Open slots for Dr. ${doctorDisplayName} (${doctor.specialty.name}) on ${appointmentDate}:`,
+    ...rows.map((row, index) => `${index + 1}. ${row.title}`),
+    `Reply "Book Dr. ${doctorDisplayName} on ${appointmentDate} at ${format12HourTime(formatClinicTime(new Date(availableSlots[0].startTime), timeZone))}" to book.`,
+  ].join('\n')
+
+  await sendSafeWhatsApp(
+    (configuration) => sendWhatsAppInteractiveList(
+      configuration,
+      to,
+      {
+        headerText: `Dr. ${doctorDisplayName}`.slice(0, 60),
+        bodyText: `Select an open ${doctor.specialty.name} time slot on ${appointmentDate}:`,
+        buttonLabel: 'Select Slot',
+        sectionTitle: 'Available Slots',
+        rows,
+      },
+    ),
+    { to, body: fallbackSlotsText },
+  )
 
   return { status: 'slot_list_sent' as const, date: appointmentDate, slotCount: rows.length }
 }

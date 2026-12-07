@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { generateAvailableSlots } from './slots.ts'
+import { generateAvailableSlots, listAvailableSlots } from './slots.ts'
 import { localTimeToUtc } from './time.ts'
 
 function databaseTime(hour, minute = 0) {
@@ -66,5 +66,58 @@ test('nonexistent local times during daylight-saving transitions are rejected', 
   assert.throws(
     () => localTimeToUtc('2026-03-08', '02:15', 'America/New_York'),
     /does not exist/,
+  )
+})
+
+test('listAvailableSlots uses updated 20-minute Monday schedule without altering existing bookings', async () => {
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const existingBooking = {
+    doctorId,
+    startTime: localTimeToUtc('2026-12-14', '09:00', 'Asia/Kolkata'),
+    endTime: localTimeToUtc('2026-12-14', '09:15', 'Asia/Kolkata'),
+  }
+  const fakePrisma = {
+    doctorProfile: {
+      findMany: async () => [{
+        id: doctorId,
+        user: { id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf', firstName: 'Dummy', lastName: 'One' },
+        specialty: { id: specialtyId, name: 'Dentistry' },
+        schedules: [{
+          dayOfWeek: 1,
+          startTime: databaseTime(9),
+          endTime: databaseTime(11),
+          breakStart: databaseTime(10),
+          breakEnd: databaseTime(10, 20),
+          slotDurationMinutes: 20,
+        }],
+      }],
+    },
+    appointment: {
+      findMany: async () => [existingBooking],
+    },
+  }
+
+  const doctors = await listAvailableSlots(
+    specialtyId,
+    '2026-12-14',
+    new Date('2026-12-13T12:00:00.000Z'),
+    'Asia/Kolkata',
+    fakePrisma,
+  )
+
+  assert.equal(doctors.length, 1)
+  assert.deepEqual(
+    doctors[0].availableSlots.map(({ startTime, endTime }) => ({
+      start: clinicTime(startTime),
+      end: clinicTime(endTime),
+      durationMinutes: (new Date(endTime).getTime() - new Date(startTime).getTime()) / 60_000,
+    })),
+    [
+      { start: '09:20', end: '09:40', durationMinutes: 20 },
+      { start: '09:40', end: '10:00', durationMinutes: 20 },
+      { start: '10:20', end: '10:40', durationMinutes: 20 },
+      { start: '10:40', end: '11:00', durationMinutes: 20 },
+    ],
   )
 })

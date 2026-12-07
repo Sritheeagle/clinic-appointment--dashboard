@@ -61,16 +61,9 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     specialtyId: '',
   })
   const [staffErrors, setStaffErrors] = useState({})
-  const [scheduleForm, setScheduleForm] = useState({
-    doctorId: '',
-    dayOfWeek: 1,
-    startTime: '09:00',
-    endTime: '17:00',
-    breakStart: '12:00',
-    breakEnd: '13:00',
-    slotDurationMinutes: 15,
-    averageConsultationMinutes: 15,
-  })
+  const [selectedScheduleDoctorIdState, setSelectedScheduleDoctorIdState] = useState('')
+  const [selectedScheduleDayOfWeek, setSelectedScheduleDayOfWeek] = useState(1)
+  const [scheduleDraft, setScheduleDraft] = useState(null)
   const [scheduleErrors, setScheduleErrors] = useState({})
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -108,9 +101,6 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       if (queueData) {
         setQueueItems(queueData.queue ?? [])
         setCompletedVisits(queueData.completedVisits ?? [])
-      }
-      if (silent) {
-        setError('')
       }
     } finally {
       if (!silent) {
@@ -152,9 +142,18 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     }
   }, [refresh, view])
 
-  const selectedScheduleDoctorId = doctors.some((doctor) => doctor.doctorProfile.id === scheduleForm.doctorId)
-    ? scheduleForm.doctorId
-    : (doctors[0]?.doctorProfile.id ?? '')
+  const selectedScheduleDoctor = doctors.find(
+    (doctor) => doctor.doctorProfile.id === selectedScheduleDoctorIdState,
+  ) ?? doctors[0] ?? null
+  const selectedScheduleDoctorId = selectedScheduleDoctor?.doctorProfile.id ?? ''
+  const scheduleForm = scheduleDraft ?? scheduleValues(selectedScheduleDoctor, selectedScheduleDayOfWeek)
+
+  function updateScheduleDraft(updates) {
+    setScheduleDraft((current) => ({
+      ...(current ?? scheduleValues(selectedScheduleDoctor, selectedScheduleDayOfWeek)),
+      ...updates,
+    }))
+  }
 
   async function createSpecialty({ name, description }) {
     setBusy(true)
@@ -291,27 +290,28 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     setError('')
     setNotice('')
     try {
-      const { dayOfWeek, averageConsultationMinutes, ...schedule } = scheduleForm
-      await Promise.all([
-        api(`/api/admin/doctors/${selectedScheduleDoctorId}/schedule/${dayOfWeek}`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            startTime: schedule.startTime,
-            endTime: schedule.endTime,
-            slotDurationMinutes: schedule.slotDurationMinutes,
-            breakStart: schedule.breakStart || null,
-            breakEnd: schedule.breakEnd || null,
-          }),
+      const { averageConsultationMinutes, ...schedule } = scheduleForm
+      await api(`/api/admin/doctors/${selectedScheduleDoctorId}/schedule/${selectedScheduleDayOfWeek}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          startTime: schedule.startTime,
+          endTime: schedule.endTime,
+          slotDurationMinutes: Number(schedule.slotDurationMinutes),
+          breakStart: schedule.breakStart || null,
+          breakEnd: schedule.breakEnd || null,
         }),
-        api(`/api/admin/doctors/${selectedScheduleDoctorId}/average-consultation`, {
-          method: 'PATCH',
-          body: JSON.stringify({ averageConsultationMinutes }),
-        }),
-      ])
-      setNotice('Doctor schedule saved.')
+      })
+      await api(`/api/admin/doctors/${selectedScheduleDoctorId}/average-consultation`, {
+        method: 'PATCH',
+        body: JSON.stringify({ averageConsultationMinutes: Number(averageConsultationMinutes) }),
+      })
       await refresh({ silent: true })
+      setScheduleDraft(null)
+      setNotice('Doctor schedule saved.')
     } catch (requestError) {
-      setError(requestError.message)
+      const message = requestError.message || 'Unable to save doctor schedule.'
+      setScheduleErrors({ submit: message })
+      setError(message)
     } finally {
       setBusy(false)
     }
@@ -907,13 +907,9 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                     name="doctorId"
                     value={selectedScheduleDoctorId}
                     onChange={(event) => {
-                      const selectedDoctor = doctors.find((doctor) => doctor.doctorProfile.id === event.target.value)
                       setScheduleErrors({})
-                      setScheduleForm({
-                        ...scheduleForm,
-                        doctorId: event.target.value,
-                        ...scheduleValues(selectedDoctor, scheduleForm.dayOfWeek),
-                      })
+                      setSelectedScheduleDoctorIdState(event.target.value)
+                      setScheduleDraft(null)
                     }}
                   >
                     {doctors.map((doctor) => <option key={doctor.doctorProfile.id} value={doctor.doctorProfile.id}>{doctor.firstName} {doctor.lastName}</option>)}
@@ -924,41 +920,37 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                   <select
                     id="schedule-day"
                     name="dayOfWeek"
-                    value={scheduleForm.dayOfWeek}
+                    value={selectedScheduleDayOfWeek}
                     onChange={(event) => {
-                      const dayOfWeek = Number(event.target.value)
-                      const selectedDoctor = doctors.find((doctor) => doctor.doctorProfile.id === selectedScheduleDoctorId)
                       setScheduleErrors({})
-                      setScheduleForm({
-                        ...scheduleForm,
-                        dayOfWeek,
-                        ...scheduleValues(selectedDoctor, dayOfWeek),
-                      })
+                      setSelectedScheduleDayOfWeek(Number(event.target.value))
+                      setScheduleDraft(null)
                     }}
                   >
                     {weekDays.map((day, index) => <option key={day} value={index}>{day}</option>)}
                   </select>
                 </label>
                 <div className="portal-form-pair">
-                  <label htmlFor="schedule-start">Start time<input id="schedule-start" name="startTime" type="time" value={scheduleForm.startTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); setScheduleForm({ ...scheduleForm, startTime: event.target.value }) }} /></label>
-                  <label htmlFor="schedule-end">End time<input id="schedule-end" name="endTime" type="time" value={scheduleForm.endTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); setScheduleForm({ ...scheduleForm, endTime: event.target.value }) }} /></label>
+                  <label htmlFor="schedule-start">Start time<input id="schedule-start" name="startTime" type="time" value={scheduleForm.startTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); updateScheduleDraft({ startTime: event.target.value }) }} /></label>
+                  <label htmlFor="schedule-end">End time<input id="schedule-end" name="endTime" type="time" value={scheduleForm.endTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); updateScheduleDraft({ endTime: event.target.value }) }} /></label>
                 </div>
                 {scheduleErrors.hours && <small className="field-error" role="alert">{scheduleErrors.hours}</small>}
                 <div className="portal-form-pair">
-                  <label htmlFor="schedule-break-start">Break starts<input id="schedule-break-start" name="breakStart" type="time" value={scheduleForm.breakStart} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); setScheduleForm({ ...scheduleForm, breakStart: event.target.value }) }} /></label>
-                  <label htmlFor="schedule-break-end">Break ends<input id="schedule-break-end" name="breakEnd" type="time" value={scheduleForm.breakEnd} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); setScheduleForm({ ...scheduleForm, breakEnd: event.target.value }) }} /></label>
+                  <label htmlFor="schedule-break-start">Break starts<input id="schedule-break-start" name="breakStart" type="time" value={scheduleForm.breakStart} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); updateScheduleDraft({ breakStart: event.target.value }) }} /></label>
+                  <label htmlFor="schedule-break-end">Break ends<input id="schedule-break-end" name="breakEnd" type="time" value={scheduleForm.breakEnd} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); updateScheduleDraft({ breakEnd: event.target.value }) }} /></label>
                 </div>
                 {scheduleErrors.break && <small className="field-error" role="alert">{scheduleErrors.break}</small>}
                 <label htmlFor="schedule-slot-duration">
                   Slot length (minutes)
-                  <input id="schedule-slot-duration" name="slotDurationMinutes" type="number" step="5" value={scheduleForm.slotDurationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, slotDurationMinutes: undefined })); setScheduleForm({ ...scheduleForm, slotDurationMinutes: Number(event.target.value) }) }} />
+                  <input id="schedule-slot-duration" name="slotDurationMinutes" type="number" step="5" value={scheduleForm.slotDurationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, slotDurationMinutes: undefined })); updateScheduleDraft({ slotDurationMinutes: event.target.value === '' ? '' : Number(event.target.value) }) }} />
                   {scheduleErrors.slotDurationMinutes && <small className="field-error" role="alert">{scheduleErrors.slotDurationMinutes}</small>}
                 </label>
                 <label htmlFor="schedule-avg-consultation">
                   Average consultation (minutes)
-                  <input id="schedule-avg-consultation" name="averageConsultationMinutes" type="number" value={scheduleForm.averageConsultationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, averageConsultationMinutes: undefined })); setScheduleForm({ ...scheduleForm, averageConsultationMinutes: Number(event.target.value) }) }} />
+                  <input id="schedule-avg-consultation" name="averageConsultationMinutes" type="number" value={scheduleForm.averageConsultationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, averageConsultationMinutes: undefined, submit: undefined })); updateScheduleDraft({ averageConsultationMinutes: event.target.value === '' ? '' : Number(event.target.value) }) }} />
                   {scheduleErrors.averageConsultationMinutes && <small className="field-error" role="alert">{scheduleErrors.averageConsultationMinutes}</small>}
                 </label>
+                {scheduleErrors.submit && <div className="portal-error" role="alert">{scheduleErrors.submit}</div>}
                 <button type="submit" className="portal-primary-button" disabled={busy}>Save schedule</button>
               </form>
             )}
