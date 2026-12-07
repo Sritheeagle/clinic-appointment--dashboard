@@ -1215,19 +1215,19 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
     })
     const rows = [
-      ['visit_date', 'token_number', 'patient_name', 'patient_age', 'reported_issue', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at'],
+      ['visit_date', 'patient_name', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at', 'token_number', 'patient_age', 'reported_issue'],
       ...records.map((record) => [
         record.appointment.appointmentDate.toISOString().slice(0, 10),
-        String(record.appointment.tokenNumber ?? ''),
         `${record.appointment.patient.firstName} ${record.appointment.patient.lastName}`,
-        record.appointment.patientAge ? String(record.appointment.patientAge) : '',
-        record.appointment.healthIssue ?? '',
         record.symptoms,
         record.diagnosis,
         record.prescriptions ?? '',
         record.notes ?? '',
         record.followUpDate?.toISOString().slice(0, 10) ?? '',
         record.createdAt.toISOString(),
+        String(record.appointment.tokenNumber ?? ''),
+        record.appointment.patientAge ? String(record.appointment.patientAge) : '',
+        record.appointment.healthIssue ?? '',
       ]),
     ]
     const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`
