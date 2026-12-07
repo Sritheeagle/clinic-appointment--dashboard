@@ -271,18 +271,21 @@ async function sendDoctorList(prisma: PrismaClient, to: string, now = new Date()
   let availableDoctors = await findAvailableDoctorsWithSlots(prisma, targetDate, now)
 
   if (availableDoctors.length === 0) {
-    const tomorrowKey = addDays(todayKey, 1)
-    const tomorrowDoctors = await findAvailableDoctorsWithSlots(prisma, tomorrowKey, now)
-    if (tomorrowDoctors.length > 0) {
-      targetDate = tomorrowKey
-      availableDoctors = tomorrowDoctors
+    for (let offset = 1; offset <= 7; offset += 1) {
+      const candidateKey = addDays(todayKey, offset)
+      const candidateDoctors = await findAvailableDoctorsWithSlots(prisma, candidateKey, now)
+      if (candidateDoctors.length > 0) {
+        targetDate = candidateKey
+        availableDoctors = candidateDoctors
+        break
+      }
     }
   }
 
   if (availableDoctors.length === 0) {
     await notifyWhatsAppReply(
       to,
-      'No doctors have open OP slots remaining for today or tomorrow. Please check back later.',
+      'No doctors have open OP slots in the next 7 days. Please check back later.',
     )
     return { status: 'no_doctors_available' as const }
   }

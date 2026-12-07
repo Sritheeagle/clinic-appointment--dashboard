@@ -443,3 +443,53 @@ test('admin can force-delete doctor with records and run demo-cleanup', async ()
     assert.equal(cleanupData.deletedSpecialtiesCount, 1)
   })
 })
+
+test('admin doctor onboarding provisions default Monday-Saturday OP schedules automatically', async () => {
+  let capturedCreateData = null
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const prisma = {
+    $transaction: async (callback) => callback({
+      user: {
+        create: async ({ data }) => {
+          capturedCreateData = data
+          return {
+            id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+            email: data.email,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            role: data.role,
+            doctorProfile: { id: 'c8cc692b-553b-44e1-b731-6e25b4bde0a8', specialtyId },
+          }
+        },
+      },
+    }),
+  }
+  const adminToken = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: '7c7cfdfb-100f-45bf-b642-35b21ade30b1', issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/admin/users`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        firstName: 'Kavya',
+        lastName: 'Reddy',
+        email: 'dr.kavya@clinic.com',
+        phone: '+919876543210',
+        password: 'DoctorSecurePass!1',
+        role: 'DOCTOR',
+        specialtyId,
+      }),
+    })
+
+    assert.equal(response.status, 201)
+    assert.equal(capturedCreateData.doctorProfile.create.specialtyId, specialtyId)
+    assert.deepEqual(
+      capturedCreateData.doctorProfile.create.schedules.create.map((entry) => entry.dayOfWeek),
+      [1, 2, 3, 4, 5, 6],
+    )
+  })
+})

@@ -278,6 +278,11 @@ export function createAdminRouter(prisma: PrismaClient) {
     }
 
     const passwordHash = await bcrypt.hash(parsed.data.password, 10)
+    const defaultScheduleDays = [1, 2, 3, 4, 5, 6]
+    const defaultStartTime = timeAsDate('09:00')
+    const defaultEndTime = timeAsDate('17:00')
+    const defaultBreakStart = timeAsDate('12:00')
+    const defaultBreakEnd = timeAsDate('13:00')
     const user = await prisma.$transaction(async (transaction) => {
       const created = await transaction.user.create({
         data: {
@@ -288,7 +293,21 @@ export function createAdminRouter(prisma: PrismaClient) {
           phone: parsed.data.phone,
           role: parsed.data.role,
           doctorProfile: parsed.data.role === UserRole.DOCTOR
-            ? { create: { specialtyId: parsed.data.specialtyId! } }
+            ? {
+              create: {
+                specialtyId: parsed.data.specialtyId!,
+                schedules: {
+                  create: defaultScheduleDays.map((dayOfWeek) => ({
+                    dayOfWeek,
+                    startTime: defaultStartTime,
+                    endTime: defaultEndTime,
+                    breakStart: defaultBreakStart,
+                    breakEnd: defaultBreakEnd,
+                    slotDurationMinutes: 15,
+                  })),
+                },
+              },
+            }
             : undefined,
         },
         select: {

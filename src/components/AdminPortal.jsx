@@ -781,7 +781,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
           </section>
 
           <section className="portal-card">
-            <div className="portal-section-heading"><div><h2>Doctor onboarding</h2><p>Create a doctor or staff account and assign a specialty.</p></div></div>
+            <div className="portal-section-heading"><div><h2>Doctor onboarding</h2><p>New doctors receive default Mon–Sat (09:00–17:00) OP hours so they appear in WhatsApp &amp; Web booking right away.</p></div></div>
             <form className="portal-form" noValidate onSubmit={submitUser}>
               <div className="portal-form-pair">
                 <label htmlFor="staff-first-name">
