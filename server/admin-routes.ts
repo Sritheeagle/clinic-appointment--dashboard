@@ -513,6 +513,7 @@ export function createAdminRouter(prisma: PrismaClient) {
           { email: 'doctor.wa.verify@carepoint.local' },
           { email: { startsWith: 'race.patient.' } },
           { email: { startsWith: 'whatsapp.1555' } },
+          { firstName: 'WhatsApp', lastName: 'Test', role: UserRole.PATIENT },
           { email: { contains: 'mxcntnl6' } },
           { email: { contains: 'mxcprnji' } },
         ],

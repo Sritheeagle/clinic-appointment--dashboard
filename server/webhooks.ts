@@ -105,6 +105,11 @@ function splitName(fullName: string) {
   }
 }
 
+function isPlaceholderPatientName(firstName: string, lastName: string) {
+  return firstName.trim().toLowerCase() === 'whatsapp'
+    && ['test', 'patient'].includes(lastName.trim().toLowerCase())
+}
+
 function namesMatch(providedName: string, existingFirstName: string, existingLastName: string) {
   const normalizedProvided = providedName.trim().toLowerCase().replace(/\s+/g, ' ')
   const normalizedFirst = existingFirstName.trim().toLowerCase()
@@ -601,9 +606,13 @@ async function finalizeWhatsAppBooking(
     where: { phone: patientMobile },
     select: { id: true, firstName: true, lastName: true, role: true, isActive: true, whatsappConsent: true },
   })
+  const isPlaceholderRecord = Boolean(
+    existingByMobile && isPlaceholderPatientName(existingByMobile.firstName, existingByMobile.lastName),
+  )
 
-  if (existingByMobile && !namesMatch(patientName, existingByMobile.firstName, existingByMobile.lastName)) {
+  if (existingByMobile && !isPlaceholderRecord && !namesMatch(patientName, existingByMobile.firstName, existingByMobile.lastName)) {
     const storedName = `${existingByMobile.firstName} ${existingByMobile.lastName}`.trim()
+    await clearSession(prisma, senderPhone)
     await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveButtons(
       configuration,
       senderPhone,
@@ -669,10 +678,11 @@ async function finalizeWhatsAppBooking(
         },
         select: { id: true, firstName: true, lastName: true, role: true, isActive: true, whatsappConsent: true },
       })
-    } else if (!patient.whatsappConsent) {
+    } else if (isPlaceholderRecord || !patient.whatsappConsent) {
+      const placeholderNameUpdate = isPlaceholderRecord ? splitName(patientName) : {}
       await prisma.user.update({
         where: { id: patient.id },
-        data: { whatsappConsent: true },
+        data: { whatsappConsent: true, ...placeholderNameUpdate },
       })
     }
 

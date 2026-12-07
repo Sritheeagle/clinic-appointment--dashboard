@@ -330,6 +330,26 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       const mismatch = await sendPost(buildTextWebhook('Fever'))
       assert.equal(mismatch.json.status, 'mismatch')
       assert.match(metaPayloads.at(-1).interactive.body.text, /Mismatch Alert/)
+      assert.equal(prisma.sessions.get('+919876543210'), undefined)
+
+      // Placeholder WhatsApp Test record does not block real patient booking and updates name cleanly
+      existingUsersByPhone.set('+919876543299', {
+        id: '98cbf21d-856c-4c48-b65c-3fcf4bca9999',
+        email: 'whatsapp.919876543299@patients.carepoint.local',
+        firstName: 'WhatsApp',
+        lastName: 'Test',
+        role: 'PATIENT',
+        isActive: true,
+        whatsappConsent: true,
+      })
+      await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }, '919876543299', 'Vinay M'))
+      await sendPost(buildTextWebhook('Vinay M', '919876543299', 'Vinay M'))
+      await sendPost(buildTextWebhook('25', '919876543299', 'Vinay M'))
+      await sendPost(buildTextWebhook('+919876543299', '919876543299', 'Vinay M'))
+      const vinayBooked = await sendPost(buildTextWebhook('Cold and cough', '919876543299', 'Vinay M'))
+      assert.equal(vinayBooked.json.status, 'booked')
+      assert.equal(existingUsersByPhone.get('+919876543299').firstName, 'Vinay')
+      assert.equal(existingUsersByPhone.get('+919876543299').lastName, 'M')
 
       // 4. PENDING when booking with an unverified alternate mobile
       await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }))
@@ -339,10 +359,10 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       const pending = await sendPost(buildTextWebhook('Knee pain'))
       assert.equal(pending.json.status, 'pending')
       assert.equal(pending.json.bookingStatus, 'PENDING')
-      assert.equal(prisma.appointments[1].status, 'PENDING')
-      assert.equal(prisma.appointments[1].patientAge, 52)
-      assert.equal(prisma.appointments[1].patientMobile, '+919123456789')
-      assert.equal(prisma.appointments[1].healthIssue, 'Knee pain')
+      assert.equal(prisma.appointments[2].status, 'PENDING')
+      assert.equal(prisma.appointments[2].patientAge, 52)
+      assert.equal(prisma.appointments[2].patientMobile, '+919123456789')
+      assert.equal(prisma.appointments[2].healthIssue, 'Knee pain')
       assert.match(metaPayloads.at(-1).text.body, /PENDING VERIFICATION/)
     })
   } finally {
