@@ -1326,19 +1326,17 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       ...(where.doctorId ? { doctorId: where.doctorId } : {}),
     }
 
-    const [appointments, completedVisits, upcomingAppointments] = await Promise.all([
-      prisma.appointment.findMany({
-        where,
-        select: queueSelect,
-        orderBy: [{ doctorId: 'asc' }, { tokenNumber: 'asc' }],
-      }),
+    const [todayAppointments, upcomingAppointments] = await Promise.all([
       prisma.appointment.findMany({
         where: {
           ...where,
-          status: AppointmentStatus.COMPLETED,
+          status: { in: [...activeAppointmentStatuses, AppointmentStatus.COMPLETED] },
         },
-        select: queueSelect,
-        orderBy: [{ updatedAt: 'desc' }, { tokenNumber: 'asc' }],
+        select: {
+          ...queueSelect,
+          updatedAt: true,
+        },
+        orderBy: [{ doctorId: 'asc' }, { tokenNumber: 'asc' }],
       }),
       prisma.appointment.findMany({
         where: upcomingWhere,
@@ -1348,6 +1346,20 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       }),
     ])
     const now = new Date()
+    const appointments = []
+    const completedRaw = []
+    for (const appointment of todayAppointments) {
+      if (appointment.status === AppointmentStatus.COMPLETED) {
+        completedRaw.push(appointment)
+      } else {
+        const { updatedAt: _updatedAt, ...rest } = appointment
+        appointments.push(rest)
+      }
+    }
+    completedRaw.sort(
+      (a, b) => (b.updatedAt?.getTime?.() ?? 0) - (a.updatedAt?.getTime?.() ?? 0) || a.tokenNumber - b.tokenNumber,
+    )
+    const completedVisits = completedRaw.map(({ updatedAt: _updatedAt, ...rest }) => rest)
     const queue = appointments.map((appointment) => ({
       ...appointment,
       waitMinutes: appointment.estimatedStartTime

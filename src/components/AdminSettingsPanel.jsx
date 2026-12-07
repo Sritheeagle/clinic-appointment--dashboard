@@ -34,9 +34,9 @@ function AdminSettingsPanel({
   const [specialtyDescription, setSpecialtyDescription] = useState('')
   const [specialtyErrors, setSpecialtyErrors] = useState({})
 
-  const loadResetRequests = useCallback(async () => {
+  const loadResetRequests = useCallback(async ({ force = false } = {}) => {
     try {
-      const data = await api('/api/admin/password-reset-requests')
+      const data = await api('/api/admin/password-reset-requests', force ? { force: true } : { cacheTtlMs: 10_000 })
       setResetRequests(data.requests ?? [])
     } catch (requestError) {
       onError(requestError.message)
@@ -45,7 +45,7 @@ function AdminSettingsPanel({
 
   useEffect(() => {
     void loadResetRequests()
-  }, [loadResetRequests, users])
+  }, [loadResetRequests])
 
   const doctorAccounts = users.filter((member) => member.role === 'DOCTOR' && member.doctorProfile)
   const openRequests = resetRequests.filter((request) => request.status === 'OPEN')
@@ -103,7 +103,7 @@ function AdminSettingsPanel({
       })
       setEditingCredentialId('')
       onNotice(`Credentials updated for Dr. ${doctor.firstName} ${doctor.lastName}.`)
-      await Promise.all([onRefresh(), loadResetRequests()])
+      await Promise.all([onRefresh(), loadResetRequests({ force: true })])
     } catch (requestError) {
       onError(requestError.message)
     } finally {
@@ -130,7 +130,7 @@ function AdminSettingsPanel({
       setActiveResetDoctorId('')
       setResetPasswordValue('')
       onNotice(`Password reset saved for Dr. ${doctor.firstName} ${doctor.lastName}. Open recovery alerts were resolved.`)
-      await Promise.all([onRefresh(), loadResetRequests()])
+      await Promise.all([onRefresh(), loadResetRequests({ force: true })])
     } catch (requestError) {
       onError(requestError.message)
     } finally {
@@ -147,7 +147,7 @@ function AdminSettingsPanel({
         method: 'PATCH',
       })
       onNotice('Password recovery request dismissed.')
-      await Promise.all([onRefresh(), loadResetRequests()])
+      await Promise.all([onRefresh(), loadResetRequests({ force: true })])
     } catch (requestError) {
       onError(requestError.message)
     } finally {

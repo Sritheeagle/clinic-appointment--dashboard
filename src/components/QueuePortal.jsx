@@ -90,26 +90,33 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [isDictating, setIsDictating] = useState(false)
   const [dictationStatus, setDictationStatus] = useState('')
   const recognitionRef = useRef(null)
+  const lastRefreshAtRef = useRef(0)
+  const hasQueueDataRef = useRef(Boolean(getCachedApi('/api/queue/today', 15_000)))
 
   const prescriptionTemplates = [...defaultPrescriptionTemplates, ...customTemplates]
 
   const refresh = useCallback(async () => {
     const data = await api('/api/queue/today')
+    hasQueueDataRef.current = true
     setQueue(data.queue)
     setCompletedVisits(data.completedVisits ?? [])
     setUpcomingQueue(data.upcomingQueue ?? [])
     setRefreshedAt(data.refreshedAt)
     setTimeZone(data.timeZone)
+    lastRefreshAtRef.current = Date.now()
   }, [])
 
   useEffect(() => {
     let active = true
     let timer
 
-    const initialRequests = [refresh()]
+    const initialRequests = []
+    if (view !== 'settings' || !hasQueueDataRef.current) {
+      initialRequests.push(refresh())
+    }
     if (user.role === 'DOCTOR') {
       initialRequests.push(
-        api('/api/doctors/me').then((data) => {
+        api('/api/doctors/me', { cacheTtlMs: 30_000 }).then((data) => {
           if (active) setDoctor(data.doctor)
         }),
       )
@@ -122,6 +129,16 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       .finally(() => {
         if (active) setLoading(false)
       })
+
+    if (view === 'settings') {
+      return () => {
+        active = false
+        if (recognitionRef.current) {
+          recognitionRef.current.stop()
+          recognitionRef.current = null
+        }
+      }
+    }
 
     const pollQueue = async () => {
       if (active && document.visibilityState === 'visible') {
@@ -136,7 +153,11 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     }
 
     const onVisibilityChange = () => {
-      if (active && document.visibilityState === 'visible') {
+      if (
+        active
+        && document.visibilityState === 'visible'
+        && Date.now() - lastRefreshAtRef.current >= 3_000
+      ) {
         refresh().catch(() => undefined)
       }
     }
@@ -153,7 +174,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
         recognitionRef.current = null
       }
     }
-  }, [refresh, user.role])
+  }, [refresh, user.role, view])
 
   async function callNextPatient() {
     setCallingNext(true)

@@ -57,6 +57,7 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
 
   async function submit(event) {
     event.preventDefault()
+    if (busy) return
     setError('')
     setRecoverySuccess('')
     setBusy(true)

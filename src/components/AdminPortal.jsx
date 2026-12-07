@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, getCachedApi } from '../api.js'
 
 const loadAdminSettingsPanel = () => import('./AdminSettingsPanel.jsx')
@@ -85,7 +85,19 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [doctorBusyId, setDoctorBusyId] = useState('')
-  const [loading, setLoading] = useState(() => !getCachedApi('/api/admin/analytics', 30_000))
+  const [loading, setLoading] = useState(() => !(
+    getCachedApi('/api/admin/analytics', 30_000)
+    || (view === 'queue' && getCachedApi('/api/queue/today', 15_000))
+    || ((view === 'team' || view === 'settings') && getCachedApi('/api/admin/users', 30_000))
+  ))
+  const inFlightRefreshRef = useRef(false)
+  const lastRefreshAtRef = useRef(0)
+  const hasDataRef = useRef(Boolean(
+    getCachedApi('/api/admin/analytics', 30_000)
+    || getCachedApi('/api/admin/users', 30_000)
+    || getCachedApi('/api/queue/today', 15_000),
+  ))
+  const hasAnalyticsRef = useRef(Boolean(getCachedApi('/api/admin/analytics', 30_000)))
 
   const activeSpecialties = useMemo(() => specialties.filter((specialty) => specialty.isActive), [specialties])
   const doctors = useMemo(
@@ -97,32 +109,73 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     [users],
   )
 
-  const refresh = useCallback(async ({ silent = false } = {}) => {
+  const refresh = useCallback(async ({ silent = false, forceAll = false } = {}) => {
+    if (inFlightRefreshRef.current && silent && !forceAll) {
+      return
+    }
+
+    inFlightRefreshRef.current = true
     if (!silent) {
       setLoading(true)
     }
+
     try {
-      const requests = [
-        api('/api/admin/specialties'),
-        api('/api/admin/users'),
-        api('/api/admin/analytics'),
-      ]
-      if (view === 'dashboard' || view === 'queue') {
-        requests.push(api('/api/queue/today'))
+      const needAnalytics = forceAll || view === 'dashboard' || (view !== 'settings' && !hasAnalyticsRef.current)
+      const needQueue = forceAll || view === 'dashboard' || view === 'queue'
+      const needUsers = forceAll || view === 'dashboard' || view === 'team' || view === 'settings'
+      const needSpecialties = forceAll || view === 'team' || view === 'settings'
+
+      const tasks = []
+      const requestOptions = forceAll ? { force: true } : undefined
+
+      if (needAnalytics) {
+        const analyticsTask = api('/api/admin/analytics', requestOptions).then((analyticsData) => {
+          hasAnalyticsRef.current = true
+          hasDataRef.current = true
+          setAnalytics({ ...emptyAnalytics, ...analyticsData })
+          if (view === 'dashboard' && !silent) setLoading(false)
+        })
+        tasks.push(analyticsTask)
       }
-      const [specialtyData, userData, analyticsData, queueData] = await Promise.all(requests)
-      setSpecialties(specialtyData.specialties)
-      setUsers(userData.users)
-      setAnalytics({ ...emptyAnalytics, ...analyticsData })
-      if (queueData) {
-        setQueueItems(queueData.queue ?? [])
-        setCompletedVisits(queueData.completedVisits ?? [])
-        setUpcomingQueue(queueData.upcomingQueue ?? [])
-        if (queueData.timeZone) {
-          setQueueTimeZone(queueData.timeZone)
-        }
+
+      if (needQueue) {
+        const queueTask = api('/api/queue/today', requestOptions).then((queueData) => {
+          hasDataRef.current = true
+          setQueueItems(queueData.queue ?? [])
+          setCompletedVisits(queueData.completedVisits ?? [])
+          setUpcomingQueue(queueData.upcomingQueue ?? [])
+          if (queueData.timeZone) {
+            setQueueTimeZone(queueData.timeZone)
+          }
+          if (view === 'queue' && !silent) setLoading(false)
+        })
+        tasks.push(queueTask)
       }
+
+      if (needUsers) {
+        const usersOptions = forceAll
+          ? { force: true }
+          : (silent && view === 'dashboard' ? { cacheTtlMs: 10_000 } : undefined)
+        const usersTask = api('/api/admin/users', usersOptions).then((userData) => {
+          hasDataRef.current = true
+          setUsers(userData.users)
+          if ((view === 'team' || view === 'settings') && !silent) setLoading(false)
+        })
+        tasks.push(usersTask)
+      }
+
+      if (needSpecialties) {
+        const specialtiesTask = api('/api/admin/specialties', { cacheTtlMs: forceAll ? 0 : 60_000, ...(forceAll ? { force: true } : {}) }).then((specialtyData) => {
+          hasDataRef.current = true
+          setSpecialties(specialtyData.specialties)
+        })
+        tasks.push(specialtiesTask)
+      }
+
+      await Promise.all(tasks)
+      lastRefreshAtRef.current = Date.now()
     } finally {
+      inFlightRefreshRef.current = false
       if (!silent) {
         setLoading(false)
       }
@@ -131,25 +184,38 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
 
   useEffect(() => {
     let active = true
-    const hasWarmCache = Boolean(getCachedApi('/api/admin/analytics', 10_000))
-      && ((view !== 'dashboard' && view !== 'queue') || Boolean(getCachedApi('/api/queue/today', 10_000)))
+    let pollTimer
+    const hasWarmData = hasDataRef.current || Boolean(
+      getCachedApi('/api/admin/analytics', 30_000)
+      || (view === 'queue' && getCachedApi('/api/queue/today', 15_000))
+      || ((view === 'team' || view === 'settings') && getCachedApi('/api/admin/users', 30_000)),
+    )
 
     if (view === 'settings') {
       void loadAdminSettingsPanel()
     }
 
-    refresh({ silent: hasWarmCache }).catch((requestError) => {
+    refresh({ silent: hasWarmData }).catch((requestError) => {
       if (active) setError(requestError.message)
     })
 
-    const pollTimer = setInterval(() => {
-      if (active && document.visibilityState === 'visible') {
-        refresh({ silent: true }).catch(() => undefined)
-      }
-    }, 5_000)
+    const pollIntervalMs = view === 'dashboard' || view === 'queue' ? 5_000 : 15_000
+    const schedulePoll = () => {
+      pollTimer = setTimeout(async () => {
+        if (active && document.visibilityState === 'visible') {
+          await refresh({ silent: true }).catch(() => undefined)
+        }
+        if (active) schedulePoll()
+      }, pollIntervalMs)
+    }
+    schedulePoll()
 
     const onVisibilityChange = () => {
-      if (active && document.visibilityState === 'visible') {
+      if (
+        active
+        && document.visibilityState === 'visible'
+        && Date.now() - lastRefreshAtRef.current >= 3_000
+      ) {
         refresh({ silent: true }).catch(() => undefined)
       }
     }
@@ -157,7 +223,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
 
     return () => {
       active = false
-      clearInterval(pollTimer)
+      clearTimeout(pollTimer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [refresh, view])
@@ -517,7 +583,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
               Overview
             </button>
           )}
-          <button type="button" className="portal-secondary-button" disabled={loading} onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
+          <button type="button" className="portal-secondary-button" disabled={loading} onClick={() => refresh({ forceAll: true }).catch((requestError) => setError(requestError.message))}>
             {loading ? 'Refreshing…' : 'Refresh'}
           </button>
         </div>
@@ -1099,7 +1165,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
             specialties={specialties}
             loading={loading}
             busy={busy}
-            onRefresh={() => refresh({ silent: true })}
+            onRefresh={() => refresh({ silent: true, forceAll: true })}
             onCreateSpecialty={createSpecialty}
             onToggleSpecialty={toggleSpecialty}
             onDemoCleanup={runDemoCleanup}

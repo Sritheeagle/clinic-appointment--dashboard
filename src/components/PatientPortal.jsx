@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ApiError, api } from '../api.js'
+import { ApiError, api, getCachedApi } from '../api.js'
 
 const activeStatuses = ['IN_CONSULTATION', 'IN_QUEUE', 'CONFIRMED']
 
@@ -53,18 +53,30 @@ function formatCountdown(targetIso, nowMs) {
 function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const today = useMemo(() => localDateKey(new Date()), [])
   const [date, setDate] = useState(today)
-  const [specialties, setSpecialties] = useState([])
-  const [loadingSpecialties, setLoadingSpecialties] = useState(true)
-  const [loadingAppointments, setLoadingAppointments] = useState(true)
-  const [specialtyId, setSpecialtyId] = useState('')
+  const [specialties, setSpecialties] = useState(
+    () => getCachedApi('/api/specialties', 60_000)?.specialties ?? [],
+  )
+  const [loadingSpecialties, setLoadingSpecialties] = useState(
+    () => !getCachedApi('/api/specialties', 60_000),
+  )
+  const [loadingAppointments, setLoadingAppointments] = useState(
+    () => !getCachedApi('/api/appointments', 15_000),
+  )
+  const [specialtyId, setSpecialtyId] = useState(
+    () => getCachedApi('/api/specialties', 60_000)?.specialties?.[0]?.id ?? '',
+  )
   const [doctors, setDoctors] = useState([])
   const [availabilityReason, setAvailabilityReason] = useState(null)
   const [nextAvailableDate, setNextAvailableDate] = useState(null)
   const [nextAvailableByDoctor, setNextAvailableByDoctor] = useState([])
   const [preferredDoctorId, setPreferredDoctorId] = useState('')
-  const [appointments, setAppointments] = useState([])
+  const [appointments, setAppointments] = useState(
+    () => getCachedApi('/api/appointments', 15_000)?.appointments ?? [],
+  )
   const [historyFilter, setHistoryFilter] = useState('all')
-  const [timeZone, setTimeZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [timeZone, setTimeZone] = useState(
+    () => getCachedApi('/api/appointments', 15_000)?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+  )
   const [selectedSlot, setSelectedSlot] = useState(null)
   const [slotsStatus, setSlotsStatus] = useState('idle')
   const [slotsError, setSlotsError] = useState('')
@@ -77,11 +89,13 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [notice, setNotice] = useState('')
   const [now, setNow] = useState(() => Date.now())
   const slotsRequestIdRef = useRef(0)
+  const lastAppointmentsRefreshRef = useRef(0)
 
   const refreshAppointments = useCallback(async () => {
     const data = await api('/api/appointments')
     setAppointments(data.appointments)
     setTimeZone(data.timeZone)
+    lastAppointmentsRefreshRef.current = Date.now()
   }, [])
 
   const resetPendingSlotState = useCallback(() => {
@@ -113,7 +127,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
   useEffect(() => {
     let active = true
-    const specialtiesRequest = api('/api/specialties')
+    const specialtiesRequest = api('/api/specialties', { cacheTtlMs: 60_000 })
       .then(({ specialties: availableSpecialties }) => {
         if (!active) return
         setSpecialties(availableSpecialties)
@@ -197,16 +211,27 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
   useEffect(() => {
     let active = true
-    const timer = setInterval(() => {
-      if (active && document.visibilityState === 'visible') {
-        refreshAppointments().catch((requestError) => {
-          if (active) setError(requestError.message)
-        })
-      }
-    }, 10_000)
+    let timer
+    const scheduleRefresh = () => {
+      timer = setTimeout(async () => {
+        if (active && document.visibilityState === 'visible') {
+          try {
+            await refreshAppointments()
+          } catch (requestError) {
+            if (active) setError(requestError.message)
+          }
+        }
+        if (active) scheduleRefresh()
+      }, 10_000)
+    }
+    scheduleRefresh()
 
     const onVisibilityChange = () => {
-      if (active && document.visibilityState === 'visible') {
+      if (
+        active
+        && document.visibilityState === 'visible'
+        && Date.now() - lastAppointmentsRefreshRef.current >= 4_000
+      ) {
         refreshAppointments().catch(() => undefined)
       }
     }
@@ -214,7 +239,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
     return () => {
       active = false
-      clearInterval(timer)
+      clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [refreshAppointments])

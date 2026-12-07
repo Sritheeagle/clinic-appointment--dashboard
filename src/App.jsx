@@ -16,7 +16,40 @@ const DoctorDashboard = lazy(loadDoctorDashboard)
 const PatientPortal = lazy(loadPatientPortal)
 const QueuePortal = lazy(loadQueuePortal)
 
-function preloadDashboardChunk(role) {
+function prefetchDashboardData(role, path = '') {
+  if (role === 'ADMIN') {
+    if (path === '/admin/queue') {
+      void api('/api/queue/today').catch(() => undefined)
+      return
+    }
+    if (path === '/admin/team' || path === '/admin/settings') {
+      void api('/api/admin/users').catch(() => undefined)
+      void api('/api/admin/specialties', { cacheTtlMs: 60_000 }).catch(() => undefined)
+      return
+    }
+    void api('/api/admin/analytics').catch(() => undefined)
+    void api('/api/admin/users').catch(() => undefined)
+    void api('/api/queue/today').catch(() => undefined)
+    return
+  }
+
+  if (role === 'DOCTOR') {
+    void api('/api/queue/today').catch(() => undefined)
+    void api('/api/doctors/me', { cacheTtlMs: 30_000 }).catch(() => undefined)
+    return
+  }
+
+  if (role === 'STAFF') {
+    void api('/api/queue/today').catch(() => undefined)
+    return
+  }
+
+  void api('/api/specialties', { cacheTtlMs: 60_000 }).catch(() => undefined)
+  void api('/api/appointments').catch(() => undefined)
+}
+
+function preloadDashboardChunk(role, path = '') {
+  prefetchDashboardData(role, path)
   if (role === 'ADMIN') return loadAdminPortal()
   if (role === 'DOCTOR') return loadDoctorDashboard()
   if (role === 'STAFF') return loadQueuePortal()
@@ -68,6 +101,7 @@ function App() {
   function navigateToRoleHome(authenticatedUser) {
     const path = getAuthenticatedPath(authenticatedUser.role, window.location.pathname)
     navigate(path, { replace: true })
+    return path
   }
 
   useEffect(() => {
@@ -101,8 +135,8 @@ function App() {
     api('/api/auth/me')
       .then(({ user: sessionUser }) => {
         if (active) {
-          void preloadDashboardChunk(sessionUser.role)
           const targetPath = getAuthenticatedPath(sessionUser.role, window.location.pathname)
+          void preloadDashboardChunk(sessionUser.role, targetPath)
           if (window.location.pathname !== targetPath) {
             window.history.replaceState(null, '', targetPath)
           }
@@ -175,8 +209,8 @@ function App() {
           }}
           onAuthenticated={(authenticatedUser) => {
             setSessionError('')
-            void preloadDashboardChunk(authenticatedUser.role)
-            navigateToRoleHome(authenticatedUser)
+            const targetPath = navigateToRoleHome(authenticatedUser)
+            void preloadDashboardChunk(authenticatedUser.role, targetPath)
             setUser(authenticatedUser)
           }}
         />
