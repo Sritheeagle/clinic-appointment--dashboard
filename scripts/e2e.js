@@ -273,8 +273,10 @@ async function main() {
     const doctorProfile = await request(baseUrl, '/api/doctors/me', { cookie: doctorCookie })
     assertStatus(doctorProfile, 200, 'Doctor profile and schedule access')
     assert.equal(doctorProfile.data.doctor.specialty.id, createdSpecialtyId)
-    assert.equal(doctorProfile.data.doctor.schedules[0].dayOfWeek, weekday)
-    assert.equal(doctorProfile.data.doctor.schedules[0].slotDurationMinutes, 15)
+    const weekdaySchedule = doctorProfile.data.doctor.schedules.find((entry) => entry.dayOfWeek === weekday)
+    assert.ok(weekdaySchedule, 'Doctor schedule must include the configured weekday.')
+    assert.equal(weekdaySchedule.dayOfWeek, weekday)
+    assert.equal(weekdaySchedule.slotDurationMinutes, 15)
 
     const updatedSchedule = await request(
       baseUrl,
