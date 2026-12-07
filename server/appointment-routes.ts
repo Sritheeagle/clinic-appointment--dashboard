@@ -872,7 +872,13 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       },
     } as const
 
-    const [appointments, completedVisits] = await Promise.all([
+    const upcomingWhere: Prisma.AppointmentWhereInput = {
+      appointmentDate: { gt: appointmentDateValue(getClinicDateKey(new Date(), timeZone)) },
+      status: { in: activeAppointmentStatuses },
+      ...(where.doctorId ? { doctorId: where.doctorId } : {}),
+    }
+
+    const [appointments, completedVisits, upcomingAppointments] = await Promise.all([
       prisma.appointment.findMany({
         where,
         select: queueSelect,
@@ -886,6 +892,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         select: queueSelect,
         orderBy: [{ updatedAt: 'desc' }, { tokenNumber: 'asc' }],
       }),
+      prisma.appointment.findMany({
+        where: upcomingWhere,
+        select: queueSelect,
+        orderBy: [{ appointmentDate: 'asc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
+        take: 50,
+      }),
     ])
     const now = new Date()
     const queue = appointments.map((appointment) => ({
@@ -894,8 +906,19 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         ? Math.max(0, Math.ceil((appointment.estimatedStartTime.getTime() - now.getTime()) / 60_000))
         : appointment.status === AppointmentStatus.IN_QUEUE ? 0 : null,
     }))
+    const upcomingQueue = upcomingAppointments.map((appointment) => ({
+      ...appointment,
+      waitMinutes: null,
+    }))
 
-    response.json({ date, queue, completedVisits, refreshedAt: now.toISOString(), timeZone })
+    response.json({
+      date,
+      queue,
+      completedVisits,
+      upcomingQueue,
+      refreshedAt: now.toISOString(),
+      timeZone,
+    })
   })
 
   router.patch('/doctors/me/availability', authenticate, async (request, response) => {

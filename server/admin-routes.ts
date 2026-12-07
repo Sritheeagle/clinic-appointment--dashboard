@@ -720,7 +720,14 @@ export function createAdminRouter(prisma: PrismaClient) {
   router.get('/analytics', async (_request, response) => {
     const clinicDate = getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')
     const today = new Date(`${clinicDate}T00:00:00.000Z`)
-    const [activeSpecialties, doctorStats, appointmentCounts, completedToday, openPasswordResetRequests] = await Promise.all([
+    const [
+      activeSpecialties,
+      doctorStats,
+      appointmentCounts,
+      completedToday,
+      upcomingOpsCount,
+      openPasswordResetRequests,
+    ] = await Promise.all([
       prisma.specialty.count({ where: { isActive: true } }),
       getDoctorAvailabilityStats(prisma),
       prisma.appointment.groupBy({
@@ -739,6 +746,14 @@ export function createAdminRouter(prisma: PrismaClient) {
           },
         })
         : Promise.resolve(0),
+      typeof prisma.appointment.count === 'function'
+        ? prisma.appointment.count({
+          where: {
+            appointmentDate: { gt: today },
+            status: { in: activeQueueStatuses },
+          },
+        })
+        : Promise.resolve(0),
       typeof prisma.passwordResetRequest?.count === 'function'
         ? prisma.passwordResetRequest.count({ where: { status: 'OPEN' } })
         : Promise.resolve(0),
@@ -750,6 +765,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       activeSpecialties,
       ...doctorStats,
       completedToday,
+      upcomingOpsCount,
       totalOpsToday: activeAppointmentsToday + completedToday,
       openPasswordResetRequests,
       appointmentsToday: Object.fromEntries(

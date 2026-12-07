@@ -12,9 +12,18 @@ const emptyAnalytics = {
   inactiveDoctors: 0,
   totalDoctors: 0,
   completedToday: 0,
+  upcomingOpsCount: 0,
   totalOpsToday: 0,
   openPasswordResetRequests: 0,
   appointmentsToday: {},
+}
+
+function formatQueueDate(value) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value))
+}
+
+function formatQueueTime(value, timeZone) {
+  return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone }).format(new Date(value))
 }
 const phonePattern = /^\+[1-9]\d{7,14}$/
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -45,6 +54,12 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   )
   const [completedVisits, setCompletedVisits] = useState(
     () => getCachedApi('/api/queue/today', 15_000)?.completedVisits ?? [],
+  )
+  const [upcomingQueue, setUpcomingQueue] = useState(
+    () => getCachedApi('/api/queue/today', 15_000)?.upcomingQueue ?? [],
+  )
+  const [queueTimeZone, setQueueTimeZone] = useState(
+    () => getCachedApi('/api/queue/today', 15_000)?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
   )
   const [analytics, setAnalytics] = useState(
     () => getCachedApi('/api/admin/analytics', 30_000) ?? emptyAnalytics,
@@ -101,6 +116,10 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       if (queueData) {
         setQueueItems(queueData.queue ?? [])
         setCompletedVisits(queueData.completedVisits ?? [])
+        setUpcomingQueue(queueData.upcomingQueue ?? [])
+        if (queueData.timeZone) {
+          setQueueTimeZone(queueData.timeZone)
+        }
       }
     } finally {
       if (!silent) {
@@ -484,7 +503,10 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
               <article className="portal-card metric-card metric-card-primary">
                 <span>Total OPs Today</span>
                 <strong>{totalOpsToday}</strong>
-                <small>{activeAppointmentCount} active · {completedTodayCount} seen</small>
+                <small>
+                  {activeAppointmentCount} active · {completedTodayCount} seen
+                  {analytics.upcomingOpsCount > 0 ? ` · ${analytics.upcomingOpsCount} upcoming` : ''}
+                </small>
               </article>
               <article className="portal-card metric-card">
                 <span>Active OP Queue</span>
@@ -684,6 +706,67 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
               </div>
             )}
           </section>
+
+          {upcomingQueue.length > 0 && (
+            <section className="portal-card" id="admin-upcoming-queue" style={{ gridColumn: '1 / -1' }}>
+              <div className="portal-section-heading">
+                <div>
+                  <h2>Upcoming OP bookings</h2>
+                  <p>{upcomingQueue.length} upcoming appointment{upcomingQueue.length === 1 ? '' : 's'} scheduled for upcoming clinic days.</p>
+                </div>
+              </div>
+              <div className="queue-list">
+                {upcomingQueue.map((appointment) => (
+                  <article className="queue-row" key={appointment.id}>
+                    <div className="token-number">#{appointment.tokenNumber}</div>
+                    <div className="queue-patient">
+                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                      <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                      <small>
+                        {formatQueueDate(appointment.appointmentDate)} · {formatQueueTime(appointment.startTime, queueTimeZone)}
+                        {appointment.healthIssue ? ` · Issue: ${appointment.healthIssue}` : ''}
+                      </small>
+                    </div>
+                    <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
+                      {appointment.status.replaceAll('_', ' ')}
+                    </span>
+                    <div className="queue-actions">
+                      {appointment.status === 'PENDING' && (
+                        <>
+                          <button
+                            type="button"
+                            className="portal-primary-button"
+                            disabled={doctorBusyId === appointment.id}
+                            onClick={() => updateQueueStatus(appointment, 'CONFIRMED')}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="portal-danger-button"
+                            disabled={doctorBusyId === appointment.id}
+                            onClick={() => updateQueueStatus(appointment, 'CANCELLED')}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      )}
+                      {appointment.status === 'CONFIRMED' && (
+                        <button
+                          type="button"
+                          className="portal-danger-button"
+                          disabled={doctorBusyId === appointment.id}
+                          onClick={() => updateQueueStatus(appointment, 'NO_SHOW')}
+                        >
+                          Cancel / No-show
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
 
           {completedVisits.length > 0 && (
             <section className="portal-card" style={{ gridColumn: '1 / -1' }}>

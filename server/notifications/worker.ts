@@ -104,7 +104,8 @@ export function startNotificationWorker() {
               lastError: null,
             },
           })
-        } catch {
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'WhatsApp template delivery failed.'
           const attemptsExhausted = notification.attempts >= maxAttempts
           const backoffMs = Math.min(30_000 * (2 ** (notification.attempts - 1)), 60 * 60_000)
           await prisma.notificationOutbox.update({
@@ -113,10 +114,10 @@ export function startNotificationWorker() {
               status: attemptsExhausted ? NotificationStatus.FAILED : NotificationStatus.PENDING,
               nextAttemptAt: new Date(Date.now() + backoffMs),
               lockedAt: null,
-              lastError: 'WhatsApp template delivery failed.',
+              lastError: message.slice(0, 500),
             },
           })
-          console.error('WhatsApp notification delivery failed.')
+          console.error('WhatsApp notification delivery failed:', message)
         }
       }
     } catch (error) {

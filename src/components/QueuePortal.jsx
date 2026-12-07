@@ -21,6 +21,7 @@ function formatDate(value) {
 function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [queue, setQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.queue ?? [])
   const [completedVisits, setCompletedVisits] = useState(() => getCachedApi('/api/queue/today', 15_000)?.completedVisits ?? [])
+  const [upcomingQueue, setUpcomingQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.upcomingQueue ?? [])
   const [doctor, setDoctor] = useState(() => (user.role === 'DOCTOR' ? getCachedApi('/api/doctors/me', 30_000)?.doctor ?? null : null))
   const [loading, setLoading] = useState(() => !getCachedApi('/api/queue/today', 15_000))
   const [queueFilter, setQueueFilter] = useState('all')
@@ -40,6 +41,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     const data = await api('/api/queue/today')
     setQueue(data.queue)
     setCompletedVisits(data.completedVisits ?? [])
+    setUpcomingQueue(data.upcomingQueue ?? [])
     setRefreshedAt(data.refreshedAt)
     setTimeZone(data.timeZone)
   }, [])
@@ -473,6 +475,37 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           </div>
         )}
       </section>
+
+      {upcomingQueue.length > 0 && (
+        <section className="portal-card" id="upcoming-appointments">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Upcoming OP bookings</h2>
+              <p>{upcomingQueue.length} confirmed or pending appointment{upcomingQueue.length === 1 ? '' : 's'} scheduled for upcoming days.</p>
+            </div>
+          </div>
+          <div className="queue-list">
+            {upcomingQueue.map((appointment) => {
+              const name = `${appointment.patient.firstName} ${appointment.patient.lastName}`
+              return (
+                <article className="queue-row" key={appointment.id}>
+                  <div className="token-number">#{appointment.tokenNumber}</div>
+                  <div className="queue-patient">
+                    <strong>{name}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                    <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                    {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
+                  </div>
+                  <div className="queue-time">
+                    <strong>{formatDate(appointment.appointmentDate)} · {formatTime(appointment.startTime, timeZone)}</strong>
+                    <span>Scheduled</span>
+                  </div>
+                  <span className={`status-badge status-${appointment.status.toLowerCase()}`}>{appointment.status.replaceAll('_', ' ')}</span>
+                </article>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {completedVisits.length > 0 && (
         <section className="portal-card">
