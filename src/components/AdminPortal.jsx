@@ -31,6 +31,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   const [specialties, setSpecialties] = useState([])
   const [users, setUsers] = useState([])
   const [queueItems, setQueueItems] = useState([])
+  const [completedVisits, setCompletedVisits] = useState([])
   const [analytics, setAnalytics] = useState(emptyAnalytics)
   const [specialtyName, setSpecialtyName] = useState('')
   const [specialtyDescription, setSpecialtyDescription] = useState('')
@@ -84,6 +85,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       setAnalytics(analyticsData)
       if (queueData) {
         setQueueItems(queueData.queue ?? [])
+        setCompletedVisits(queueData.completedVisits ?? [])
       }
     } finally {
       setLoading(false)
@@ -421,13 +423,34 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                   <article className="queue-row" key={appointment.id}>
                     <div className="token-number">#{appointment.tokenNumber}</div>
                     <div className="queue-patient">
-                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}</strong>
+                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
                       <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                      {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
                     </div>
                     <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
                       {appointment.status.replaceAll('_', ' ')}
                     </span>
                     <div className="queue-actions">
+                      {appointment.status === 'PENDING' && (
+                        <>
+                          <button
+                            type="button"
+                            className="portal-primary-button"
+                            disabled={doctorBusyId === appointment.id}
+                            onClick={() => updateQueueStatus(appointment, 'CONFIRMED')}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="portal-danger-button"
+                            disabled={doctorBusyId === appointment.id}
+                            onClick={() => updateQueueStatus(appointment, 'CANCELLED')}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      )}
                       {appointment.status === 'CONFIRMED' && (
                         <button
                           type="button"
@@ -453,6 +476,40 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 ))}
               </div>
             )}
+          </section>
+        )}
+
+        {showLiveQueue && completedVisits.length > 0 && (
+          <section className="portal-card" style={{ gridColumn: '1 / -1' }}>
+            <div className="portal-section-heading">
+              <div>
+                <h2>Completed consultations today</h2>
+                <p>Post-consultation symptoms, medications, and treatment notes synced from doctors.</p>
+              </div>
+            </div>
+            <div className="queue-list">
+              {completedVisits.map((visit) => (
+                <article className="queue-row" key={visit.id}>
+                  <div className="token-number">#{visit.tokenNumber}</div>
+                  <div className="queue-patient">
+                    <strong>{visit.patient.firstName} {visit.patient.lastName}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
+                    <span>{visit.specialty.name} · Dr. {visit.doctor.user.firstName} {visit.doctor.user.lastName}</span>
+                    {visit.healthIssue && <small>Reported issue: {visit.healthIssue}</small>}
+                  </div>
+                  <span className="status-badge status-completed">COMPLETED</span>
+                  {visit.medicalHistory && (
+                    <div className="queue-row-details">
+                      <article className="history-record">
+                        <strong>{visit.medicalHistory.diagnosis}</strong>
+                        <span>Symptoms: {visit.medicalHistory.symptoms}</span>
+                        <span>Medications: {visit.medicalHistory.prescriptions || 'None recorded'}</span>
+                        {visit.medicalHistory.notes && <span>Treatment notes: {visit.medicalHistory.notes}</span>}
+                      </article>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
           </section>
         )}
 

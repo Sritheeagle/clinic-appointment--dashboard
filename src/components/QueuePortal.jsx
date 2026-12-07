@@ -20,6 +20,7 @@ function formatDate(value) {
 
 function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [queue, setQueue] = useState([])
+  const [completedVisits, setCompletedVisits] = useState([])
   const [doctor, setDoctor] = useState(null)
   const [loading, setLoading] = useState(true)
   const [queueFilter, setQueueFilter] = useState('all')
@@ -38,6 +39,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const refresh = useCallback(async () => {
     const data = await api('/api/queue/today')
     setQueue(data.queue)
+    setCompletedVisits(data.completedVisits ?? [])
     setRefreshedAt(data.refreshedAt)
     setTimeZone(data.timeZone)
   }, [])
@@ -142,14 +144,18 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     setRecordBusy(true)
     setError('')
     try {
-      const result = await api('/api/doctor/records', {
-        method: 'POST',
-        body: JSON.stringify({
-          appointmentId: recordAppointment.id,
-          ...recordForm,
-          followUpDate: recordForm.followUpDate || null,
-        }),
-      })
+      const isEdit = recordAppointment.status === 'COMPLETED'
+      const result = await api(
+        isEdit ? `/api/doctor/records/${recordAppointment.id}` : '/api/doctor/records',
+        {
+          method: isEdit ? 'PUT' : 'POST',
+          body: JSON.stringify({
+            appointmentId: recordAppointment.id,
+            ...recordForm,
+            followUpDate: recordForm.followUpDate || null,
+          }),
+        },
+      )
       setHistoryByPatientId((current) => {
         const updated = { ...current }
         delete updated[recordAppointment.patient.id]
@@ -304,6 +310,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           <div className="queue-list">
             {filteredQueue.map((appointment) => {
               const status = appointment.status
+              const canApprove = status === 'PENDING' && ['STAFF', 'ADMIN'].includes(user.role)
+              const canCancelPending = status === 'PENDING' && ['STAFF', 'ADMIN'].includes(user.role)
               const canCheckIn = status === 'CONFIRMED'
               const canStart = status === 'IN_QUEUE' && user.role === 'DOCTOR'
               const canComplete = status === 'IN_CONSULTATION' && user.role === 'DOCTOR'
@@ -315,8 +323,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 <article className="queue-row" key={appointment.id}>
                   <div className="token-number">#{appointment.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}</strong>
+                    <strong>{name}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
                     <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
+                    {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
                   </div>
                   <div className="queue-time">
                     <strong>{formatTime(appointment.startTime, timeZone)}</strong>
@@ -339,6 +348,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                           : historyOpenPatientId === appointment.patient.id ? 'Hide history' : 'View history'}
                       </button>
                     )}
+                    {canApprove && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'CONFIRMED')}>Approve</button>}
+                    {canCancelPending && <button type="button" className="portal-danger-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'CANCELLED')}>Cancel</button>}
                     {canCheckIn && <button type="button" className="portal-secondary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'IN_QUEUE')}>Check in</button>}
                     {canStart && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'IN_CONSULTATION')}>Start visit</button>}
                     {canComplete && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => { setError(''); setRecordForm(emptyRecord); setRecordAppointment(appointment) }}>Record &amp; complete</button>}
@@ -367,7 +378,11 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                     <form className="visit-record-form" onSubmit={saveVisitRecord}>
                       <div>
                         <h3>Visit record for {name}</h3>
-                        <p>Saving this record will complete the appointment.</p>
+                        <p>
+                          {recordAppointment.status === 'COMPLETED'
+                            ? 'Update symptoms, medications, and treatment notes. Changes sync to patient and admin views.'
+                            : 'Saving this record will complete the appointment.'}
+                        </p>
                       </div>
                       <label>
                         Symptoms
@@ -378,11 +393,11 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                         <textarea required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
                       </label>
                       <label>
-                        Prescriptions / medicines
+                        Medications / prescriptions
                         <textarea maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
                       </label>
                       <label>
-                        Notes
+                        Treatment notes
                         <textarea maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
                       </label>
                       <label>
@@ -391,7 +406,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                       </label>
                       <div className="visit-record-actions">
                         <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
-                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>{recordBusy ? 'Saving…' : 'Save record & complete'}</button>
+                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>
+                          {recordBusy ? 'Saving…' : recordAppointment.status === 'COMPLETED' ? 'Update visit notes' : 'Save record & complete'}
+                        </button>
                       </div>
                     </form>
                   )}
@@ -401,6 +418,101 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           </div>
         )}
       </section>
+
+      {completedVisits.length > 0 && (
+        <section className="portal-card">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Completed visits today</h2>
+              <p>Review or update post-consultation symptoms, medications, and treatment notes.</p>
+            </div>
+          </div>
+          <div className="queue-list">
+            {completedVisits.map((visit) => {
+              const name = `${visit.patient.firstName} ${visit.patient.lastName}`
+              const existingRecord = visit.medicalHistory
+
+              return (
+                <article className="queue-row" key={visit.id}>
+                  <div className="token-number">#{visit.tokenNumber}</div>
+                  <div className="queue-patient">
+                    <strong>{name}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
+                    <span>{visit.specialty.name} · {formatTime(visit.startTime, timeZone)}</span>
+                    {visit.healthIssue && <small>Reported issue: {visit.healthIssue}</small>}
+                  </div>
+                  <span className="status-badge status-completed">COMPLETED</span>
+                  <div className="queue-actions">
+                    {user.role === 'DOCTOR' && (
+                      <button
+                        type="button"
+                        className="portal-secondary-button"
+                        onClick={() => {
+                          setError('')
+                          setRecordAppointment(visit)
+                          setRecordForm({
+                            symptoms: existingRecord?.symptoms ?? visit.healthIssue ?? '',
+                            diagnosis: existingRecord?.diagnosis ?? '',
+                            prescriptions: existingRecord?.prescriptions ?? '',
+                            notes: existingRecord?.notes ?? '',
+                            followUpDate: existingRecord?.followUpDate
+                              ? new Date(existingRecord.followUpDate).toISOString().slice(0, 10)
+                              : '',
+                          })
+                        }}
+                      >
+                        {existingRecord ? 'Update visit notes' : 'Add visit notes'}
+                      </button>
+                    )}
+                  </div>
+                  {existingRecord && (
+                    <div className="queue-row-details">
+                      <article className="history-record">
+                        <strong>{existingRecord.diagnosis}</strong>
+                        <span>Symptoms: {existingRecord.symptoms}</span>
+                        <span>Medications: {existingRecord.prescriptions || 'None recorded'}</span>
+                        {existingRecord.notes && <span>Treatment notes: {existingRecord.notes}</span>}
+                        <span>Follow-up: {existingRecord.followUpDate ? formatDate(existingRecord.followUpDate) : 'Not scheduled'}</span>
+                      </article>
+                    </div>
+                  )}
+                  {recordAppointment?.id === visit.id && (
+                    <form className="visit-record-form" onSubmit={saveVisitRecord}>
+                      <div>
+                        <h3>Post-consultation notes for {name}</h3>
+                        <p>Updates sync immediately to the patient and admin views.</p>
+                      </div>
+                      <label>
+                        Symptoms
+                        <textarea required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
+                      </label>
+                      <label>
+                        Diagnosis
+                        <textarea required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
+                      </label>
+                      <label>
+                        Medications / prescriptions
+                        <textarea maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
+                      </label>
+                      <label>
+                        Treatment notes
+                        <textarea maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
+                      </label>
+                      <label>
+                        Follow-up date
+                        <input type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
+                      </label>
+                      <div className="visit-record-actions">
+                        <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
+                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>{recordBusy ? 'Saving…' : 'Save updated notes'}</button>
+                      </div>
+                    </form>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+        </section>
+      )}
     </div>
   )
 }

@@ -14,17 +14,32 @@ export type CreateAppointmentInput = {
   appointmentDate: string
   requestedStart: Date
   timeZone: string
+  status?: typeof AppointmentStatus.CONFIRMED | typeof AppointmentStatus.PENDING
+  patientAge?: number | null
+  patientMobile?: string | null
+  healthIssue?: string | null
 }
 
 /**
- * Validates slot availability under a doctor row lock, creates a CONFIRMED appointment
- * with the next sequential token number, and enqueues its WhatsApp confirmation job.
+ * Validates slot availability under a doctor row lock, creates an appointment
+ * with the next sequential token number, and enqueues confirmation when CONFIRMED.
  */
 export async function createConfirmedAppointment(
   prisma: PrismaClient,
   input: CreateAppointmentInput,
 ) {
-  const { patientId, doctorId, specialtyId, appointmentDate, requestedStart, timeZone } = input
+  const {
+    patientId,
+    doctorId,
+    specialtyId,
+    appointmentDate,
+    requestedStart,
+    timeZone,
+    status = AppointmentStatus.CONFIRMED,
+    patientAge = null,
+    patientMobile = null,
+    healthIssue = null,
+  } = input
 
   return prisma.$transaction(async (transaction) => {
     await transaction.$queryRaw(Prisma.sql`
@@ -94,8 +109,11 @@ export async function createConfirmedAppointment(
         appointmentDate: dateValue,
         startTime: requestedStart,
         endTime: new Date(selectedSlot.endTime),
-        status: AppointmentStatus.CONFIRMED,
+        status,
         tokenNumber: (previousAppointment?.tokenNumber ?? 0) + 1,
+        patientAge,
+        patientMobile,
+        healthIssue,
       },
       select: {
         id: true,
@@ -107,13 +125,18 @@ export async function createConfirmedAppointment(
         endTime: true,
         status: true,
         tokenNumber: true,
+        patientAge: true,
+        patientMobile: true,
+        healthIssue: true,
         estimatedStartTime: true,
         patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
         doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
         specialty: { select: { id: true, name: true } },
       },
     })
-    const notificationQueued = await enqueueBookingConfirmation(transaction, appointment)
+    const notificationQueued = status === AppointmentStatus.CONFIRMED
+      ? await enqueueBookingConfirmation(transaction, appointment)
+      : false
 
     return { appointment, notificationQueued }
   })

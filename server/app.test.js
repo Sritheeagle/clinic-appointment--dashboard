@@ -374,10 +374,23 @@ test('patient appointments endpoint selects only required dashboard fields', asy
       startTime: true,
       status: true,
       tokenNumber: true,
+      patientAge: true,
+      healthIssue: true,
       estimatedStartTime: true,
       patient: { select: { id: true } },
       doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
       specialty: { select: { id: true, name: true } },
+      medicalHistory: {
+        select: {
+          id: true,
+          symptoms: true,
+          diagnosis: true,
+          prescriptions: true,
+          notes: true,
+          followUpDate: true,
+          createdAt: true,
+        },
+      },
     })
   })
 })
@@ -442,5 +455,75 @@ test('patient appointments endpoint includes servingTokenNumber for active booki
     assert.equal(response.status, 200)
     assert.equal(payload.appointments[0].tokenNumber, 5)
     assert.equal(payload.appointments[0].servingTokenNumber, 3)
+  })
+})
+
+test('doctor can update symptoms, medications, and treatment notes post-consultation', async () => {
+  const doctorUserId = '7c7cfdfb-100f-45bf-b642-35b21ade30b1'
+  const doctorProfileId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const appointmentId = '11111111-1111-4111-8111-111111111111'
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  let updatedRecordData = null
+  const prisma = {
+    doctorProfile: {
+      findUnique: async () => ({ id: doctorProfileId }),
+    },
+    appointment: {
+      findUnique: async () => ({
+        id: appointmentId,
+        doctorId: doctorProfileId,
+        patientId,
+        appointmentDate: new Date('2026-12-07T00:00:00.000Z'),
+        endTime: new Date('2026-12-07T05:00:00.000Z'),
+        status: 'COMPLETED',
+        tokenNumber: 1,
+      }),
+    },
+    medicalHistory: {
+      findUnique: async () => ({ id: '22222222-2222-4222-8222-222222222222' }),
+      findFirst: async () => null,
+      update: async ({ data }) => {
+        updatedRecordData = data
+        return {
+          id: '22222222-2222-4222-8222-222222222222',
+          appointmentId,
+          patientId,
+          doctorId: doctorProfileId,
+          ...data,
+          createdAt: new Date('2026-12-07T05:10:00.000Z'),
+        }
+      },
+    },
+    $queryRaw: async () => [{ id: doctorProfileId }],
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const { default: jwt } = await import('jsonwebtoken')
+  const doctorToken = jwt.sign(
+    { role: 'DOCTOR' },
+    process.env.JWT_SECRET,
+    { subject: doctorUserId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/doctor/records/${appointmentId}`, {
+      method: 'PUT',
+      headers: { Cookie: `clinic_session=${doctorToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symptoms: 'Updated mild headache',
+        diagnosis: 'Tension headache',
+        prescriptions: 'Paracetamol 500mg after food',
+        notes: 'Hydration and rest for 48 hours',
+        followUpDate: null,
+      }),
+    })
+    const payload = await response.json()
+
+    assert.equal(response.status, 200)
+    assert.equal(updatedRecordData.symptoms, 'Updated mild headache')
+    assert.equal(updatedRecordData.prescriptions, 'Paracetamol 500mg after food')
+    assert.equal(updatedRecordData.notes, 'Hydration and rest for 48 hours')
+    assert.equal(payload.wasUpdate, true)
+    assert.equal(payload.appointment.status, 'COMPLETED')
   })
 })

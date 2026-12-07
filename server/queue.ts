@@ -140,11 +140,32 @@ export async function updateQueueAfterStatusChange(
   previousStatus: AppointmentStatus,
   status: AppointmentStatus,
   changedAppointment: {
+    id?: string
     endTime: Date
     tokenNumber: number
   },
   now = new Date(),
 ) {
+  if (previousStatus === AppointmentStatus.PENDING && status === AppointmentStatus.CONFIRMED && changedAppointment.id) {
+    const confirmedAppointment = await transaction.appointment.findUnique({
+      where: { id: changedAppointment.id },
+      select: {
+        id: true,
+        appointmentDate: true,
+        startTime: true,
+        tokenNumber: true,
+        patient: { select: { firstName: true, phone: true, whatsappConsent: true } },
+        doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
+        specialty: { select: { name: true } },
+      },
+    })
+
+    if (confirmedAppointment) {
+      await enqueueBookingConfirmation(transaction, confirmedAppointment)
+    }
+    return
+  }
+
   if (status === AppointmentStatus.IN_QUEUE || status === AppointmentStatus.IN_CONSULTATION) {
     await recalculateQueue(transaction, doctorId, queueDate, now)
     return

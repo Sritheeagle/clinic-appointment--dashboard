@@ -329,7 +329,24 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                     <div className="token-number">#{appointment.tokenNumber}</div>
                     <div className="patient-appointment-main">
                       <strong>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</strong>
-                      <span>{new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium' }).format(new Date(appointment.appointmentDate))} · {formatTime(appointment.startTime, timeZone)}</span>
+                      <span>
+                        {new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium' }).format(new Date(appointment.appointmentDate))}
+                        {' · '}
+                        {formatTime(appointment.startTime, timeZone)}
+                        {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
+                      </span>
+                      {appointment.healthIssue && <small>Reported issue: {appointment.healthIssue}</small>}
+                      {appointment.medicalHistory && (
+                        <div className="consultation-sync-note">
+                          <strong>Consultation notes ({appointment.medicalHistory.diagnosis})</strong>
+                          <span>Symptoms: {appointment.medicalHistory.symptoms}</span>
+                          <span>Medications: {appointment.medicalHistory.prescriptions || 'None recorded'}</span>
+                          {appointment.medicalHistory.notes && <span>Treatment notes: {appointment.medicalHistory.notes}</span>}
+                          {appointment.medicalHistory.followUpDate && (
+                            <span>Follow-up: {new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' }).format(new Date(appointment.medicalHistory.followUpDate))}</span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <div className="patient-appointment-status">
                       <span className={`status-badge status-${appointment.status.toLowerCase()}`}>{appointment.status.replaceAll('_', ' ')}</span>

@@ -46,6 +46,113 @@ function buildInteractiveWebhook(interactive, from = '919876543210', name = 'Ash
   }
 }
 
+function createInMemoryWebhookPrisma({ doctorId, specialtyId, patientId, existingUsersByPhone }) {
+  const sessions = new Map()
+  const appointments = []
+  const schedule = {
+    startTime: new Date('1970-01-01T09:00:00.000Z'),
+    endTime: new Date('1970-01-01T17:00:00.000Z'),
+    breakStart: null,
+    breakEnd: null,
+    slotDurationMinutes: 30,
+  }
+  const doctorRecord = {
+    id: doctorId,
+    specialtyId,
+    isAvailable: true,
+    user: { isActive: true, firstName: 'Maya', lastName: 'Sen' },
+    specialty: { id: specialtyId, name: 'Dentistry', isActive: true },
+    schedules: [schedule],
+  }
+
+  const prisma = {
+    sessions,
+    appointments,
+    whatsAppBookingSession: {
+      findUnique: async ({ where }) => sessions.get(where.phone) ?? null,
+      upsert: async ({ where, create, update }) => {
+        const next = sessions.has(where.phone)
+          ? { ...sessions.get(where.phone), ...update }
+          : { ...create }
+        sessions.set(where.phone, next)
+        return next
+      },
+      update: async ({ where, data }) => {
+        const next = { ...sessions.get(where.phone), ...data }
+        sessions.set(where.phone, next)
+        return next
+      },
+      deleteMany: async ({ where }) => {
+        sessions.delete(where.phone)
+        return { count: 1 }
+      },
+    },
+    doctorProfile: {
+      findMany: async ({ where }) => {
+        if (where?.schedules) {
+          return [{
+            ...doctorRecord,
+            user: { id: 'doc-user-1', firstName: 'Maya', lastName: 'Sen' },
+          }]
+        }
+        return [doctorRecord]
+      },
+      findUnique: async () => doctorRecord,
+    },
+    user: {
+      findUnique: async ({ where }) => existingUsersByPhone.get(where.phone) ?? null,
+      create: async ({ data }) => {
+        const created = {
+          id: patientId,
+          ...data,
+          isActive: true,
+        }
+        existingUsersByPhone.set(data.phone, created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        for (const [phone, user] of existingUsersByPhone.entries()) {
+          if (user.id === where.id) {
+            const updated = { ...user, ...data }
+            existingUsersByPhone.set(phone, updated)
+            return updated
+          }
+        }
+        return null
+      },
+    },
+    appointment: {
+      findMany: async () => [],
+      findFirst: async () => (appointments.length ? { tokenNumber: appointments.length } : null),
+      create: async ({ data }) => {
+        const record = {
+          id: `11111111-1111-4111-8111-11111111111${appointments.length + 1}`,
+          ...data,
+          estimatedStartTime: null,
+          patient: {
+            id: data.patientId,
+            firstName: 'Asha',
+            lastName: 'Rao',
+            phone: data.patientMobile ?? '+919876543210',
+            whatsappConsent: true,
+          },
+          doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
+          specialty: { id: specialtyId, name: 'Dentistry' },
+        }
+        appointments.push(record)
+        return record
+      },
+    },
+    notificationOutbox: {
+      createMany: async () => ({ count: 1 }),
+    },
+    $queryRaw: async () => [{ id: doctorId }],
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  return prisma
+}
+
 test('parseWhatsAppBookingMessage extracts patient, doctor, date, and time formats', () => {
   const now = new Date('2026-12-07T04:00:00.000Z')
   assert.deepEqual(
@@ -104,72 +211,26 @@ test('GET /api/webhooks/whatsapp validates META_VERIFY_TOKEN challenge', async (
   }
 })
 
-test('POST /api/webhooks/whatsapp executes full interactive Quick Reply -> Doctor List -> Slot List -> OP Booking flow', async () => {
+test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles Confirmed, Pending, and Mismatch', async () => {
   const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
   const specialtyId = '00000000-0000-4000-8000-000000000003'
   const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
-  const todayKey = new Date().toISOString().slice(0, 10)
-  const tomorrowKey = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
-  const schedule = {
-    startTime: new Date('1970-01-01T09:00:00.000Z'),
-    endTime: new Date('1970-01-01T17:00:00.000Z'),
-    breakStart: null,
-    breakEnd: null,
-    slotDurationMinutes: 30,
-  }
-  const doctorRecord = {
-    id: doctorId,
+  const existingUsersByPhone = new Map([
+    ['+919876543210', {
+      id: patientId,
+      firstName: 'Asha',
+      lastName: 'Rao',
+      role: 'PATIENT',
+      isActive: true,
+      whatsappConsent: true,
+    }],
+  ])
+  const prisma = createInMemoryWebhookPrisma({
+    doctorId,
     specialtyId,
-    isAvailable: true,
-    user: { isActive: true, firstName: 'Maya', lastName: 'Sen' },
-    specialty: { id: specialtyId, name: 'Dentistry', isActive: true },
-    schedules: [schedule],
-  }
-  let createdAppointmentData = null
-  const prisma = {
-    doctorProfile: {
-      findMany: async ({ where }) => {
-        if (where?.schedules) {
-          return [{
-            ...doctorRecord,
-            user: { id: 'doc-user-1', firstName: 'Maya', lastName: 'Sen' },
-          }]
-        }
-        return [doctorRecord]
-      },
-      findUnique: async () => doctorRecord,
-    },
-    user: {
-      findUnique: async () => ({
-        id: patientId,
-        firstName: 'Asha',
-        lastName: 'Rao',
-        role: 'PATIENT',
-        isActive: true,
-        whatsappConsent: true,
-      }),
-    },
-    appointment: {
-      findMany: async () => [],
-      findFirst: async () => null,
-      create: async ({ data }) => {
-        createdAppointmentData = data
-        return {
-          id: '11111111-1111-4111-8111-111111111111',
-          ...data,
-          estimatedStartTime: null,
-          patient: { id: patientId, firstName: 'Asha', lastName: 'Rao', phone: '+919876543210', whatsappConsent: true },
-          doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
-          specialty: { id: specialtyId, name: 'Dentistry' },
-        }
-      },
-    },
-    notificationOutbox: {
-      createMany: async () => ({ count: 1 }),
-    },
-    $queryRaw: async () => [{ id: doctorId }],
-    $transaction: async (callback) => callback(prisma),
-  }
+    patientId,
+    existingUsersByPhone,
+  })
 
   const prevEnv = {
     META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
@@ -199,74 +260,75 @@ test('POST /api/webhooks/whatsapp executes full interactive Quick Reply -> Docto
         return originalFetch(url, init)
       }
 
-      // Step 1: Greeting -> Quick Reply buttons
-      const step1 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildTextWebhook('Hi')),
-      })
-      assert.equal(step1.status, 200)
-      assert.equal((await step1.json()).status, 'greeting_sent')
-      assert.equal(metaPayloads[0].type, 'interactive')
-      assert.equal(metaPayloads[0].interactive.type, 'button')
-      assert.equal(metaPayloads[0].interactive.action.buttons[0].reply.title, 'OP Availability')
-      assert.equal(metaPayloads[0].interactive.action.buttons[1].reply.title, 'Yes')
+      const sendPost = async (body) => {
+        const response = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        return { status: response.status, json: await response.json() }
+      }
 
-      // Step 2: Tap Yes -> Doctor List Message
-      const step2 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildInteractiveWebhook({
-          type: 'button_reply',
-          button_reply: { id: 'op_yes', title: 'Yes' },
-        })),
-      })
-      assert.equal(step2.status, 200)
-      const step2Body = await step2.json()
-      assert.equal(step2Body.status, 'doctor_list_sent')
-      assert.equal(metaPayloads[1].type, 'interactive')
-      assert.equal(metaPayloads[1].interactive.type, 'list')
-      const doctorRow = metaPayloads[1].interactive.action.sections[0].rows[0]
-      assert.ok(doctorRow.id.startsWith(`doc:${doctorId}:`))
-      assert.ok(doctorRow.title.length <= 24)
-      assert.ok([todayKey, tomorrowKey].includes(step2Body.date))
+      // 1. Greeting -> Quick Reply -> Doctor List -> Slot List
+      const hi = await sendPost(buildTextWebhook('Hi'))
+      assert.equal(hi.status, 200)
+      assert.equal(hi.json.status, 'greeting_sent')
 
-      // Step 3: Tap Doctor -> Slot List Message
-      const step3 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildInteractiveWebhook({
-          type: 'list_reply',
-          list_reply: { id: doctorRow.id, title: doctorRow.title },
-        })),
-      })
-      assert.equal(step3.status, 200)
-      const step3Body = await step3.json()
-      assert.equal(step3Body.status, 'slot_list_sent')
-      assert.equal(metaPayloads[2].type, 'interactive')
-      assert.equal(metaPayloads[2].interactive.type, 'list')
-      const slotRow = metaPayloads[2].interactive.action.sections[0].rows[0]
-      assert.ok(slotRow.id.startsWith(`slot:${doctorId}:${step2Body.date}:`))
-      assert.ok(slotRow.title.length <= 24)
+      const yes = await sendPost(buildInteractiveWebhook({
+        type: 'button_reply',
+        button_reply: { id: 'op_yes', title: 'Yes' },
+      }))
+      assert.equal(yes.json.status, 'doctor_list_sent')
+      const doctorRow = metaPayloads.at(-1).interactive.action.sections[0].rows[0]
 
-      // Step 4: Tap Slot -> Creates Appointment & Sends OP Token
-      const step4 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildInteractiveWebhook({
-          type: 'list_reply',
-          list_reply: { id: slotRow.id, title: slotRow.title },
-        })),
-      })
-      assert.equal(step4.status, 200)
-      const step4Body = await step4.json()
-      assert.equal(step4Body.status, 'booked')
-      assert.equal(step4Body.tokenNumber, 1)
-      assert.equal(createdAppointmentData.patientId, patientId)
-      assert.equal(createdAppointmentData.doctorId, doctorId)
-      assert.equal(createdAppointmentData.status, 'CONFIRMED')
-      assert.equal(metaPayloads[3].type, 'text')
-      assert.match(metaPayloads[3].text.body, /#1/)
+      const doc = await sendPost(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: doctorRow.id, title: doctorRow.title },
+      }))
+      assert.equal(doc.json.status, 'slot_list_sent')
+      const slotRow = metaPayloads.at(-1).interactive.action.sections[0].rows[0]
+
+      // 2. Tap Slot -> Starts Sequential Data Collection -> CONFIRMED
+      const tapSlot = await sendPost(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: slotRow.id, title: slotRow.title },
+      }))
+      assert.equal(tapSlot.json.status, 'collecting_name')
+      assert.equal((await sendPost(buildTextWebhook('Asha Rao'))).json.status, 'collecting_age')
+      assert.equal((await sendPost(buildTextWebhook('29'))).json.status, 'collecting_mobile')
+      assert.equal((await sendPost(buildTextWebhook('+919876543210'))).json.status, 'collecting_health_issue')
+
+      const confirmed = await sendPost(buildTextWebhook('Toothache for 2 days'))
+      assert.equal(confirmed.status, 200)
+      assert.equal(confirmed.json.status, 'booked')
+      assert.equal(confirmed.json.bookingStatus, 'CONFIRMED')
+      assert.equal(confirmed.json.tokenNumber, 1)
+      assert.equal(prisma.appointments[0].patientAge, 29)
+      assert.equal(prisma.appointments[0].healthIssue, 'Toothache for 2 days')
+      assert.match(metaPayloads.at(-1).text.body, /Status: CONFIRMED/)
+
+      // 3. MISMATCH when provided name does not match existing clinic record
+      await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }))
+      await sendPost(buildTextWebhook('Wrong Name'))
+      await sendPost(buildTextWebhook('40'))
+      await sendPost(buildTextWebhook('+919876543210'))
+      const mismatch = await sendPost(buildTextWebhook('Fever'))
+      assert.equal(mismatch.json.status, 'mismatch')
+      assert.match(metaPayloads.at(-1).interactive.body.text, /Mismatch Alert/)
+
+      // 4. PENDING when booking with an unverified alternate mobile
+      await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }))
+      await sendPost(buildTextWebhook('Ramesh Babu'))
+      await sendPost(buildTextWebhook('52'))
+      await sendPost(buildTextWebhook('9123456789'))
+      const pending = await sendPost(buildTextWebhook('Knee pain'))
+      assert.equal(pending.json.status, 'pending')
+      assert.equal(pending.json.bookingStatus, 'PENDING')
+      assert.equal(prisma.appointments[1].status, 'PENDING')
+      assert.equal(prisma.appointments[1].patientAge, 52)
+      assert.equal(prisma.appointments[1].patientMobile, '+919123456789')
+      assert.equal(prisma.appointments[1].healthIssue, 'Knee pain')
+      assert.match(metaPayloads.at(-1).text.body, /PENDING VERIFICATION/)
     })
   } finally {
     globalThis.fetch = originalFetch

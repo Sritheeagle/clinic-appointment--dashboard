@@ -115,6 +115,9 @@ model Appointment {
   endTime            DateTime          @map("end_time") @db.Timestamptz(3)
   status             AppointmentStatus @default(CONFIRMED)
   tokenNumber        Int               @map("token_number")
+  patientAge         Int?              @map("patient_age") @db.SmallInt
+  patientMobile      String?           @map("patient_mobile") @db.VarChar(20)
+  healthIssue        String?           @map("health_issue") @db.Text
   estimatedStartTime DateTime?         @map("estimated_start_time") @db.Timestamptz(3)
   delayNotifiedAt    DateTime?         @map("delay_notified_at") @db.Timestamptz(3)
   createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -182,4 +185,18 @@ model NotificationOutbox {
 
   @@index([status, nextAttemptAt])
   @@map("clinic_notification_outbox")
+}
+
+model WhatsAppBookingSession {
+  phone           String   @id @db.VarChar(20)
+  step            String   @db.VarChar(40)
+  doctorId        String   @map("doctor_id") @db.Uuid
+  appointmentDate String   @map("appointment_date") @db.VarChar(10)
+  appointmentTime String   @map("appointment_time") @db.VarChar(5)
+  patientName     String?  @map("patient_name") @db.VarChar(160)
+  patientAge      Int?     @map("patient_age") @db.SmallInt
+  patientMobile   String?  @map("patient_mobile") @db.VarChar(20)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("clinic_whatsapp_sessions")
 }
