@@ -527,3 +527,190 @@ test('doctor can update symptoms, medications, and treatment notes post-consulta
     assert.equal(payload.appointment.status, 'COMPLETED')
   })
 })
+
+test('patient can reschedule an active appointment to another open slot cleanly', async () => {
+  const { default: jwt } = await import('jsonwebtoken')
+  const { localTimeToUtc } = await import('./time.ts')
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const appointmentId = '11111111-1111-4111-8111-111111111111'
+  const futureDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10)
+  const weekday = new Date(`${futureDate}T00:00:00.000Z`).getUTCDay()
+  const newStart = localTimeToUtc(futureDate, '10:00', 'UTC')
+
+  const existingRecord = {
+    id: appointmentId,
+    patientId,
+    doctorId,
+    specialtyId,
+    appointmentDate: new Date(`${futureDate}T00:00:00.000Z`),
+    startTime: localTimeToUtc(futureDate, '09:00', 'UTC'),
+    endTime: localTimeToUtc(futureDate, '09:30', 'UTC'),
+    status: 'CONFIRMED',
+    tokenNumber: 2,
+    patientAge: 28,
+    patientMobile: null,
+    healthIssue: null,
+    estimatedStartTime: null,
+    patient: { id: patientId, firstName: 'Asha', lastName: 'Rao', phone: null, whatsappConsent: false },
+    doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
+    specialty: { id: specialtyId, name: 'Dentistry' },
+  }
+
+  const prisma = {
+    appointment: {
+      findUnique: async () => ({ ...existingRecord }),
+      findMany: async () => [],
+      update: async ({ data }) => {
+        Object.assign(existingRecord, data)
+        return { ...existingRecord }
+      },
+    },
+    doctorProfile: {
+      findUnique: async () => ({
+        id: doctorId,
+        specialtyId,
+        isAvailable: true,
+        user: { isActive: true, firstName: 'Maya', lastName: 'Sen' },
+        specialty: { id: specialtyId, name: 'Dentistry', isActive: true },
+        schedules: [{
+          dayOfWeek: weekday,
+          startTime: new Date(Date.UTC(1970, 0, 1, 9, 0)),
+          endTime: new Date(Date.UTC(1970, 0, 1, 11, 0)),
+          breakStart: null,
+          breakEnd: null,
+          slotDurationMinutes: 30,
+        }],
+      }),
+    },
+    notificationOutbox: { createMany: async () => ({ count: 0 }) },
+    $queryRaw: async () => [{ id: doctorId }],
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const patientToken = jwt.sign(
+    { role: 'PATIENT' },
+    process.env.JWT_SECRET,
+    { subject: patientId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/appointments/${appointmentId}/reschedule`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        specialtyId,
+        doctorId,
+        appointmentDate: futureDate,
+        startTime: newStart.toISOString(),
+      }),
+    })
+    const payload = await response.json()
+
+    assert.equal(response.status, 200)
+    assert.equal(payload.appointment.tokenNumber, 2)
+    assert.equal(payload.appointment.startTime, newStart.toISOString())
+    assert.equal(payload.appointment.status, 'CONFIRMED')
+  })
+})
+
+test('doctor call-next promotes confirmed patient and sends WhatsApp room alert with OP token number', async () => {
+  const { default: jwt } = await import('jsonwebtoken')
+  const prevEnv = {
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  process.env.META_ACCESS_TOKEN = 'test-token'
+  process.env.META_PHONE_NUMBER_ID = '1515757541601430'
+  process.env.META_GRAPH_API_VERSION = 'v27.0'
+  process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+  process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+  process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
+
+  const doctorUserId = '7c7cfdfb-100f-45bf-b642-35b21ade30b1'
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const appointmentRecord = {
+    id: '11111111-1111-4111-8111-111111111111',
+    patientId,
+    doctorId,
+    specialtyId,
+    appointmentDate: new Date(),
+    startTime: new Date(),
+    endTime: new Date(Date.now() + 900_000),
+    status: 'CONFIRMED',
+    tokenNumber: 4,
+    patientMobile: '+919182030946',
+    patient: { id: patientId, firstName: 'Ramesh', lastName: 'Babu', phone: '+919182030946', whatsappConsent: true },
+    doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
+    specialty: { id: specialtyId, name: 'Dentistry' },
+  }
+
+  const prisma = {
+    doctorProfile: {
+      findUnique: async () => ({
+        id: doctorId,
+        averageConsultationMinutes: 15,
+        user: { firstName: 'Maya', lastName: 'Sen' },
+      }),
+    },
+    doctorQueueDay: { findUnique: async () => null },
+    appointment: {
+      findMany: async () => [appointmentRecord],
+      update: async ({ data }) => {
+        Object.assign(appointmentRecord, data)
+        return { ...appointmentRecord }
+      },
+    },
+    notificationOutbox: { createMany: async () => ({ count: 0 }) },
+    $queryRaw: async () => [{ id: doctorId }],
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const doctorToken = jwt.sign(
+    { role: 'DOCTOR' },
+    process.env.JWT_SECRET,
+    { subject: doctorUserId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  const originalFetch = globalThis.fetch
+  const metaPayloads = []
+
+  try {
+    await withApp(prisma, async (baseUrl) => {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).startsWith('https://graph.facebook.com/')) {
+          metaPayloads.push(JSON.parse(init.body))
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.callnext' }] }), { status: 200 })
+        }
+        return originalFetch(url, init)
+      }
+
+      const response = await originalFetch(`${baseUrl}/api/doctor/call-next`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${doctorToken}` },
+      })
+      const payload = await response.json()
+
+      assert.equal(response.status, 200)
+      assert.equal(payload.appointment.status, 'IN_QUEUE')
+      assert.equal(payload.whatsappSent, true)
+      assert.equal(metaPayloads.length, 1)
+      assert.equal(metaPayloads[0].to, '+919182030946')
+      assert.match(metaPayloads[0].text.body, /OP Token Number #4/)
+      assert.match(metaPayloads[0].text.body, /consultation room/)
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

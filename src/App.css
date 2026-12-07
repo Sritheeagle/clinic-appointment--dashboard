@@ -2931,3 +2931,68 @@ button {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.rx-template-toolbar {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #d7e5dc;
+  border-radius: 8px;
+  background: #f6faf7;
+}
+
+.rx-template-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rx-template-chips .specialty-choice {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.rx-template-save-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.rx-template-save-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #cddcd2;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 13px;
+}
+
+.voice-dictation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #dce6df;
+  border-radius: 8px;
+  background: #fafcfb;
+}
+
+.voice-dictation-bar label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4b6154;
+}
+
+.voice-dictation-bar select {
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid #cddcd2;
+  border-radius: 6px;
+  background: #fff;
+}

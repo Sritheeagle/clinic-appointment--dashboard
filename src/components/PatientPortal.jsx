@@ -72,6 +72,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [slotsRefreshTick, setSlotsRefreshTick] = useState(0)
   const [busy, setBusy] = useState(false)
   const [cancellingId, setCancellingId] = useState('')
+  const [rescheduleTarget, setRescheduleTarget] = useState(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [now, setNow] = useState(() => Date.now())
@@ -263,6 +264,18 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     return [...doctors].sort((a, b) => (a.doctorId === preferredDoctorId ? -1 : b.doctorId === preferredDoctorId ? 1 : 0))
   }, [doctors, preferredDoctorId])
 
+  function startReschedule(appointment) {
+    resetPendingSlotState()
+    const appointmentDateKey = appointment.appointmentDate.slice(0, 10)
+    const nextDate = appointmentDateKey >= today ? appointmentDateKey : today
+    setRescheduleTarget(appointment)
+    setPreferredDoctorId(appointment.doctor?.id ?? '')
+    setSpecialtyId(appointment.specialty?.id ?? specialtyId)
+    setDate(nextDate)
+    setSlotsStatus('loading')
+    onNavigate?.('/appointments')
+  }
+
   async function bookAppointment() {
     if (!selectedSlot) return
 
@@ -273,7 +286,11 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     try {
       const bookingSpecialtyId = selectedSlot.specialtyId || specialtyId
       const bookingDate = selectedSlot.dateKey || date
-      const result = await api('/api/appointments', {
+      const isRescheduling = Boolean(rescheduleTarget)
+      const endpoint = isRescheduling
+        ? `/api/appointments/${rescheduleTarget.id}/reschedule`
+        : '/api/appointments'
+      const result = await api(endpoint, {
         method: 'POST',
         body: JSON.stringify({
           specialtyId: bookingSpecialtyId,
@@ -285,10 +302,13 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       const confirmedAppointment = result.appointment
       const tokenLabel = confirmedAppointment?.tokenNumber ? ` Token #${confirmedAppointment.tokenNumber}.` : ''
       setSelectedSlot(null)
+      setRescheduleTarget(null)
       setNotice(
-        result.notificationQueued
-          ? `OP booking confirmed!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}. WhatsApp confirmation is queued.`
-          : `OP booking confirmed!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}.`,
+        isRescheduling
+          ? `Appointment rescheduled!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}.`
+          : result.notificationQueued
+            ? `OP booking confirmed!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}. WhatsApp confirmation is queued.`
+            : `OP booking confirmed!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}.`,
       )
       await refreshAppointments()
       setSlotsRefreshTick((count) => count + 1)
@@ -479,14 +499,24 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                       <span className={`status-badge status-${appointment.status.toLowerCase()}`}>{appointment.status.replaceAll('_', ' ')}</span>
                       {isActiveWait && waitMinutes !== null && <span>Est. wait: {waitMinutes} min</span>}
                       {canCancel && (
-                        <button
-                          type="button"
-                          className="portal-danger-button"
-                          disabled={cancellingId === appointment.id}
-                          onClick={() => cancelAppointment(appointment)}
-                        >
-                          {cancellingId === appointment.id ? 'Cancelling…' : 'Cancel'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="portal-secondary-button touch-target"
+                            disabled={cancellingId === appointment.id}
+                            onClick={() => startReschedule(appointment)}
+                          >
+                            Reschedule
+                          </button>
+                          <button
+                            type="button"
+                            className="portal-danger-button touch-target"
+                            disabled={cancellingId === appointment.id}
+                            onClick={() => cancelAppointment(appointment)}
+                          >
+                            {cancellingId === appointment.id ? 'Cancelling…' : 'Cancel'}
+                          </button>
+                        </>
                       )}
                     </div>
                   </article>
@@ -587,6 +617,26 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
             <div className="token-progress-track" aria-hidden="true">
               <div className="token-progress-fill" style={{ width: `${progressPercent}%` }} />
             </div>
+            {['PENDING', 'CONFIRMED'].includes(activeTokenAppointment.status) && (
+              <div className="booking-confirm-actions">
+                <button
+                  type="button"
+                  className="portal-secondary-button touch-target"
+                  disabled={cancellingId === activeTokenAppointment.id}
+                  onClick={() => startReschedule(activeTokenAppointment)}
+                >
+                  Reschedule
+                </button>
+                <button
+                  type="button"
+                  className="portal-danger-button touch-target"
+                  disabled={cancellingId === activeTokenAppointment.id}
+                  onClick={() => cancelAppointment(activeTokenAppointment)}
+                >
+                  {cancellingId === activeTokenAppointment.id ? 'Cancelling…' : 'Cancel'}
+                </button>
+              </div>
+            )}
           </>
         ) : (
           <div className="token-tracker-empty">
@@ -598,10 +648,27 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       <section className="portal-card" id="appointments">
         <div className="portal-section-heading">
           <div>
-            <h2>Book OP visit</h2>
+            <h2>{rescheduleTarget ? 'Reschedule OP visit' : 'Book OP visit'}</h2>
             <p>1. Specialty → 2. Date → 3. Choose Time &amp; Confirm</p>
           </div>
+          {rescheduleTarget && (
+            <button
+              type="button"
+              className="portal-secondary-button touch-target"
+              onClick={() => {
+                setRescheduleTarget(null)
+                setSelectedSlot(null)
+              }}
+            >
+              Cancel reschedule
+            </button>
+          )}
         </div>
+        {rescheduleTarget && (
+          <div className="portal-success" role="status">
+            Rescheduling Token #{rescheduleTarget.tokenNumber} ({rescheduleTarget.specialty?.name} · Dr. {rescheduleTarget.doctor?.user?.firstName} {rescheduleTarget.doctor?.user?.lastName}). Select a new date or time below.
+          </div>
+        )}
         <div className="portal-form portal-booking-filters">
           <fieldset className="portal-specialty-picker">
             <legend>1. Specialty</legend>
@@ -688,7 +755,9 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 disabled={busy}
                 onClick={bookAppointment}
               >
-                {busy ? 'Booking…' : 'Confirm booking'}
+                {busy
+                  ? (rescheduleTarget ? 'Rescheduling…' : 'Booking…')
+                  : (rescheduleTarget ? 'Confirm reschedule' : 'Confirm booking')}
               </button>
             </div>
           </div>

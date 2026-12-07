@@ -1,7 +1,53 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, getCachedApi } from '../api.js'
 
 const refreshIntervalMs = 5_000
+const customTemplatesStorageKey = 'clinic_custom_rx_templates'
+const defaultPrescriptionTemplates = [
+  {
+    id: 'viral-fever',
+    name: 'Viral Fever / Cold',
+    symptoms: 'Fever, body ache, sore throat',
+    diagnosis: 'Acute viral upper respiratory infection',
+    prescriptions: 'Tab Paracetamol 500mg - 1 tab SOS/TID after food x 3 days\nTab Cetirizine 10mg - 1 tab at night x 5 days',
+    notes: 'Oral hydration and rest; review if fever persists past 3 days.',
+  },
+  {
+    id: 'dental-pain',
+    name: 'Dental Pain / Caries',
+    symptoms: 'Toothache and sensitivity to hot/cold',
+    diagnosis: 'Dental caries',
+    prescriptions: 'Tab Ibuprofen 400mg - 1 tab BID after food x 3 days\nCap Amoxicillin 500mg - 1 cap TID x 5 days',
+    notes: 'Warm saline gargle twice daily; follow up for dental restoration.',
+  },
+  {
+    id: 'skin-allergy',
+    name: 'Allergic Dermatitis',
+    symptoms: 'Itching and localized skin rash',
+    diagnosis: 'Allergic contact dermatitis',
+    prescriptions: 'Tab Levocetirizine 5mg - 1 tab HS x 5 days\nMometasone 0.1% cream - apply thin layer OD x 7 days',
+    notes: 'Avoid harsh soaps or topical irritants.',
+  },
+  {
+    id: 'acidity',
+    name: 'Gastritis / Acidity',
+    symptoms: 'Epigastric burning and nausea after meals',
+    diagnosis: 'Acute gastritis',
+    prescriptions: 'Cap Pantoprazole 40mg - 1 cap before breakfast x 7 days\nSyrup Mucaine Gel - 10ml TID before meals',
+    notes: 'Avoid spicy and oily foods.',
+  },
+]
+
+function loadCustomTemplates() {
+  try {
+    const saved = window.localStorage.getItem(customTemplatesStorageKey)
+    const parsed = saved ? JSON.parse(saved) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
 const emptyRecord = {
   symptoms: '',
   diagnosis: '',
@@ -36,6 +82,16 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [recordForm, setRecordForm] = useState(emptyRecord)
   const [recordBusy, setRecordBusy] = useState(false)
   const [returningPatientAlert, setReturningPatientAlert] = useState('')
+  const [callingNext, setCallingNext] = useState(false)
+  const [callNextNotice, setCallNextNotice] = useState('')
+  const [customTemplates, setCustomTemplates] = useState(() => loadCustomTemplates())
+  const [templateNameDraft, setTemplateNameDraft] = useState('')
+  const [dictationField, setDictationField] = useState('symptoms')
+  const [isDictating, setIsDictating] = useState(false)
+  const [dictationStatus, setDictationStatus] = useState('')
+  const recognitionRef = useRef(null)
+
+  const prescriptionTemplates = [...defaultPrescriptionTemplates, ...customTemplates]
 
   const refresh = useCallback(async () => {
     const data = await api('/api/queue/today')
@@ -92,8 +148,121 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       active = false
       clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
+      if (recognitionRef.current) {
+        recognitionRef.current.stop()
+        recognitionRef.current = null
+      }
     }
   }, [refresh, user.role])
+
+  async function callNextPatient() {
+    setCallingNext(true)
+    setError('')
+    setCallNextNotice('')
+    try {
+      const result = await api('/api/doctor/call-next', { method: 'POST' })
+      const called = result.appointment
+      const patientLabel = `${called.patient.firstName} ${called.patient.lastName}`.trim()
+      setCallNextNotice(
+        result.whatsappSent
+          ? `Called Token #${called.tokenNumber} (${patientLabel}) — WhatsApp room alert sent.`
+          : `Called Token #${called.tokenNumber} (${patientLabel}) — moved to waiting queue${result.whatsappError ? ` (WhatsApp note: ${result.whatsappError})` : ''}.`,
+      )
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setCallingNext(false)
+    }
+  }
+
+  function applyPrescriptionTemplate(template) {
+    setRecordForm((current) => ({
+      ...current,
+      symptoms: template.symptoms || current.symptoms,
+      diagnosis: template.diagnosis || current.diagnosis,
+      prescriptions: template.prescriptions || current.prescriptions,
+      notes: template.notes || current.notes,
+    }))
+    setDictationStatus(`Applied "${template.name}" template.`)
+  }
+
+  function saveCustomPrescriptionTemplate() {
+    const cleanName = templateNameDraft.trim() || recordForm.diagnosis.trim()
+    if (!cleanName) {
+      setDictationStatus('Enter a template name or diagnosis before saving a custom template.')
+      return
+    }
+    const nextTemplate = {
+      id: `custom-${Date.now()}`,
+      name: cleanName.slice(0, 48),
+      symptoms: recordForm.symptoms,
+      diagnosis: recordForm.diagnosis,
+      prescriptions: recordForm.prescriptions,
+      notes: recordForm.notes,
+    }
+    const updated = [...customTemplates.filter((entry) => entry.name.toLowerCase() !== nextTemplate.name.toLowerCase()), nextTemplate]
+    setCustomTemplates(updated)
+    setTemplateNameDraft('')
+    try {
+      window.localStorage.setItem(customTemplatesStorageKey, JSON.stringify(updated))
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+    setDictationStatus(`Saved custom template "${nextTemplate.name}".`)
+  }
+
+  function toggleVoiceDictation() {
+    if (isDictating && recognitionRef.current) {
+      recognitionRef.current.stop()
+      setIsDictating(false)
+      setDictationStatus('Voice dictation stopped.')
+      return
+    }
+
+    const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRecognitionCtor) {
+      setDictationStatus('Voice dictation is unavailable in this browser; please type directly.')
+      return
+    }
+
+    const recognition = new SpeechRecognitionCtor()
+    recognition.lang = 'en-IN'
+    recognition.continuous = true
+    recognition.interimResults = false
+
+    recognition.onresult = (event) => {
+      const parts = []
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        if (event.results[i].isFinal) {
+          parts.push(event.results[i][0].transcript.trim())
+        }
+      }
+      const transcript = parts.join(' ').trim()
+      if (transcript) {
+        setRecordForm((current) => ({
+          ...current,
+          [dictationField]: current[dictationField] ? `${current[dictationField]} ${transcript}` : transcript,
+        }))
+        setDictationStatus(`Added voice text to ${dictationField}.`)
+      }
+    }
+
+    recognition.onerror = (event) => {
+      setIsDictating(false)
+      setDictationStatus(`Voice dictation error: ${event.error || 'microphone unavailable'}.`)
+    }
+
+    recognition.onend = () => {
+      setIsDictating(false)
+      recognitionRef.current = null
+    }
+
+    recognitionRef.current = recognition
+    recognition.start()
+    setIsDictating(true)
+    setDictationStatus(`Listening for ${dictationField}…`)
+  }
 
   async function changeStatus(appointment, status) {
     setBusyId(appointment.id)
@@ -175,6 +344,12 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       })
       setRecordAppointment(null)
       setRecordForm(emptyRecord)
+      setDictationStatus('')
+      if (recognitionRef.current) {
+        recognitionRef.current.stop()
+        recognitionRef.current = null
+      }
+      setIsDictating(false)
       setReturningPatientAlert(
         result.returningPatient
           ? 'Returning patient: a visit was recorded within the last 7 days.'
@@ -292,7 +467,17 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
         </div>
         <div className="queue-heading-actions">
           {user.role === 'DOCTOR' && (
-            <a className="portal-secondary-button" href="/api/doctor/export">Export CSV</a>
+            <>
+              <button
+                type="button"
+                className="portal-primary-button"
+                disabled={callingNext || !queue.some((entry) => ['CONFIRMED', 'IN_QUEUE'].includes(entry.status))}
+                onClick={callNextPatient}
+              >
+                {callingNext ? 'Calling next…' : 'Call Next Patient'}
+              </button>
+              <a className="portal-secondary-button" href="/api/doctor/export">Export to Excel/CSV</a>
+            </>
           )}
           {doctor && (
             <label className="availability-toggle" htmlFor="doctor-dashboard-available">
@@ -304,6 +489,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       </header>
 
       {error && <div className="portal-error" role="alert">{error}</div>}
+      {callNextNotice && (
+        <div className="portal-success" role="status">{callNextNotice}</div>
+      )}
       {returningPatientAlert && (
         <div className="portal-success" role="status">{returningPatientAlert}</div>
       )}
@@ -436,42 +624,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                     </div>
                   )}
                   {recordAppointment?.id === appointment.id && (
-                    <form className="visit-record-form" onSubmit={saveVisitRecord}>
-                      <div>
-                        <h3>Visit record for {name}</h3>
-                        <p>
-                          {recordAppointment.status === 'COMPLETED'
-                            ? 'Update symptoms, medications, and treatment notes. Changes sync to patient and admin views.'
-                            : 'Saving this record will complete the appointment.'}
-                        </p>
-                      </div>
-                      <label htmlFor={`visit-symptoms-${appointment.id}`}>
-                        Symptoms
-                        <textarea id={`visit-symptoms-${appointment.id}`} name="symptoms" required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`visit-diagnosis-${appointment.id}`}>
-                        Diagnosis
-                        <textarea id={`visit-diagnosis-${appointment.id}`} name="diagnosis" required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`visit-prescriptions-${appointment.id}`}>
-                        Medications / prescriptions
-                        <textarea id={`visit-prescriptions-${appointment.id}`} name="prescriptions" maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`visit-notes-${appointment.id}`}>
-                        Treatment notes
-                        <textarea id={`visit-notes-${appointment.id}`} name="notes" maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`visit-followup-${appointment.id}`}>
-                        Follow-up date
-                        <input id={`visit-followup-${appointment.id}`} name="followUpDate" type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
-                      </label>
-                      <div className="visit-record-actions">
-                        <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
-                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>
-                          {recordBusy ? 'Saving…' : recordAppointment.status === 'COMPLETED' ? 'Update visit notes' : 'Save record & complete'}
-                        </button>
-                      </div>
-                    </form>
+                    renderConsultationForm(appointment, name, false)
                   )}
                 </article>
               )
@@ -568,38 +721,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                     </div>
                   )}
                   {recordAppointment?.id === visit.id && (
-                    <form className="visit-record-form" onSubmit={saveVisitRecord}>
-                      <div>
-                        <h3>Update visit notes for {name}</h3>
-                        <p>Updates sync immediately to the patient history and clinic admin views.</p>
-                      </div>
-                      <label htmlFor={`completed-symptoms-${visit.id}`}>
-                        Symptoms
-                        <textarea id={`completed-symptoms-${visit.id}`} name="symptoms" required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`completed-diagnosis-${visit.id}`}>
-                        Diagnosis
-                        <textarea id={`completed-diagnosis-${visit.id}`} name="diagnosis" required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`completed-prescriptions-${visit.id}`}>
-                        Medications / prescriptions
-                        <textarea id={`completed-prescriptions-${visit.id}`} name="prescriptions" maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`completed-notes-${visit.id}`}>
-                        Treatment notes
-                        <textarea id={`completed-notes-${visit.id}`} name="notes" maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
-                      </label>
-                      <label htmlFor={`completed-followup-${visit.id}`}>
-                        Follow-up date
-                        <input id={`completed-followup-${visit.id}`} name="followUpDate" type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
-                      </label>
-                      <div className="visit-record-actions">
-                        <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
-                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>
-                          {recordBusy ? 'Saving…' : 'Update visit notes'}
-                        </button>
-                      </div>
-                    </form>
+                    renderConsultationForm(visit, name, true)
                   )}
                 </article>
               )
@@ -609,6 +731,153 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       )}
     </div>
   )
+
+  function renderConsultationForm(targetAppointment, patientName, isCompletedEdit) {
+    const idPrefix = isCompletedEdit ? 'completed' : 'visit'
+    return (
+      <form className="visit-record-form" onSubmit={saveVisitRecord}>
+        <div>
+          <h3>{isCompletedEdit ? `Update visit notes for ${patientName}` : `Complete & Save Consultation — ${patientName}`}</h3>
+          <p>
+            {isCompletedEdit
+              ? 'Updates sync immediately to the patient history and clinic admin views.'
+              : 'Record symptoms, diagnosis, medications, and treatment notes. Saving completes the OP visit.'}
+          </p>
+        </div>
+
+        <div className="rx-template-toolbar">
+          <div className="rx-template-chips" role="group" aria-label="Quick prescription templates">
+            {prescriptionTemplates.map((template) => (
+              <button
+                key={template.id}
+                type="button"
+                className="specialty-choice"
+                onClick={() => applyPrescriptionTemplate(template)}
+              >
+                {template.name}
+              </button>
+            ))}
+          </div>
+          <div className="rx-template-save-row">
+            <input
+              type="text"
+              aria-label="Custom template name"
+              placeholder="Custom template name…"
+              value={templateNameDraft}
+              maxLength={48}
+              onChange={(event) => setTemplateNameDraft(event.target.value)}
+            />
+            <button
+              type="button"
+              className="portal-secondary-button"
+              onClick={saveCustomPrescriptionTemplate}
+            >
+              Save custom template
+            </button>
+          </div>
+        </div>
+
+        <div className="voice-dictation-bar">
+          <label htmlFor={`${idPrefix}-voice-target-${targetAppointment.id}`}>
+            Voice-to-text field
+            <select
+              id={`${idPrefix}-voice-target-${targetAppointment.id}`}
+              value={dictationField}
+              onChange={(event) => setDictationField(event.target.value)}
+            >
+              <option value="symptoms">Symptoms</option>
+              <option value="diagnosis">Diagnosis</option>
+              <option value="prescriptions">Medications / prescriptions</option>
+              <option value="notes">Treatment notes</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            className="portal-secondary-button"
+            aria-pressed={isDictating}
+            onClick={toggleVoiceDictation}
+          >
+            {isDictating ? 'Stop voice dictation' : 'Start voice dictation'}
+          </button>
+          {dictationStatus && <small className="portal-muted">{dictationStatus}</small>}
+        </div>
+
+        <label htmlFor={`${idPrefix}-symptoms-${targetAppointment.id}`}>
+          Symptoms
+          <textarea
+            id={`${idPrefix}-symptoms-${targetAppointment.id}`}
+            name="symptoms"
+            required
+            maxLength={4000}
+            value={recordForm.symptoms}
+            onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))}
+          />
+        </label>
+        <label htmlFor={`${idPrefix}-diagnosis-${targetAppointment.id}`}>
+          Diagnosis
+          <textarea
+            id={`${idPrefix}-diagnosis-${targetAppointment.id}`}
+            name="diagnosis"
+            required
+            maxLength={4000}
+            value={recordForm.diagnosis}
+            onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))}
+          />
+        </label>
+        <label htmlFor={`${idPrefix}-prescriptions-${targetAppointment.id}`}>
+          Medications / prescriptions
+          <textarea
+            id={`${idPrefix}-prescriptions-${targetAppointment.id}`}
+            name="prescriptions"
+            maxLength={4000}
+            value={recordForm.prescriptions}
+            onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))}
+          />
+        </label>
+        <label htmlFor={`${idPrefix}-notes-${targetAppointment.id}`}>
+          Treatment notes
+          <textarea
+            id={`${idPrefix}-notes-${targetAppointment.id}`}
+            name="notes"
+            maxLength={4000}
+            value={recordForm.notes}
+            onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))}
+          />
+        </label>
+        <label htmlFor={`${idPrefix}-followup-${targetAppointment.id}`}>
+          Follow-up date
+          <input
+            id={`${idPrefix}-followup-${targetAppointment.id}`}
+            name="followUpDate"
+            type="date"
+            value={recordForm.followUpDate}
+            onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))}
+          />
+        </label>
+        <div className="visit-record-actions">
+          <button
+            type="button"
+            className="portal-secondary-button"
+            disabled={recordBusy}
+            onClick={() => {
+              if (recognitionRef.current) {
+                recognitionRef.current.stop()
+                recognitionRef.current = null
+              }
+              setIsDictating(false)
+              setDictationStatus('')
+              setRecordAppointment(null)
+            }}
+          >
+            Cancel
+          </button>
+          <button type="submit" className="portal-primary-button" disabled={recordBusy}>
+            {recordBusy ? 'Saving…' : isCompletedEdit ? 'Update visit notes' : 'Complete & Save Consultation'}
+          </button>
+        </div>
+      </form>
+    )
+  }
 }
 
 export default QueuePortal

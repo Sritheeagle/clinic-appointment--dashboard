@@ -13,12 +13,17 @@ import {
 import { createConfirmedAppointment } from './booking.js'
 import {
   appointmentDateValue,
+  generateAvailableSlots,
   isSlotConflict,
   listAvailableSlots,
   listSpecialtySlotAvailability,
 } from './slots.js'
-import { formatClinicTime, getClinicDateKey } from './time.js'
-import { updateQueueAfterStatusChange } from './queue.js'
+import { formatClinicTime, getClinicDateKey, getClinicWeekday } from './time.js'
+import {
+  enqueueBookingConfirmation,
+  recalculateQueue,
+  updateQueueAfterStatusChange,
+} from './queue.js'
 import {
   format12HourWhatsAppTime,
   getMetaConfiguration,
@@ -105,6 +110,72 @@ function isAllowedTransition(role: UserRole, from: AppointmentStatus, to: Appoin
   return role === UserRole.STAFF
 }
 
+async function resolveWhatsAppRecipients(
+  prisma: PrismaClient,
+  {
+    doctorId,
+    patientPhone,
+    patientWhatsappConsent,
+    patientMobile,
+  }: {
+    doctorId: string
+    patientPhone: string | null
+    patientWhatsappConsent: boolean
+    patientMobile: string | null
+  },
+) {
+  const candidates = new Set<string>()
+  if (patientWhatsappConsent && patientPhone) {
+    candidates.add(patientPhone)
+  }
+  if (patientMobile) {
+    candidates.add(patientMobile)
+  }
+
+  const lookupMobile = patientMobile ?? patientPhone
+  if (lookupMobile && typeof prisma.whatsAppBookingSession?.findFirst === 'function') {
+    const matchingSession = await prisma.whatsAppBookingSession.findFirst({
+      where: {
+        doctorId,
+        patientMobile: lookupMobile,
+      },
+      select: { phone: true },
+    }).catch(() => null)
+    if (matchingSession?.phone) {
+      candidates.add(matchingSession.phone)
+    }
+  }
+
+  return Array.from(candidates)
+}
+
+async function dispatchDirectWhatsAppText(
+  recipients: string[],
+  message: string,
+  logPrefix: string,
+) {
+  if (recipients.length === 0) return { sentCount: 0, lastError: null as string | null }
+  const configuration = getMetaConfiguration()
+  if (!configuration) return { sentCount: 0, lastError: 'Meta WhatsApp is not configured.' }
+
+  let sentCount = 0
+  let lastError: string | null = null
+  const deliveries = await Promise.allSettled(
+    recipients.map((recipient) => sendWhatsAppTextMessage(configuration, recipient, message)),
+  )
+
+  for (const delivery of deliveries) {
+    if (delivery.status === 'fulfilled') {
+      sentCount += 1
+    } else {
+      lastError = delivery.reason instanceof Error ? delivery.reason.message : 'unknown error'
+      console.error(`${logPrefix}:`, lastError)
+    }
+  }
+
+  return { sentCount, lastError }
+}
+
 export function createAppointmentRouter(prisma: PrismaClient) {
   const router = Router()
 
@@ -185,6 +256,182 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       }
 
       response.status(201).json({
+        appointment: result.appointment,
+        notificationQueued: result.notificationQueued,
+        timeZone,
+      })
+    } catch (error) {
+      if (isSlotConflict(error)) {
+        response.status(409).json({ error: 'That appointment slot was booked by another request.' })
+        return
+      }
+
+      throw error
+    }
+  })
+
+  router.post('/appointments/:id/reschedule', authenticate, async (request, response) => {
+    const appointmentId = z.string().uuid().safeParse(request.params.id)
+    const parsed = bookingSchema.safeParse(request.body)
+
+    if (!appointmentId.success || !parsed.success) {
+      response.status(400).json({ error: 'A valid appointment id and new booking slot are required.' })
+      return
+    }
+
+    const user = requireAuthUser(request)
+    if (user.role !== UserRole.PATIENT) {
+      response.status(403).json({ error: 'Only patient accounts can reschedule appointments.' })
+      return
+    }
+
+    const { doctorId, specialtyId, appointmentDate, startTime } = parsed.data
+    const requestedStart = new Date(startTime)
+
+    if (!isWithinBookingWindow(appointmentDate)) {
+      response.status(400).json({ error: 'Appointments can only be scheduled from today through the next 90 days.' })
+      return
+    }
+
+    if (getClinicDateKey(requestedStart, timeZone) !== appointmentDate) {
+      response.status(400).json({ error: 'startTime must fall on appointmentDate in the clinic time zone.' })
+      return
+    }
+
+    try {
+      const result = await prisma.$transaction(async (transaction) => {
+        const existing = await transaction.appointment.findUnique({
+          where: { id: appointmentId.data },
+          select: {
+            id: true,
+            patientId: true,
+            doctorId: true,
+            appointmentDate: true,
+            status: true,
+            tokenNumber: true,
+          },
+        })
+
+        if (!existing) {
+          return { error: 'Appointment not found.' as const, statusCode: 404 }
+        }
+
+        if (existing.patientId !== user.id) {
+          return { error: 'You cannot reschedule another patient appointment.' as const, statusCode: 403 }
+        }
+
+        if (existing.status !== AppointmentStatus.CONFIRMED && existing.status !== AppointmentStatus.PENDING) {
+          return { error: 'Only pending or confirmed appointments can be rescheduled.' as const, statusCode: 409 }
+        }
+
+        await transaction.$queryRaw(Prisma.sql`
+          SELECT id FROM clinic_doctor_profiles
+          WHERE id = ${doctorId}::uuid
+          FOR UPDATE
+        `)
+
+        const weekday = getClinicWeekday(appointmentDate)
+        const doctor = await transaction.doctorProfile.findUnique({
+          where: { id: doctorId },
+          include: {
+            user: { select: { isActive: true, firstName: true, lastName: true } },
+            specialty: { select: { id: true, name: true, isActive: true } },
+            schedules: { where: { dayOfWeek: weekday } },
+          },
+        })
+
+        if (
+          !doctor
+          || !doctor.isAvailable
+          || !doctor.user.isActive
+          || !doctor.specialty.isActive
+          || doctor.specialtyId !== specialtyId
+        ) {
+          return { error: 'The selected doctor is not available for this specialty.' as const, statusCode: 409 }
+        }
+
+        const schedule = doctor.schedules[0]
+        if (!schedule) {
+          return { error: 'The doctor does not have a schedule for that day.' as const, statusCode: 409 }
+        }
+
+        const dateValue = appointmentDateValue(appointmentDate)
+        const bookedAppointments = await transaction.appointment.findMany({
+          where: {
+            doctorId,
+            appointmentDate: dateValue,
+            status: { not: AppointmentStatus.CANCELLED },
+            id: { not: existing.id },
+          },
+          select: { startTime: true, endTime: true },
+        })
+        const availableSlots = generateAvailableSlots(
+          appointmentDate,
+          schedule,
+          bookedAppointments,
+          timeZone,
+          new Date(),
+        )
+        const selectedSlot = availableSlots.find((slot) => slot.startTime === requestedStart.toISOString())
+
+        if (!selectedSlot) {
+          return { error: 'That appointment slot is no longer available.' as const, statusCode: 409 }
+        }
+
+        const sameDoctorAndDate = existing.doctorId === doctorId
+          && existing.appointmentDate.toISOString().slice(0, 10) === appointmentDate
+        let tokenNumber = existing.tokenNumber
+        if (!sameDoctorAndDate) {
+          const previousAppointment = await transaction.appointment.findFirst({
+            where: { doctorId, appointmentDate: dateValue },
+            orderBy: { tokenNumber: 'desc' },
+            select: { tokenNumber: true },
+          })
+          tokenNumber = (previousAppointment?.tokenNumber ?? 0) + 1
+        }
+
+        const updated = await transaction.appointment.update({
+          where: { id: existing.id },
+          data: {
+            doctorId,
+            specialtyId,
+            appointmentDate: dateValue,
+            startTime: requestedStart,
+            endTime: new Date(selectedSlot.endTime),
+            status: AppointmentStatus.CONFIRMED,
+            tokenNumber,
+            estimatedStartTime: null,
+          },
+          select: {
+            id: true,
+            patientId: true,
+            doctorId: true,
+            specialtyId: true,
+            appointmentDate: true,
+            startTime: true,
+            endTime: true,
+            status: true,
+            tokenNumber: true,
+            patientAge: true,
+            patientMobile: true,
+            healthIssue: true,
+            estimatedStartTime: true,
+            patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+            doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+            specialty: { select: { id: true, name: true } },
+          },
+        })
+
+        const notificationQueued = await enqueueBookingConfirmation(transaction, updated)
+        return { appointment: updated, notificationQueued }
+      })
+
+      if ('error' in result) {
+        response.status(result.statusCode ?? 409).json({ error: result.error })
+        return
+      }
+
+      response.json({
         appointment: result.appointment,
         notificationQueued: result.notificationQueued,
         timeZone,
@@ -472,58 +719,29 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
     if (result.previousStatus === AppointmentStatus.PENDING && result.appointment.status === AppointmentStatus.CONFIRMED) {
       try {
-        const configuration = getMetaConfiguration()
-        if (configuration) {
-          const candidates = new Set<string>()
-          if (result.patientWhatsappConsent && result.patientPhone) {
-            candidates.add(result.patientPhone)
-          }
-          if (result.appointment.patientMobile) {
-            candidates.add(result.appointment.patientMobile)
-          }
+        const recipients = await resolveWhatsAppRecipients(prisma, {
+          doctorId: result.appointment.doctorId,
+          patientPhone: result.patientPhone,
+          patientWhatsappConsent: result.patientWhatsappConsent,
+          patientMobile: result.appointment.patientMobile,
+        })
+        if (recipients.length > 0) {
+          const appointmentDateKey = result.appointment.appointmentDate.toISOString().slice(0, 10)
+          const time24 = formatClinicTime(result.appointment.startTime, timeZone)
+          const patientName = `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`.trim()
+          const ageLabel = result.appointment.patientAge ? ` (Age ${result.appointment.patientAge})` : ''
+          const doctorName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`.trim()
+          const message = [
+            'OP Booking Approved!',
+            'Status: CONFIRMED',
+            `Patient: ${patientName}${ageLabel}`,
+            `Doctor: Dr. ${doctorName} (${result.appointment.specialty.name})`,
+            `Date & Time: ${appointmentDateKey} at ${format12HourWhatsAppTime(time24)}`,
+            `OP Token Number: #${result.appointment.tokenNumber}`,
+            ...(result.appointment.healthIssue ? [`Health Issue: ${result.appointment.healthIssue}`] : []),
+          ].join('\n')
 
-          const lookupMobile = result.appointment.patientMobile ?? result.patientPhone
-          if (lookupMobile && typeof prisma.whatsAppBookingSession?.findFirst === 'function') {
-            const matchingSession = await prisma.whatsAppBookingSession.findFirst({
-              where: {
-                doctorId: result.appointment.doctorId,
-                patientMobile: lookupMobile,
-              },
-              select: { phone: true },
-            }).catch(() => null)
-            if (matchingSession?.phone) {
-              candidates.add(matchingSession.phone)
-            }
-          }
-
-          if (candidates.size > 0) {
-            const appointmentDateKey = result.appointment.appointmentDate.toISOString().slice(0, 10)
-            const time24 = formatClinicTime(result.appointment.startTime, timeZone)
-            const patientName = `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`.trim()
-            const ageLabel = result.appointment.patientAge ? ` (Age ${result.appointment.patientAge})` : ''
-            const doctorName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`.trim()
-            const message = [
-              'OP Booking Approved!',
-              'Status: CONFIRMED',
-              `Patient: ${patientName}${ageLabel}`,
-              `Doctor: Dr. ${doctorName} (${result.appointment.specialty.name})`,
-              `Date & Time: ${appointmentDateKey} at ${format12HourWhatsAppTime(time24)}`,
-              `OP Token Number: #${result.appointment.tokenNumber}`,
-              ...(result.appointment.healthIssue ? [`Health Issue: ${result.appointment.healthIssue}`] : []),
-            ].join('\n')
-
-            const deliveries = await Promise.allSettled(
-              Array.from(candidates).map((recipient) => sendWhatsAppTextMessage(configuration, recipient, message)),
-            )
-            for (const delivery of deliveries) {
-              if (delivery.status === 'rejected') {
-                console.error(
-                  'WhatsApp approval notification failed:',
-                  delivery.reason instanceof Error ? delivery.reason.message : 'unknown error',
-                )
-              }
-            }
-          }
+          await dispatchDirectWhatsAppText(recipients, message, 'WhatsApp approval notification failed')
         }
       } catch (notificationError) {
         console.error(
@@ -534,6 +752,134 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
 
     response.json({ appointment: result.appointment })
+  })
+
+  router.post('/doctor/call-next', authenticate, async (request, response) => {
+    const user = requireAuthUser(request)
+
+    if (user.role !== UserRole.DOCTOR) {
+      response.status(403).json({ error: 'Only doctors can call the next patient.' })
+      return
+    }
+
+    const todayKey = getClinicDateKey(new Date(), timeZone)
+    const todayDate = appointmentDateValue(todayKey)
+
+    const result = await prisma.$transaction(async (transaction) => {
+      const doctor = await transaction.doctorProfile.findUnique({
+        where: { userId: user.id },
+        select: { id: true, user: { select: { firstName: true, lastName: true } } },
+      })
+
+      if (!doctor) {
+        return { error: 'Doctor profile is not configured.' as const, statusCode: 403 }
+      }
+
+      await transaction.$queryRaw(Prisma.sql`
+        SELECT id FROM clinic_doctor_profiles
+        WHERE id = ${doctor.id}::uuid
+        FOR UPDATE
+      `)
+
+      const candidates = await transaction.appointment.findMany({
+        where: {
+          doctorId: doctor.id,
+          appointmentDate: todayDate,
+          status: { in: [AppointmentStatus.IN_QUEUE, AppointmentStatus.CONFIRMED] },
+        },
+        select: {
+          id: true,
+          patientId: true,
+          doctorId: true,
+          specialtyId: true,
+          appointmentDate: true,
+          startTime: true,
+          endTime: true,
+          status: true,
+          tokenNumber: true,
+          patientMobile: true,
+          patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+          doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+          specialty: { select: { id: true, name: true } },
+        },
+        orderBy: [{ tokenNumber: 'asc' }],
+      })
+
+      const nextPatient = candidates.find((entry) => entry.status === AppointmentStatus.IN_QUEUE)
+        ?? candidates[0]
+
+      if (!nextPatient) {
+        return { error: 'No waiting or confirmed patients in today\'s queue.' as const, statusCode: 404 }
+      }
+
+      const appointment = nextPatient.status === AppointmentStatus.CONFIRMED
+        ? await transaction.appointment.update({
+          where: { id: nextPatient.id },
+          data: { status: AppointmentStatus.IN_QUEUE },
+          select: {
+            id: true,
+            patientId: true,
+            doctorId: true,
+            specialtyId: true,
+            appointmentDate: true,
+            startTime: true,
+            endTime: true,
+            status: true,
+            tokenNumber: true,
+            patientMobile: true,
+            patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+            doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+            specialty: { select: { id: true, name: true } },
+          },
+        })
+        : nextPatient
+
+      await recalculateQueue(transaction, doctor.id, todayDate)
+      return { appointment }
+    })
+
+    if ('error' in result) {
+      response.status(result.statusCode ?? 404).json({ error: result.error })
+      return
+    }
+
+    let whatsappSent = false
+    let whatsappError: string | null = null
+    try {
+      const recipients = await resolveWhatsAppRecipients(prisma, {
+        doctorId: result.appointment.doctorId,
+        patientPhone: result.appointment.patient.phone,
+        patientWhatsappConsent: result.appointment.patient.whatsappConsent,
+        patientMobile: result.appointment.patientMobile,
+      })
+
+      if (recipients.length > 0) {
+        const doctorName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`.trim()
+        const patientName = `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`.trim()
+        const message = [
+          `Hi ${patientName}, Dr. ${doctorName} (${result.appointment.specialty.name}) is ready to see you now.`,
+          `Please proceed to the consultation room for OP Token Number #${result.appointment.tokenNumber}.`,
+        ].join('\n')
+        const delivery = await dispatchDirectWhatsAppText(recipients, message, 'WhatsApp call-next alert failed')
+        whatsappSent = delivery.sentCount > 0
+        whatsappError = delivery.lastError
+      }
+    } catch (notificationError) {
+      whatsappError = notificationError instanceof Error ? notificationError.message : 'unknown error'
+    }
+
+    response.json({
+      appointment: {
+        ...result.appointment,
+        patient: {
+          id: result.appointment.patient.id,
+          firstName: result.appointment.patient.firstName,
+          lastName: result.appointment.patient.lastName,
+        },
+      },
+      whatsappSent,
+      ...(whatsappError ? { whatsappError } : {}),
+    })
   })
 
   router.get('/doctors/me', authenticate, async (request, response) => {
@@ -859,6 +1205,9 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         appointment: {
           select: {
             appointmentDate: true,
+            tokenNumber: true,
+            patientAge: true,
+            healthIssue: true,
             patient: { select: { firstName: true, lastName: true } },
           },
         },
@@ -866,10 +1215,13 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
     })
     const rows = [
-      ['visit_date', 'patient_name', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at'],
+      ['visit_date', 'token_number', 'patient_name', 'patient_age', 'reported_issue', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at'],
       ...records.map((record) => [
         record.appointment.appointmentDate.toISOString().slice(0, 10),
+        String(record.appointment.tokenNumber ?? ''),
         `${record.appointment.patient.firstName} ${record.appointment.patient.lastName}`,
+        record.appointment.patientAge ? String(record.appointment.patientAge) : '',
+        record.appointment.healthIssue ?? '',
         record.symptoms,
         record.diagnosis,
         record.prescriptions ?? '',
