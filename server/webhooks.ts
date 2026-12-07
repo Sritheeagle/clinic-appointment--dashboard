@@ -17,6 +17,8 @@ import { formatClinicTime, getClinicDateKey } from './time.js'
 const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
 const maximumBookingDays = 90
 const resetCommands = /^(hi|hello|hey|start|menu|cancel|reset|book|op)$/i
+const availabilityCommands = /^(yes|op availability|availability)$/i
+const acknowledgmentCommands = /^(thank\s*you|thanks|thx|ty|ok|okay|k|noted|got\s*it|done|great|good|nice|awesome|fine|alright|bye|goodbye|welcome|🙏+|👍+|👌+)[!.\s]*$/i
 
 const webhookBodySchema = z.object({
   entry: z.array(z.object({
@@ -196,6 +198,52 @@ function tokensEqual(expected: string, provided: string) {
 async function clearSession(prisma: PrismaClient, phone: string) {
   if (!prisma.whatsAppBookingSession) return
   await prisma.whatsAppBookingSession.deleteMany({ where: { phone } })
+}
+
+async function markSessionCompleted(
+  prisma: PrismaClient,
+  {
+    phone,
+    doctorId,
+    appointmentDate,
+    appointmentTime,
+    patientName,
+    patientAge,
+    patientMobile,
+  }: {
+    phone: string
+    doctorId: string
+    appointmentDate: string
+    appointmentTime: string
+    patientName: string
+    patientAge: number | null
+    patientMobile: string
+  },
+) {
+  if (!prisma.whatsAppBookingSession) return
+
+  await prisma.whatsAppBookingSession.upsert({
+    where: { phone },
+    create: {
+      phone,
+      step: 'COMPLETED',
+      doctorId,
+      appointmentDate,
+      appointmentTime,
+      patientName,
+      patientAge,
+      patientMobile,
+    },
+    update: {
+      step: 'COMPLETED',
+      doctorId,
+      appointmentDate,
+      appointmentTime,
+      patientName,
+      patientAge,
+      patientMobile,
+    },
+  })
 }
 
 async function sendSafeWhatsApp(
@@ -614,6 +662,7 @@ async function finalizeWhatsAppBooking(
     })
 
     if ('error' in result && result.error) {
+      await clearSession(prisma, senderPhone)
       await notifyWhatsAppReply(senderPhone, result.error)
       return { status: 'conflict' as const, error: result.error }
     }
@@ -621,6 +670,16 @@ async function finalizeWhatsAppBooking(
     const confirmedTime = formatClinicTime(result.appointment.startTime, timeZone)
     const doctorDisplayName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`
     const ageLabel = patientAge ? ` (Age ${patientAge})` : ''
+
+    await markSessionCompleted(prisma, {
+      phone: senderPhone,
+      doctorId: doctor.id,
+      appointmentDate,
+      appointmentTime: confirmedTime,
+      patientName,
+      patientAge,
+      patientMobile,
+    })
 
     if (bookingStatus === AppointmentStatus.PENDING) {
       await notifyWhatsAppReply(
@@ -650,12 +709,14 @@ async function finalizeWhatsAppBooking(
       notificationQueued: result.notificationQueued,
     }
   } catch (error) {
+    await clearSession(prisma, senderPhone)
     if (isSlotConflict(error)) {
       await notifyWhatsAppReply(senderPhone, 'That appointment slot was booked by another patient. Send Hi to pick another time.')
       return { status: 'conflict' as const }
     }
 
-    console.error('WhatsApp webhook booking failed:', error instanceof Error ? error.message : 'unknown error')
+    console.error('WhatsApp webhook booking failed:', error instanceof Error ? error.stack ?? error.message : 'unknown error')
+    await notifyWhatsAppReply(senderPhone, 'We could not complete your booking right now. Please try again or send Hi to restart.')
     return { status: 'error' as const }
   }
 }
@@ -726,7 +787,6 @@ async function handleSessionStep(
       return { status: 'collecting_health_issue' as const }
     }
 
-    await clearSession(prisma, session.phone)
     return finalizeWhatsAppBooking(prisma, {
       senderPhone: session.phone,
       patientName: session.patientName ?? 'WhatsApp Patient',
@@ -737,6 +797,25 @@ async function handleSessionStep(
       appointmentDate: session.appointmentDate,
       appointmentTime: session.appointmentTime,
     })
+  }
+
+  if (session.step === 'COMPLETED') {
+    if (availabilityCommands.test(input)) {
+      await clearSession(prisma, session.phone)
+      return null
+    }
+
+    const parsedDirect = parseWhatsAppBookingMessage(input, session.patientName ?? 'WhatsApp Patient')
+    if ((parsedDirect.doctorQuery || parsedDirect.specialtyQuery) && parsedDirect.appointmentTime) {
+      await clearSession(prisma, session.phone)
+      return null
+    }
+
+    await notifyWhatsAppReply(
+      session.phone,
+      `You're welcome! Your Carepoint OP appointment on ${session.appointmentDate} at ${format12HourTime(session.appointmentTime)} is saved. Send "Hi" anytime if you need to book another visit.`,
+    )
+    return { status: 'acknowledged' as const }
   }
 
   await clearSession(prisma, session.phone)
@@ -868,9 +947,18 @@ export function createWebhookRouter(prisma: PrismaClient) {
       }
     }
 
-    if (/^(yes|op availability|availability)$/i.test(rawBody)) {
+    if (availabilityCommands.test(rawBody)) {
       const result = await sendDoctorList(prisma, phone)
       response.status(200).json(result)
+      return
+    }
+
+    if (acknowledgmentCommands.test(rawBody)) {
+      await notifyWhatsAppReply(
+        phone,
+        'You\'re welcome! Send "Hi" anytime whenever you want to check OP availability or book an appointment.',
+      )
+      response.status(200).json({ status: 'acknowledged' })
       return
     }
 

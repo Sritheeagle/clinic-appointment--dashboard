@@ -306,6 +306,20 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       assert.equal(prisma.appointments[0].patientAge, 29)
       assert.equal(prisma.appointments[0].healthIssue, 'Toothache for 2 days')
       assert.match(metaPayloads.at(-1).text.body, /Status: CONFIRMED/)
+      assert.equal(prisma.sessions.get('+919876543210')?.step, 'COMPLETED')
+
+      // Conversational replies after COMPLETED booking acknowledge cleanly without restarting booking flow
+      const thanks = await sendPost(buildTextWebhook('Thank you'))
+      assert.equal(thanks.status, 200)
+      assert.equal(thanks.json.status, 'acknowledged')
+      assert.equal(prisma.appointments.length, 1)
+      assert.equal(prisma.sessions.get('+919876543210')?.step, 'COMPLETED')
+      assert.match(metaPayloads.at(-1).text.body, /You're welcome! Your Carepoint OP appointment/)
+
+      const okReply = await sendPost(buildTextWebhook('Ok thanks 🙏'))
+      assert.equal(okReply.status, 200)
+      assert.equal(okReply.json.status, 'acknowledged')
+      assert.equal(prisma.appointments.length, 1)
 
       // 3. MISMATCH when provided name does not match existing clinic record
       await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }))
