@@ -318,7 +318,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           ) : (
             <div className="patient-appointment-list">
               {filteredAppointments.map((appointment) => {
-                const waitMinutes = appointment.estimatedStartTime
+                const isActiveWait = !['COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(appointment.status)
+                const waitMinutes = isActiveWait && appointment.estimatedStartTime
                   ? Math.max(0, Math.ceil((new Date(appointment.estimatedStartTime).getTime() - now) / 60_000))
                   : null
                 const canCancel = ['PENDING', 'CONFIRMED'].includes(appointment.status)
@@ -332,7 +333,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                     </div>
                     <div className="patient-appointment-status">
                       <span className={`status-badge status-${appointment.status.toLowerCase()}`}>{appointment.status.replaceAll('_', ' ')}</span>
-                      {waitMinutes !== null && <span>Est. wait: {waitMinutes} min</span>}
+                      {isActiveWait && waitMinutes !== null && <span>Est. wait: {waitMinutes} min</span>}
                       {canCancel && (
                         <button
                           type="button"

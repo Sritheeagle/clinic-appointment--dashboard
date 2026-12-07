@@ -70,6 +70,7 @@ test('admin doctor list includes current queue counts by status', async () => {
 
 test('admin doctor stats and analytics filter active doctors with active specialties', async () => {
   const capturedWhere = []
+  let capturedAppointmentWhere = null
   const prisma = {
     specialty: { count: async () => 3 },
     doctorProfile: {
@@ -81,7 +82,14 @@ test('admin doctor stats and analytics filter active doctors with active special
       },
     },
     appointment: {
-      groupBy: async () => [],
+      groupBy: async ({ where }) => {
+        capturedAppointmentWhere = where
+        return [
+          { status: 'CONFIRMED', _count: { _all: 2 } },
+          { status: 'IN_QUEUE', _count: { _all: 1 } },
+          { status: 'COMPLETED', _count: { _all: 4 } },
+        ]
+      },
     },
   }
   const token = jwt.sign(
@@ -109,6 +117,14 @@ test('admin doctor stats and analytics filter active doctors with active special
     assert.equal(analytics.activeDoctors, 3)
     assert.equal(analytics.inactiveDoctors, 2)
     assert.equal(analytics.availableDoctors, 2)
+    assert.deepEqual(capturedAppointmentWhere.status, {
+      in: ['PENDING', 'CONFIRMED', 'IN_QUEUE', 'IN_CONSULTATION'],
+    })
+    assert.equal(analytics.appointmentsToday.CONFIRMED, 2)
+    assert.equal(analytics.appointmentsToday.IN_QUEUE, 1)
+    assert.equal(analytics.appointmentsToday.COMPLETED, 0)
+    assert.equal(analytics.appointmentsToday.CANCELLED, 0)
+    assert.equal(analytics.appointmentsToday.NO_SHOW, 0)
     assert.deepEqual(capturedWhere.slice(0, 3), [
       null,
       { user: { isActive: true }, specialty: { isActive: true } },

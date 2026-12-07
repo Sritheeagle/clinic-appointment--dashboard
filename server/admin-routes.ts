@@ -36,6 +36,12 @@ const currentQueueStatuses = [
   AppointmentStatus.IN_QUEUE,
   AppointmentStatus.IN_CONSULTATION,
 ]
+const activeQueueStatuses: AppointmentStatus[] = [
+  AppointmentStatus.PENDING,
+  AppointmentStatus.CONFIRMED,
+  AppointmentStatus.IN_QUEUE,
+  AppointmentStatus.IN_CONSULTATION,
+]
 
 function isClockTime(value: string) {
   const [hour, minute] = value.split(':').map(Number)
@@ -416,7 +422,10 @@ export function createAdminRouter(prisma: PrismaClient) {
       getDoctorAvailabilityStats(prisma),
       prisma.appointment.groupBy({
         by: ['status'],
-        where: { appointmentDate: today },
+        where: {
+          appointmentDate: today,
+          status: { in: activeQueueStatuses },
+        },
         _count: { _all: true },
       }),
     ])
@@ -427,7 +436,9 @@ export function createAdminRouter(prisma: PrismaClient) {
       appointmentsToday: Object.fromEntries(
         Object.values(AppointmentStatus).map((status) => [
           status,
-          appointmentCounts.find((entry) => entry.status === status)?._count._all ?? 0,
+          activeQueueStatuses.includes(status)
+            ? (appointmentCounts.find((entry) => entry.status === status)?._count._all ?? 0)
+            : 0,
         ]),
       ),
     })

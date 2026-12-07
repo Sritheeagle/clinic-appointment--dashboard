@@ -325,7 +325,11 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     }
   }
 
-  const appointmentCount = Object.values(analytics.appointmentsToday).reduce((sum, count) => sum, 0)
+  const activeQueueStatuses = ['PENDING', 'CONFIRMED', 'IN_QUEUE', 'IN_CONSULTATION']
+  const appointmentCount = activeQueueStatuses.reduce(
+    (sum, status) => sum + (analytics.appointmentsToday[status] ?? 0),
+    0,
+  )
   const headingCopy = {
     dashboard: {
       eyebrow: 'ADMINISTRATION',

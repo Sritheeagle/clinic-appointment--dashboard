@@ -320,7 +320,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                   </div>
                   <div className="queue-time">
                     <strong>{formatTime(appointment.startTime, timeZone)}</strong>
-                    <span>{appointment.waitMinutes === null ? 'Scheduled' : `${appointment.waitMinutes} min estimated wait`}</span>
+                    {!['COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(status) && (
+                      <span>{appointment.waitMinutes === null ? 'Scheduled' : `${appointment.waitMinutes} min estimated wait`}</span>
+                    )}
                   </div>
                   <span className={`status-badge status-${status.toLowerCase()}`}>{status.replaceAll('_', ' ')}</span>
                   <div className="queue-actions">
