@@ -430,6 +430,7 @@ export function createAdminRouter(prisma: PrismaClient) {
 
   router.delete('/doctors/:doctorId', async (request, response) => {
     const { doctorId } = request.params
+    const force = request.query.force === 'true'
 
     if (!z.string().uuid().safeParse(doctorId).success) {
       response.status(400).json({ error: 'Invalid doctor id.' })
@@ -440,6 +441,16 @@ export function createAdminRouter(prisma: PrismaClient) {
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
+      return
+    }
+
+    if (force && typeof prisma.$transaction === 'function') {
+      await prisma.$transaction(async (transaction) => {
+        await transaction.medicalHistory.deleteMany({ where: { doctorId: existing.id } })
+        await transaction.appointment.deleteMany({ where: { doctorId: existing.id } })
+        await transaction.user.delete({ where: { id: existing.userId } })
+      })
+      response.status(200).json({ deleted: true, forced: true, id: existing.id })
       return
     }
 
@@ -457,6 +468,79 @@ export function createAdminRouter(prisma: PrismaClient) {
 
     await prisma.user.delete({ where: { id: existing.userId } })
     response.status(200).json({ deleted: true, id: existing.id })
+  })
+
+  router.post('/demo-cleanup', async (_request, response) => {
+    const demoUsers = await prisma.user.findMany({
+      where: {
+        role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
+        OR: [
+          { email: { endsWith: '.invalid' } },
+          { email: 'doctor.wa.verify@carepoint.local' },
+          { email: { startsWith: 'race.patient.' } },
+          { email: { startsWith: 'whatsapp.1555' } },
+          { email: { contains: 'mxcntnl6' } },
+          { email: { contains: 'mxcprnji' } },
+        ],
+      },
+      select: {
+        id: true,
+        role: true,
+        doctorProfile: { select: { id: true } },
+      },
+    })
+
+    const demoUserIds = demoUsers.map((entry) => entry.id)
+    const demoDoctorIds = demoUsers
+      .map((entry) => entry.doctorProfile?.id)
+      .filter((id): id is string => Boolean(id))
+
+    const summary = await prisma.$transaction(async (transaction) => {
+      let deletedHistoryCount = 0
+      let deletedAppointmentCount = 0
+      let deletedUsersCount = 0
+
+      if (demoUserIds.length > 0 || demoDoctorIds.length > 0) {
+        const appointmentWhere = {
+          OR: [
+            ...(demoUserIds.length > 0 ? [{ patientId: { in: demoUserIds } }] : []),
+            ...(demoDoctorIds.length > 0 ? [{ doctorId: { in: demoDoctorIds } }] : []),
+          ],
+        }
+        const historyResult = await transaction.medicalHistory.deleteMany({
+          where: {
+            OR: [
+              ...(demoUserIds.length > 0 ? [{ patientId: { in: demoUserIds } }] : []),
+              ...(demoDoctorIds.length > 0 ? [{ doctorId: { in: demoDoctorIds } }] : []),
+            ],
+          },
+        })
+        deletedHistoryCount = historyResult.count
+
+        const apptResult = await transaction.appointment.deleteMany({ where: appointmentWhere })
+        deletedAppointmentCount = apptResult.count
+
+        const userResult = await transaction.user.deleteMany({ where: { id: { in: demoUserIds } } })
+        deletedUsersCount = userResult.count
+      }
+
+      const deletedSpecialties = await transaction.specialty.deleteMany({
+        where: {
+          name: { notIn: ['Ophthalmology', 'Dermatology', 'Dentistry', 'Orthopedics'] },
+          doctors: { none: {} },
+          appointments: { none: {} },
+        },
+      })
+
+      return {
+        deletedUsersCount,
+        deletedAppointmentCount,
+        deletedHistoryCount,
+        deletedSpecialtiesCount: deletedSpecialties.count,
+      }
+    })
+
+    response.status(200).json({ cleaned: true, ...summary })
   })
 
   router.get('/password-reset-requests', async (_request, response) => {

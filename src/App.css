@@ -2564,6 +2564,12 @@ button {
   }
 }
 
+.admin-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
 .metric-card-primary {
   border-color: #cde3d5;
   background: #f6fbf7;
@@ -2574,10 +2580,48 @@ button {
   font-size: 11px;
 }
 
+.empty-action-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.patient-appointment-main strong,
+.queue-patient strong,
+.admin-list-row strong {
+  font-size: 13px;
+}
+
+.patient-appointment-main span,
+.queue-patient span,
+.admin-list-row span {
+  font-size: 12px;
+}
+
+.patient-appointment-main small,
+.queue-patient small,
+.admin-list-row small {
+  font-size: 11px;
+}
+
 .doctor-kpis {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
+}
+
+@media (max-width: 980px) {
+  .admin-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .admin-metrics {
+    grid-template-columns: 1fr;
+  }
 }
 
 .doctor-status-grid {

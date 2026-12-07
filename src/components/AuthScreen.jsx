@@ -165,9 +165,10 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
 
         {mode === 'forgot' ? (
           <form className="portal-form auth-form" onSubmit={submit}>
-            <label>
+            <label htmlFor="forgot-identifier">
               Doctor email or username
               <input
+                id="forgot-identifier"
                 name="identifier"
                 type="text"
                 autoComplete="username"
@@ -180,11 +181,13 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
                 onChange={(event) => setRecoveryForm((current) => ({ ...current, identifier: event.target.value }))}
               />
             </label>
-            <label>
+            <label htmlFor="forgot-note">
               Note for administrator (optional)
               <input
+                id="forgot-note"
                 name="note"
                 type="text"
+                autoComplete="off"
                 maxLength={500}
                 placeholder="e.g. Unable to sign in before morning OP"
                 value={recoveryForm.note}
@@ -212,17 +215,18 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
           <form className="portal-form auth-form" onSubmit={submit}>
             {mode === 'register' && (
               <>
-                <label>
+                <label htmlFor="auth-first-name">
                   First name
-                  <input name="firstName" autoComplete="given-name" required maxLength={80} value={form.firstName} onChange={updateField} />
+                  <input id="auth-first-name" name="firstName" autoComplete="given-name" required maxLength={80} value={form.firstName} onChange={updateField} />
                 </label>
-                <label>
+                <label htmlFor="auth-last-name">
                   Last name
-                  <input name="lastName" autoComplete="family-name" required maxLength={80} value={form.lastName} onChange={updateField} />
+                  <input id="auth-last-name" name="lastName" autoComplete="family-name" required maxLength={80} value={form.lastName} onChange={updateField} />
                 </label>
-                <label>
+                <label htmlFor="auth-phone">
                   Phone
                   <input
+                    id="auth-phone"
                     name="phone"
                     type="tel"
                     autoComplete="tel"
@@ -239,9 +243,10 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
                 </label>
               </>
             )}
-            <label>
+            <label htmlFor="auth-email">
               {mode === 'login' ? 'Email or username' : 'Email'}
               <input
+                id="auth-email"
                 name="email"
                 type={mode === 'login' ? 'text' : 'email'}
                 autoComplete={mode === 'login' ? 'username' : 'email'}
@@ -253,9 +258,10 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
                 onChange={updateField}
               />
             </label>
-            <label>
+            <label htmlFor="auth-password">
               Password
               <input
+                id="auth-password"
                 name="password"
                 type="password"
                 autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
@@ -275,8 +281,8 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
               </div>
             )}
             {mode === 'register' && (
-              <label className="consent-row">
-                <input name="whatsappConsent" type="checkbox" checked={form.whatsappConsent} onChange={updateField} />
+              <label className="consent-row" htmlFor="auth-whatsapp-consent">
+                <input id="auth-whatsapp-consent" name="whatsappConsent" type="checkbox" checked={form.whatsappConsent} onChange={updateField} />
                 <span>I agree to receive appointment and queue updates by WhatsApp. These messages may include my specialty, doctor, appointment time, and token.</span>
               </label>
             )}

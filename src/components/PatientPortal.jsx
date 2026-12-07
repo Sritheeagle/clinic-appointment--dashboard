@@ -255,8 +255,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 <strong>WhatsApp appointment updates</strong>
                 <span>Receive booking confirmations and live queue notifications on WhatsApp.</span>
               </div>
-              <label className="consent-setting">
-                <input type="checkbox" checked={user.whatsappConsent} onChange={updateConsent} />
+              <label className="consent-setting" htmlFor="patient-consent-settings">
+                <input id="patient-consent-settings" name="whatsappConsent" type="checkbox" checked={user.whatsappConsent} onChange={updateConsent} />
                 {user.whatsappConsent ? 'Enabled' : 'Disabled'}
               </label>
             </div>
@@ -305,8 +305,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 </button>
               ))}
             </div>
-            <label className="consent-setting">
-              <input type="checkbox" checked={user.whatsappConsent} onChange={updateConsent} />
+            <label className="consent-setting" htmlFor="patient-consent-history">
+              <input id="patient-consent-history" name="whatsappConsent" type="checkbox" checked={user.whatsappConsent} onChange={updateConsent} />
               WhatsApp appointment updates
             </label>
           </div>
@@ -505,9 +505,9 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               ))}
             </div>
           </fieldset>
-          <label>
+          <label htmlFor="patient-appointment-date">
             Appointment date
-            <input type="date" min={today} value={date} onChange={(event) => { setSelectedSlot(null); setDate(event.target.value) }} />
+            <input id="patient-appointment-date" name="appointmentDate" type="date" min={today} value={date} onChange={(event) => { setSelectedSlot(null); setDate(event.target.value) }} />
           </label>
         </div>
         {loadingSlots && doctors.length === 0 && (

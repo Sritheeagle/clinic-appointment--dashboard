@@ -227,8 +227,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 <p>{doctor ? `${doctor.specialty.name} · ${doctor.isAvailable ? 'Available for OPs' : 'Unavailable'}` : user.email}</p>
               </div>
               {doctor && (
-                <label className="availability-toggle">
-                  <input type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
+                <label className="availability-toggle" htmlFor="doctor-settings-available">
+                  <input id="doctor-settings-available" name="doctorAvailable" type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
                   Available for appointments
                 </label>
               )}
@@ -293,8 +293,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
             <a className="portal-secondary-button" href="/api/doctor/export">Export CSV</a>
           )}
           {doctor && (
-            <label className="availability-toggle">
-              <input type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
+            <label className="availability-toggle" htmlFor="doctor-dashboard-available">
+              <input id="doctor-dashboard-available" name="doctorAvailable" type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
               Available for appointments
             </label>
           )}
@@ -439,25 +439,25 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                             : 'Saving this record will complete the appointment.'}
                         </p>
                       </div>
-                      <label>
+                      <label htmlFor={`visit-symptoms-${appointment.id}`}>
                         Symptoms
-                        <textarea required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
+                        <textarea id={`visit-symptoms-${appointment.id}`} name="symptoms" required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`visit-diagnosis-${appointment.id}`}>
                         Diagnosis
-                        <textarea required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
+                        <textarea id={`visit-diagnosis-${appointment.id}`} name="diagnosis" required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`visit-prescriptions-${appointment.id}`}>
                         Medications / prescriptions
-                        <textarea maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
+                        <textarea id={`visit-prescriptions-${appointment.id}`} name="prescriptions" maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`visit-notes-${appointment.id}`}>
                         Treatment notes
-                        <textarea maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
+                        <textarea id={`visit-notes-${appointment.id}`} name="notes" maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`visit-followup-${appointment.id}`}>
                         Follow-up date
-                        <input type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
+                        <input id={`visit-followup-${appointment.id}`} name="followUpDate" type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
                       </label>
                       <div className="visit-record-actions">
                         <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
@@ -536,25 +536,25 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                         <h3>Update visit notes for {name}</h3>
                         <p>Updates sync immediately to the patient history and clinic admin views.</p>
                       </div>
-                      <label>
+                      <label htmlFor={`completed-symptoms-${visit.id}`}>
                         Symptoms
-                        <textarea required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
+                        <textarea id={`completed-symptoms-${visit.id}`} name="symptoms" required maxLength={4000} value={recordForm.symptoms} onChange={(event) => setRecordForm((current) => ({ ...current, symptoms: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`completed-diagnosis-${visit.id}`}>
                         Diagnosis
-                        <textarea required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
+                        <textarea id={`completed-diagnosis-${visit.id}`} name="diagnosis" required maxLength={4000} value={recordForm.diagnosis} onChange={(event) => setRecordForm((current) => ({ ...current, diagnosis: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`completed-prescriptions-${visit.id}`}>
                         Medications / prescriptions
-                        <textarea maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
+                        <textarea id={`completed-prescriptions-${visit.id}`} name="prescriptions" maxLength={4000} value={recordForm.prescriptions} onChange={(event) => setRecordForm((current) => ({ ...current, prescriptions: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`completed-notes-${visit.id}`}>
                         Treatment notes
-                        <textarea maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
+                        <textarea id={`completed-notes-${visit.id}`} name="notes" maxLength={4000} value={recordForm.notes} onChange={(event) => setRecordForm((current) => ({ ...current, notes: event.target.value }))} />
                       </label>
-                      <label>
+                      <label htmlFor={`completed-followup-${visit.id}`}>
                         Follow-up date
-                        <input type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
+                        <input id={`completed-followup-${visit.id}`} name="followUpDate" type="date" value={recordForm.followUpDate} onChange={(event) => setRecordForm((current) => ({ ...current, followUpDate: event.target.value }))} />
                       </label>
                       <div className="visit-record-actions">
                         <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>

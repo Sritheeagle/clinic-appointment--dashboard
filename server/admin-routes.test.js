@@ -374,3 +374,72 @@ test('doctor forgot password notifies admin and admin password overwrite resolve
     assert.equal(doctorLoginRes.status, 200)
   })
 })
+
+test('admin can force-delete doctor with records and run demo-cleanup', async () => {
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const userId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const deletedOps = []
+  const prisma = {
+    $transaction: async (callback) => callback({
+      medicalHistory: {
+        deleteMany: async () => {
+          deletedOps.push('history')
+          return { count: 1 }
+        },
+      },
+      appointment: {
+        deleteMany: async () => {
+          deletedOps.push('appointments')
+          return { count: 2 }
+        },
+      },
+      user: {
+        delete: async () => {
+          deletedOps.push('user')
+          return { id: userId }
+        },
+        deleteMany: async () => {
+          deletedOps.push('users')
+          return { count: 2 }
+        },
+      },
+      specialty: {
+        deleteMany: async () => {
+          deletedOps.push('specialties')
+          return { count: 1 }
+        },
+      },
+    }),
+    doctorProfile: {
+      findUnique: async ({ where }) => (where.id === doctorId ? { id: doctorId, userId } : null),
+    },
+    user: {
+      findMany: async () => [{ id: userId, role: 'DOCTOR', doctorProfile: { id: doctorId } }],
+    },
+  }
+  const adminToken = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: '7c7cfdfb-100f-45bf-b642-35b21ade30b1', issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const forceRes = await fetch(`${baseUrl}/api/admin/doctors/${doctorId}?force=true`, {
+      method: 'DELETE',
+      headers: { Cookie: `clinic_session=${adminToken}` },
+    })
+    assert.equal(forceRes.status, 200)
+    assert.deepEqual(await forceRes.json(), { deleted: true, forced: true, id: doctorId })
+
+    const cleanupRes = await fetch(`${baseUrl}/api/admin/demo-cleanup`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${adminToken}` },
+    })
+    assert.equal(cleanupRes.status, 200)
+    const cleanupData = await cleanupRes.json()
+    assert.equal(cleanupData.cleaned, true)
+    assert.equal(cleanupData.deletedUsersCount, 2)
+    assert.equal(cleanupData.deletedAppointmentCount, 2)
+    assert.equal(cleanupData.deletedSpecialtiesCount, 1)
+  })
+})

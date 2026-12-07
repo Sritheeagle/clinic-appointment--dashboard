@@ -17,6 +17,7 @@ function AdminSettingsPanel({
   onRefresh,
   onCreateSpecialty,
   onToggleSpecialty,
+  onDemoCleanup,
   onError,
   onNotice,
   onNavigate,
@@ -305,30 +306,39 @@ function AdminSettingsPanel({
 
                   {isEditingCredentials && (
                     <form className="credential-inline-form" noValidate onSubmit={(event) => saveCredentials(event, doctor)}>
-                      <label>
+                      <label htmlFor={`cred-email-${doctorProfileId}`}>
                         Login email
                         <input
+                          id={`cred-email-${doctorProfileId}`}
+                          name="email"
                           type="email"
+                          autoComplete="email"
                           required
                           maxLength={254}
                           value={credentialForm.email}
                           onChange={(event) => setCredentialForm((current) => ({ ...current, email: event.target.value }))}
                         />
                       </label>
-                      <label>
+                      <label htmlFor={`cred-username-${doctorProfileId}`}>
                         Username (optional)
                         <input
+                          id={`cred-username-${doctorProfileId}`}
+                          name="username"
                           type="text"
+                          autoComplete="username"
                           maxLength={50}
                           placeholder="e.g. dr.rao"
                           value={credentialForm.username}
                           onChange={(event) => setCredentialForm((current) => ({ ...current, username: event.target.value }))}
                         />
                       </label>
-                      <label>
+                      <label htmlFor={`cred-phone-${doctorProfileId}`}>
                         Phone (international)
                         <input
+                          id={`cred-phone-${doctorProfileId}`}
+                          name="phone"
                           type="tel"
+                          autoComplete="tel"
                           maxLength={16}
                           placeholder="+919876543210"
                           value={credentialForm.phone}
@@ -345,9 +355,11 @@ function AdminSettingsPanel({
 
                   {isResetting && (
                     <form className="credential-inline-form" noValidate onSubmit={(event) => submitPasswordReset(event, doctor)}>
-                      <label style={{ gridColumn: '1 / -1' }}>
+                      <label htmlFor={`reset-password-${doctorProfileId}`} style={{ gridColumn: '1 / -1' }}>
                         New temporary password for Dr. {doctor.firstName} {doctor.lastName} (minimum 12 characters)
                         <input
+                          id={`reset-password-${doctorProfileId}`}
+                          name="password"
                           type="password"
                           minLength={12}
                           maxLength={128}
@@ -375,22 +387,33 @@ function AdminSettingsPanel({
       <section className="portal-card" id="admin-specialties">
         <div className="portal-section-heading"><div><h2>Departments &amp; specialties</h2><p>Create or deactivate clinic OP departments.</p></div></div>
         <form className="portal-form" noValidate onSubmit={handleSpecialtySubmit}>
-          <label>
+          <label htmlFor="specialty-name">
             Specialty name
             <input
+              id="specialty-name"
+              name="specialtyName"
+              autoComplete="off"
               value={specialtyName}
               onChange={(event) => {
                 setSpecialtyName(event.target.value)
                 if (specialtyErrors.name) setSpecialtyErrors({})
               }}
               maxLength={80}
-              placeholder="e.g. Dermatology"
+              placeholder="e.g. Cardiology"
             />
             {specialtyErrors.name && <small className="field-error" role="alert">{specialtyErrors.name}</small>}
           </label>
-          <label>
+          <label htmlFor="specialty-description">
             Description
-            <input value={specialtyDescription} onChange={(event) => setSpecialtyDescription(event.target.value)} maxLength={500} placeholder="Optional" />
+            <input
+              id="specialty-description"
+              name="specialtyDescription"
+              autoComplete="off"
+              value={specialtyDescription}
+              onChange={(event) => setSpecialtyDescription(event.target.value)}
+              maxLength={500}
+              placeholder="Optional"
+            />
           </label>
           <button type="submit" className="portal-primary-button" disabled={busy}>Add specialty</button>
         </form>
@@ -409,22 +432,27 @@ function AdminSettingsPanel({
       </section>
 
       <section className="portal-card">
-        <div className="portal-section-heading"><div><h2>Administrator portal</h2><p>Quick links and clinic account notes.</p></div></div>
+        <div className="portal-section-heading"><div><h2>Operations &amp; maintenance</h2><p>Keep clinic schedules and records organized.</p></div></div>
         <div className="admin-list">
-          <div className="admin-list-row">
-            <div>
-              <strong>Administrator sign-in</strong>
-              <span>Admin@svt or admin@clinic.com</span>
-            </div>
-          </div>
           {onNavigate && (
             <div className="admin-list-row">
               <div>
                 <strong>Team &amp; OP schedules</strong>
-                <span>Manage weekly OP shifts, slot durations, and new doctor onboarding.</span>
+                <span>Onboard practitioners, configure weekly hours, and update consultation durations.</span>
               </div>
               <button type="button" className="portal-secondary-button" onClick={() => onNavigate('/admin/team')}>
                 Open Team
+              </button>
+            </div>
+          )}
+          {onDemoCleanup && (
+            <div className="admin-list-row">
+              <div>
+                <strong>Clear QA / demo records</strong>
+                <span>Remove temporary verification doctors, test appointments, and synthetic test patients.</span>
+              </div>
+              <button type="button" className="portal-secondary-button" disabled={busy} onClick={onDemoCleanup}>
+                Clean demo data
               </button>
             </div>
           )}
