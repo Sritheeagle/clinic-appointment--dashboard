@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { ApiError, api, setUnauthorizedHandler } from './api.js'
+import { ApiError, api, invalidateApiCache, setUnauthorizedHandler } from './api.js'
 import { getLandingPathForRole } from './auth-routing.js'
 import Layout from './components/Layout.jsx'
 import './App.css'
@@ -72,6 +72,7 @@ function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      invalidateApiCache()
       setUser(null)
       setSessionError('Your session expired or was signed out. Please sign in again.')
     })

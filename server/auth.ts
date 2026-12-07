@@ -33,6 +33,10 @@ const loginSchema = z.object({
   password: z.string().min(1).max(128),
 })
 const loginEmailSchema = z.string().email()
+const forgotPasswordSchema = z.object({
+  identifier: z.string().trim().min(1, 'Enter your email or username.').max(254).transform((value) => value.toLowerCase()),
+  note: z.string().trim().max(500).optional(),
+})
 
 export type AuthUser = {
   id: string
@@ -155,6 +159,12 @@ export function createAuthRouter(prisma: PrismaClient) {
     standardHeaders: true,
     legacyHeaders: false,
   })
+  const forgotPasswordLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+  })
 
   router.post('/register', registrationLimiter, async (request, response) => {
     const body = registerSchema.safeParse(request.body)
@@ -220,13 +230,21 @@ export function createAuthRouter(prisma: PrismaClient) {
       return
     }
 
-    if (bcrypt.getRounds(user.passwordHash) > bcryptSaltRounds && typeof prisma.user?.update === 'function') {
-      void bcrypt.hash(body.data.password, bcryptSaltRounds)
-        .then((passwordHash) => prisma.user.update({
+    if (typeof prisma.user?.update === 'function') {
+      const now = new Date()
+      if (bcrypt.getRounds(user.passwordHash) > bcryptSaltRounds) {
+        void bcrypt.hash(body.data.password, bcryptSaltRounds)
+          .then((passwordHash) => prisma.user.update({
+            where: { id: user.id },
+            data: { passwordHash, lastLoginAt: now },
+          }))
+          .catch(() => undefined)
+      } else {
+        void prisma.user.update({
           where: { id: user.id },
-          data: { passwordHash },
-        }))
-        .catch(() => undefined)
+          data: { lastLoginAt: now },
+        }).catch(() => undefined)
+      }
     }
 
     setSessionCookie(response, user)
@@ -239,6 +257,42 @@ export function createAuthRouter(prisma: PrismaClient) {
         role: user.role,
         whatsappConsent: user.whatsappConsent,
       },
+    })
+  })
+
+  router.post('/forgot-password', forgotPasswordLimiter, async (request, response) => {
+    const body = forgotPasswordSchema.safeParse(request.body)
+
+    if (!body.success) {
+      response.status(400).json({ error: 'Enter your registered doctor email or username.' })
+      return
+    }
+
+    const email = loginEmailSchema.safeParse(body.data.identifier)
+    const user = await prisma.user.findUnique({
+      where: email.success ? { email: email.data } : { username: body.data.identifier },
+      select: { id: true, role: true, isActive: true },
+    })
+
+    if (
+      user
+      && user.isActive
+      && (user.role === UserRole.DOCTOR || user.role === UserRole.STAFF)
+      && typeof prisma.passwordResetRequest?.create === 'function'
+    ) {
+      await prisma.passwordResetRequest.create({
+        data: {
+          userId: user.id,
+          requestedIdentifier: body.data.identifier,
+          note: body.data.note || null,
+          status: 'OPEN',
+        },
+      })
+    }
+
+    response.status(200).json({
+      ok: true,
+      message: 'If a matching practitioner account exists, your password recovery request has been sent to the clinic administrator.',
     })
   })
 

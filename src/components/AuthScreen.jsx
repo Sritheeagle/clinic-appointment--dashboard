@@ -30,11 +30,14 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
     phone: '',
     whatsappConsent: false,
   })
+  const [recoveryForm, setRecoveryForm] = useState({ identifier: '', note: '' })
+  const [recoverySuccess, setRecoverySuccess] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   function selectPortal(nextPortal) {
     setError('')
+    setRecoverySuccess('')
     setMode('login')
     setPortal(nextPortal)
     onPortalSelect?.(nextPortal)
@@ -45,10 +48,39 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
     setForm((current) => ({ ...current, [name]: type === 'checkbox' ? checked : value }))
   }
 
+  function openForgotPassword() {
+    setError('')
+    setRecoverySuccess('')
+    setRecoveryForm({ identifier: form.email.trim(), note: '' })
+    setMode('forgot')
+  }
+
   async function submit(event) {
     event.preventDefault()
     setError('')
+    setRecoverySuccess('')
     setBusy(true)
+
+    if (mode === 'forgot') {
+      try {
+        const result = await api('/api/auth/forgot-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            identifier: recoveryForm.identifier,
+            note: recoveryForm.note.trim() || undefined,
+          }),
+        })
+        setRecoverySuccess(
+          result.message || 'Password recovery request sent to the clinic administrator.',
+        )
+      } catch (requestError) {
+        setError(requestError.message)
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+
     onSignInIntent?.(form.email, portal)
 
     try {
@@ -81,7 +113,13 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
       title: 'Create your patient account',
       description: 'Register as a patient to book a visit and follow your live token.',
     }
-    : portalDescriptions[portal] ?? portalDescriptions.patient
+    : mode === 'forgot'
+      ? {
+        eyebrow: 'PASSWORD RECOVERY',
+        title: 'Notify clinic administrator',
+        description: 'Submit your registered doctor email or username so an administrator can reset your password in Settings.',
+      }
+      : portalDescriptions[portal] ?? portalDescriptions.patient
 
   return (
     <main className="auth-page">
@@ -104,8 +142,8 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'login' && portal === 'doctor'}
-            className={`auth-portal-tab${mode === 'login' && portal === 'doctor' ? ' active' : ''}`}
+            aria-selected={(mode === 'login' || mode === 'forgot') && portal === 'doctor'}
+            className={`auth-portal-tab${(mode === 'login' || mode === 'forgot') && portal === 'doctor' ? ' active' : ''}`}
             onClick={() => selectPortal('doctor')}
           >
             Doctor Login
@@ -125,72 +163,142 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
         <h1>{copy.title}</h1>
         <p className="auth-description">{copy.description}</p>
 
-        <form className="portal-form auth-form" onSubmit={submit}>
-          {mode === 'register' && (
-            <>
-              <label>
-                First name
-                <input name="firstName" autoComplete="given-name" required maxLength={80} value={form.firstName} onChange={updateField} />
-              </label>
-              <label>
-                Last name
-                <input name="lastName" autoComplete="family-name" required maxLength={80} value={form.lastName} onChange={updateField} />
-              </label>
-              <label>
-                Phone
-                <input
-                  name="phone"
-                  type="tel"
-                  autoComplete="tel"
-                  pattern="[+][1-9][0-9]{7,14}"
-                  maxLength={16}
-                  required={form.whatsappConsent}
-                  aria-describedby="phone-help"
-                  value={form.phone}
-                  onChange={updateField}
-                />
-                <small id="phone-help">
-                  Use international format with country code (for example, +919876543210). Required if you opt in to WhatsApp.
-                </small>
-              </label>
-            </>
-          )}
-          <label>
-            {mode === 'login' ? 'Email or username' : 'Email'}
-            <input
-              name="email"
-              type={mode === 'login' ? 'text' : 'email'}
-              autoComplete={mode === 'login' ? 'username' : 'email'}
-              autoCapitalize="none"
-              spellCheck="false"
-              required
-              maxLength={254}
-              value={form.email}
-              onChange={updateField}
-            />
-          </label>
-          <label>
-            Password
-            <input name="password" type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} required minLength={mode === 'login' ? 1 : 12} maxLength={128} value={form.password} onChange={updateField} />
-            {mode === 'register' && <small>Use at least 12 characters.</small>}
-          </label>
-          {mode === 'register' && (
-            <label className="consent-row">
-              <input name="whatsappConsent" type="checkbox" checked={form.whatsappConsent} onChange={updateField} />
-              <span>I agree to receive appointment and queue updates by WhatsApp. These messages may include my specialty, doctor, appointment time, and token.</span>
+        {mode === 'forgot' ? (
+          <form className="portal-form auth-form" onSubmit={submit}>
+            <label>
+              Doctor email or username
+              <input
+                name="identifier"
+                type="text"
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck="false"
+                required
+                maxLength={254}
+                placeholder="doctor@clinic.com"
+                value={recoveryForm.identifier}
+                onChange={(event) => setRecoveryForm((current) => ({ ...current, identifier: event.target.value }))}
+              />
             </label>
-          )}
-          {error && <div className="portal-error" role="alert">{error}</div>}
-          <button className="portal-primary-button" type="submit" disabled={busy}>
-            {busy ? (mode === 'login' ? 'Signing in…' : 'Creating account…') : mode === 'login' ? (portal === 'doctor' ? 'Sign in to Doctor Portal' : 'Sign in') : 'Create patient account'}
-          </button>
-        </form>
+            <label>
+              Note for administrator (optional)
+              <input
+                name="note"
+                type="text"
+                maxLength={500}
+                placeholder="e.g. Unable to sign in before morning OP"
+                value={recoveryForm.note}
+                onChange={(event) => setRecoveryForm((current) => ({ ...current, note: event.target.value }))}
+              />
+            </label>
+            {error && <div className="portal-error" role="alert">{error}</div>}
+            {recoverySuccess && <div className="portal-success" role="status">{recoverySuccess}</div>}
+            <button className="portal-primary-button" type="submit" disabled={busy}>
+              {busy ? 'Sending request…' : 'Notify Administrator'}
+            </button>
+            <button
+              type="button"
+              className="portal-secondary-button"
+              onClick={() => {
+                setError('')
+                setRecoverySuccess('')
+                setMode('login')
+              }}
+            >
+              Back to sign in
+            </button>
+          </form>
+        ) : (
+          <form className="portal-form auth-form" onSubmit={submit}>
+            {mode === 'register' && (
+              <>
+                <label>
+                  First name
+                  <input name="firstName" autoComplete="given-name" required maxLength={80} value={form.firstName} onChange={updateField} />
+                </label>
+                <label>
+                  Last name
+                  <input name="lastName" autoComplete="family-name" required maxLength={80} value={form.lastName} onChange={updateField} />
+                </label>
+                <label>
+                  Phone
+                  <input
+                    name="phone"
+                    type="tel"
+                    autoComplete="tel"
+                    pattern="[+][1-9][0-9]{7,14}"
+                    maxLength={16}
+                    required={form.whatsappConsent}
+                    aria-describedby="phone-help"
+                    value={form.phone}
+                    onChange={updateField}
+                  />
+                  <small id="phone-help">
+                    Use international format with country code (for example, +919876543210). Required if you opt in to WhatsApp.
+                  </small>
+                </label>
+              </>
+            )}
+            <label>
+              {mode === 'login' ? 'Email or username' : 'Email'}
+              <input
+                name="email"
+                type={mode === 'login' ? 'text' : 'email'}
+                autoComplete={mode === 'login' ? 'username' : 'email'}
+                autoCapitalize="none"
+                spellCheck="false"
+                required
+                maxLength={254}
+                value={form.email}
+                onChange={updateField}
+              />
+            </label>
+            <label>
+              Password
+              <input
+                name="password"
+                type="password"
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                required
+                minLength={mode === 'login' ? 1 : 12}
+                maxLength={128}
+                value={form.password}
+                onChange={updateField}
+              />
+              {mode === 'register' && <small>Use at least 12 characters.</small>}
+            </label>
+            {mode === 'login' && (portal === 'doctor' || portal === 'admin') && (
+              <div className="forgot-link-row">
+                <button type="button" className="text-action-button" onClick={openForgotPassword}>
+                  Forgot password? Notify admin
+                </button>
+              </div>
+            )}
+            {mode === 'register' && (
+              <label className="consent-row">
+                <input name="whatsappConsent" type="checkbox" checked={form.whatsappConsent} onChange={updateField} />
+                <span>I agree to receive appointment and queue updates by WhatsApp. These messages may include my specialty, doctor, appointment time, and token.</span>
+              </label>
+            )}
+            {error && <div className="portal-error" role="alert">{error}</div>}
+            <button className="portal-primary-button" type="submit" disabled={busy}>
+              {busy ? (mode === 'login' ? 'Signing in…' : 'Creating account…') : mode === 'login' ? (portal === 'doctor' ? 'Sign in to Doctor Portal' : 'Sign in') : 'Create patient account'}
+            </button>
+          </form>
+        )}
 
         <div className="auth-footer-links">
           <p className="auth-switch">
             {mode === 'login' ? 'New patient?' : 'Already registered?'}
             {' '}
-            <button type="button" onClick={() => { setError(''); setMode(mode === 'login' ? 'register' : 'login') }}>
+            <button
+              type="button"
+              onClick={() => {
+                setError('')
+                setRecoverySuccess('')
+                setMode(mode === 'login' ? 'register' : 'login')
+              }}
+            >
               {mode === 'login' ? 'Create an account' : 'Sign in'}
             </button>
           </p>

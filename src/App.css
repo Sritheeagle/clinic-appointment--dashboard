@@ -2563,3 +2563,179 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+.metric-card-primary {
+  border-color: #cde3d5;
+  background: #f6fbf7;
+}
+
+.metric-card small {
+  color: #6b7b70;
+  font-size: 11px;
+}
+
+.doctor-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.doctor-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+}
+
+.doctor-status-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid #e6eee8;
+  border-radius: 10px;
+  background: #fbfdfb;
+}
+
+.doctor-status-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.doctor-status-header strong {
+  display: block;
+  color: #2f4539;
+  font-size: 13px;
+}
+
+.doctor-status-header span {
+  color: #7c8980;
+  font-size: 11px;
+}
+
+.doctor-status-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #ebf2ed;
+}
+
+.doctor-status-metrics span {
+  display: block;
+  color: #75847a;
+  font-size: 10px;
+}
+
+.doctor-status-metrics strong {
+  color: #174b39;
+  font-size: 18px;
+}
+
+.doctor-status-breakdown {
+  color: #75847a;
+  font-size: 11px;
+}
+
+.doctor-status-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.recovery-alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid #edd9b1;
+  border-radius: 10px;
+  background: #fffaf0;
+  color: #6b4c17;
+}
+
+.recovery-alert-banner strong {
+  display: block;
+  font-size: 12px;
+}
+
+.recovery-alert-banner span {
+  font-size: 11px;
+}
+
+.admin-credential-item {
+  border-top: 1px solid #eef1ee;
+}
+
+.admin-credential-item .admin-list-row {
+  border-top: 0;
+}
+
+.credential-inline-form {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid #e4ece6;
+  border-radius: 8px;
+  background: #f9fbf9;
+}
+
+.credential-inline-form label {
+  display: grid;
+  gap: 5px;
+  color: #5b6d61;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.credential-inline-form input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid #dce6de;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+}
+
+.credential-inline-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.forgot-link-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -6px;
+}
+
+.text-action-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #2c6d4d;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.text-action-button:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 780px) {
+  .doctor-kpis,
+  .credential-inline-form {
+    grid-template-columns: 1fr;
+  }
+
+  .recovery-alert-banner {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

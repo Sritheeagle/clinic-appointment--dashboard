@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { test } from 'node:test'
 import { createApp } from './app.ts'
@@ -182,5 +183,194 @@ test('admin can toggle doctor isActive status and delete unused doctor', async (
     assert.equal(deleteRes.status, 200)
     assert.equal(deletedUserId, userId)
     assert.deepEqual(await deleteRes.json(), { deleted: true, id: doctorId })
+  })
+})
+
+test('admin analytics includes totalOpsToday and doctor list tracks patientsSeenToday', async () => {
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const doctorUser = {
+    id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf',
+    email: 'doctor@example.test',
+    username: 'dr.rao',
+    phone: '+919876543210',
+    firstName: 'Asha',
+    lastName: 'Rao',
+    role: 'DOCTOR',
+    isActive: true,
+    lastLoginAt: null,
+    passwordResetAt: null,
+    createdAt: '2026-12-07T00:00:00.000Z',
+    doctorProfile: {
+      id: doctorId,
+      isAvailable: true,
+      averageConsultationMinutes: 15,
+      schedules: [],
+      specialty: { id: 'c0d0e420-17f0-4d95-8418-6e8f61053791', name: 'Dentistry' },
+    },
+  }
+  const prisma = {
+    specialty: { count: async () => 2 },
+    doctorProfile: { count: async () => 1 },
+    user: { findMany: async () => [doctorUser] },
+    appointment: {
+      count: async () => 5,
+      groupBy: async ({ where }) => {
+        const rows = [
+          { doctorId, status: 'CONFIRMED', _count: { _all: 2 } },
+          { doctorId, status: 'COMPLETED', _count: { _all: 5 } },
+        ]
+        const allowed = where?.status?.in
+        return allowed ? rows.filter((entry) => allowed.includes(entry.status)) : rows
+      },
+    },
+    passwordResetRequest: {
+      count: async () => 1,
+      findMany: async () => [],
+    },
+  }
+  const token = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: '7c7cfdfb-100f-45bf-b642-35b21ade30b1', issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const [analyticsRes, usersRes] = await Promise.all([
+      fetch(`${baseUrl}/api/admin/analytics`, { headers: { Cookie: `clinic_session=${token}` } }),
+      fetch(`${baseUrl}/api/admin/users`, { headers: { Cookie: `clinic_session=${token}` } }),
+    ])
+
+    const analytics = await analyticsRes.json()
+    const { users } = await usersRes.json()
+
+    assert.equal(analyticsRes.status, 200)
+    assert.equal(analytics.completedToday, 5)
+    assert.equal(analytics.totalOpsToday, 7)
+    assert.equal(analytics.openPasswordResetRequests, 1)
+    assert.equal(users[0].doctorProfile.patientsSeenToday, 5)
+    assert.deepEqual(users[0].doctorProfile.currentQueue, {
+      confirmed: 2,
+      inQueue: 0,
+      inConsultation: 0,
+    })
+  })
+})
+
+test('doctor forgot password notifies admin and admin password overwrite resolves request', async () => {
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const userId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const adminId = '7c7cfdfb-100f-45bf-b642-35b21ade30b1'
+  const requests = []
+  let doctorUser = {
+    id: userId,
+    email: 'dr.forgot@example.test',
+    username: 'dr.forgot',
+    phone: '+919876543210',
+    passwordHash: await bcrypt.hash('InitialSecret123!', 10),
+    firstName: 'Kiran',
+    lastName: 'Sethi',
+    role: 'DOCTOR',
+    whatsappConsent: false,
+    isActive: true,
+    lastLoginAt: null,
+    passwordResetAt: null,
+  }
+
+  const prisma = {
+    doctorProfile: {
+      findUnique: async ({ where }) => (where.id === doctorId ? { id: doctorId, userId } : null),
+    },
+    user: {
+      findUnique: async ({ where }) => {
+        if (where.email === doctorUser.email || where.username === doctorUser.username || where.id === userId) {
+          return doctorUser
+        }
+        return null
+      },
+      update: async ({ data }) => {
+        doctorUser = { ...doctorUser, ...data }
+        return doctorUser
+      },
+    },
+    passwordResetRequest: {
+      create: async ({ data }) => {
+        const entry = {
+          id: '11111111-1111-4111-8111-111111111111',
+          ...data,
+          createdAt: new Date().toISOString(),
+          resolvedAt: null,
+          user: {
+            id: doctorUser.id,
+            email: doctorUser.email,
+            username: doctorUser.username,
+            firstName: doctorUser.firstName,
+            lastName: doctorUser.lastName,
+            role: doctorUser.role,
+            isActive: doctorUser.isActive,
+            lastLoginAt: doctorUser.lastLoginAt,
+            passwordResetAt: doctorUser.passwordResetAt,
+            doctorProfile: { id: doctorId, specialty: { name: 'Dentistry' } },
+          },
+        }
+        requests.push(entry)
+        return entry
+      },
+      findMany: async () => requests,
+      updateMany: async ({ where, data }) => {
+        for (const entry of requests) {
+          if (entry.userId === where.userId && entry.status === where.status) {
+            Object.assign(entry, data)
+          }
+        }
+        return { count: 1 }
+      },
+    },
+  }
+
+  const adminToken = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: adminId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const forgotRes = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'dr.forgot@example.test', note: 'Locked out' }),
+    })
+    assert.equal(forgotRes.status, 200)
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].status, 'OPEN')
+
+    const alertsRes = await fetch(`${baseUrl}/api/admin/password-reset-requests`, {
+      headers: { Cookie: `clinic_session=${adminToken}` },
+    })
+    assert.equal(alertsRes.status, 200)
+    const alertsPayload = await alertsRes.json()
+    assert.equal(alertsPayload.requests[0].requestedIdentifier, 'dr.forgot@example.test')
+
+    const credRes = await fetch(`${baseUrl}/api/admin/doctors/${doctorId}/credentials`, {
+      method: 'PATCH',
+      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'dr.kiran.new' }),
+    })
+    assert.equal(credRes.status, 200)
+    assert.equal(doctorUser.username, 'dr.kiran.new')
+
+    const resetRes = await fetch(`${baseUrl}/api/admin/doctors/${doctorId}/password`, {
+      method: 'PATCH',
+      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'NewAdminPassword!99' }),
+    })
+    assert.equal(resetRes.status, 200)
+    assert.equal(requests[0].status, 'RESOLVED')
+
+    const doctorLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'dr.kiran.new', password: 'NewAdminPassword!99' }),
+    })
+    assert.equal(doctorLoginRes.status, 200)
   })
 })

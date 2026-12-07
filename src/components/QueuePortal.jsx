@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api } from '../api.js'
+import { api, getCachedApi } from '../api.js'
 
 const refreshIntervalMs = 5_000
 const emptyRecord = {
@@ -19,13 +19,13 @@ function formatDate(value) {
 }
 
 function QueuePortal({ user, view = 'dashboard', onNavigate }) {
-  const [queue, setQueue] = useState([])
-  const [completedVisits, setCompletedVisits] = useState([])
-  const [doctor, setDoctor] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [queue, setQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.queue ?? [])
+  const [completedVisits, setCompletedVisits] = useState(() => getCachedApi('/api/queue/today', 15_000)?.completedVisits ?? [])
+  const [doctor, setDoctor] = useState(() => (user.role === 'DOCTOR' ? getCachedApi('/api/doctors/me', 30_000)?.doctor ?? null : null))
+  const [loading, setLoading] = useState(() => !getCachedApi('/api/queue/today', 15_000))
   const [queueFilter, setQueueFilter] = useState('all')
-  const [timeZone, setTimeZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
-  const [refreshedAt, setRefreshedAt] = useState('')
+  const [timeZone, setTimeZone] = useState(() => getCachedApi('/api/queue/today', 15_000)?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [refreshedAt, setRefreshedAt] = useState(() => getCachedApi('/api/queue/today', 15_000)?.refreshedAt ?? '')
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
   const [historyByPatientId, setHistoryByPatientId] = useState({})
@@ -189,6 +189,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const filteredQueue = queueFilter === 'all'
     ? queue
     : queue.filter((appointment) => appointment.status === queueFilter)
+  const inConsultationCount = queue.filter((appointment) => appointment.status === 'IN_CONSULTATION').length
 
   if (view === 'settings') {
     const weekDays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
@@ -198,7 +199,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           <div>
             <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR SETTINGS' : 'STAFF SETTINGS'}</p>
             <h1>Workspace settings</h1>
-            <p>Manage availability, view assigned consultation hours, and export visit records.</p>
+            <p>Manage availability, inspect credentials, view OP hours, and export records.</p>
           </div>
           <div className="queue-heading-actions">
             {onNavigate && (
@@ -218,37 +219,63 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
 
         {error && <div className="portal-error" role="alert">{error}</div>}
 
-        <section className="portal-card">
-          <div className="portal-section-heading">
-            <div>
-              <h2>{user.firstName} {user.lastName}</h2>
-              <p>{doctor ? `${doctor.specialty.name} · ${doctor.isAvailable ? 'Available' : 'Unavailable'}` : user.email}</p>
+        <div className="admin-grid">
+          <section className="portal-card">
+            <div className="portal-section-heading">
+              <div>
+                <h2>Account &amp; availability</h2>
+                <p>{doctor ? `${doctor.specialty.name} · ${doctor.isAvailable ? 'Available for OPs' : 'Unavailable'}` : user.email}</p>
+              </div>
+              {doctor && (
+                <label className="availability-toggle">
+                  <input type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
+                  Available for appointments
+                </label>
+              )}
+            </div>
+            <div className="admin-list">
+              <div className="admin-list-row">
+                <div>
+                  <strong>Practitioner</strong>
+                  <span>{user.firstName} {user.lastName}</span>
+                </div>
+              </div>
+              <div className="admin-list-row">
+                <div>
+                  <strong>Login email</strong>
+                  <span>{user.email}</span>
+                  <small>Need a password reset? Use &ldquo;Forgot password?&rdquo; on the Doctor Login screen to alert the admin.</small>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="portal-card">
+            <div className="portal-section-heading">
+              <div>
+                <h2>Assigned OP hours</h2>
+                <p>Weekly clinic consultation windows set by administration.</p>
+              </div>
             </div>
             {doctor && (
-              <label className="availability-toggle">
-                <input type="checkbox" checked={doctor.isAvailable} onChange={changeAvailability} />
-                Available for appointments
-              </label>
-            )}
-          </div>
-          {doctor && (
-            <div className="admin-list">
-              {doctor.schedules.length === 0 ? (
-                <p className="portal-empty">No weekly schedule configured yet. Contact your clinic administrator.</p>
-              ) : doctor.schedules.map((schedule) => (
-                <div className="admin-list-row" key={schedule.dayOfWeek}>
-                  <div>
-                    <strong>{weekDays[schedule.dayOfWeek]}</strong>
-                    <span>
-                      {new Date(schedule.startTime).toISOString().slice(11, 16)}–{new Date(schedule.endTime).toISOString().slice(11, 16)}
-                      {' · '}Slot: {schedule.slotDurationMinutes} min
-                    </span>
+              <div className="admin-list">
+                {doctor.schedules.length === 0 ? (
+                  <p className="portal-empty">No weekly schedule configured yet. Contact your clinic administrator.</p>
+                ) : doctor.schedules.map((schedule) => (
+                  <div className="admin-list-row" key={schedule.dayOfWeek}>
+                    <div>
+                      <strong>{weekDays[schedule.dayOfWeek]}</strong>
+                      <span>
+                        {new Date(schedule.startTime).toISOString().slice(11, 16)}–{new Date(schedule.endTime).toISOString().slice(11, 16)}
+                        {' · '}Slot: {schedule.slotDurationMinutes} min
+                      </span>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
       </div>
     )
   }
@@ -258,12 +285,12 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       <header className="portal-heading">
         <div>
           <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'STAFF PORTAL'}</p>
-          <h1>{view === 'queue' ? 'Active patient queue' : 'Live clinic queue'}</h1>
+          <h1>{view === 'queue' ? 'Active patient queue' : 'Doctor dashboard'}</h1>
           <p>Queue updates refresh every 5 seconds. Status changes are saved immediately.</p>
         </div>
         <div className="queue-heading-actions">
           {user.role === 'DOCTOR' && (
-            <a className="portal-secondary-button" href="/api/doctor/export">Export records (CSV)</a>
+            <a className="portal-secondary-button" href="/api/doctor/export">Export CSV</a>
           )}
           {doctor && (
             <label className="availability-toggle">
@@ -278,32 +305,49 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       {returningPatientAlert && (
         <div className="portal-success" role="status">{returningPatientAlert}</div>
       )}
+
+      <section className="doctor-kpis" aria-label="Doctor today summary">
+        <article className="portal-card metric-card">
+          <span>Active OP Queue</span>
+          <strong>{queue.length}</strong>
+          <small>Waiting &amp; confirmed</small>
+        </article>
+        <article className="portal-card metric-card">
+          <span>In Consultation</span>
+          <strong>{inConsultationCount}</strong>
+          <small>Active visits now</small>
+        </article>
+        <article className="portal-card metric-card metric-card-primary">
+          <span>Patients Seen Today</span>
+          <strong>{completedVisits.length}</strong>
+          <small>Completed consultations</small>
+        </article>
+      </section>
+
       <section className="portal-card" id="appointments">
         <div className="portal-section-heading">
           <div>
-            <h2>Today&apos;s queue</h2>
-            <p>{filteredQueue.length} active appointment{filteredQueue.length === 1 ? '' : 's'} · Last updated {refreshedAt ? formatTime(refreshedAt, timeZone) : '—'}</p>
+            <h2>Today&apos;s OP queue</h2>
+            <p>{filteredQueue.length} active appointment{filteredQueue.length === 1 ? '' : 's'} · Updated {refreshedAt ? formatTime(refreshedAt, timeZone) : '—'}</p>
           </div>
           <div className="queue-heading-actions">
-            {view === 'queue' && (
-              <div className="history-filter-tabs" role="group" aria-label="Filter queue status">
-                {[
-                  { id: 'all', label: 'All' },
-                  { id: 'CONFIRMED', label: 'Confirmed' },
-                  { id: 'IN_QUEUE', label: 'Waiting' },
-                  { id: 'IN_CONSULTATION', label: 'In consultation' },
-                ].map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    className={`specialty-choice${queueFilter === tab.id ? ' selected' : ''}`}
-                    onClick={() => setQueueFilter(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className="history-filter-tabs" role="group" aria-label="Filter queue status">
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'CONFIRMED', label: 'Confirmed' },
+                { id: 'IN_QUEUE', label: 'Waiting' },
+                { id: 'IN_CONSULTATION', label: 'In consultation' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`specialty-choice${queueFilter === tab.id ? ' selected' : ''}`}
+                  onClick={() => setQueueFilter(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
             <button type="button" className="portal-secondary-button" onClick={() => refresh().catch((requestError) => setError(requestError.message))}>
               Refresh
             </button>
@@ -311,6 +355,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
         </div>
         {loading ? (
           <div className="queue-list" role="status" aria-label="Loading queue">
+            <div className="portal-skeleton skeleton-row" aria-hidden="true" />
             <div className="portal-skeleton skeleton-row" aria-hidden="true" />
             <div className="portal-skeleton skeleton-row" aria-hidden="true" />
           </div>
@@ -354,7 +399,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                         onClick={() => toggleHistory(appointment)}
                       >
                         {historyLoadingId === appointment.patient.id
-                          ? 'Loading history…'
+                          ? 'Loading…'
                           : historyOpenPatientId === appointment.patient.id ? 'Hide history' : 'View history'}
                       </button>
                     )}
@@ -488,8 +533,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                   {recordAppointment?.id === visit.id && (
                     <form className="visit-record-form" onSubmit={saveVisitRecord}>
                       <div>
-                        <h3>Post-consultation notes for {name}</h3>
-                        <p>Updates sync immediately to the patient and admin views.</p>
+                        <h3>Update visit notes for {name}</h3>
+                        <p>Updates sync immediately to the patient history and clinic admin views.</p>
                       </div>
                       <label>
                         Symptoms
@@ -513,7 +558,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                       </label>
                       <div className="visit-record-actions">
                         <button type="button" className="portal-secondary-button" disabled={recordBusy} onClick={() => setRecordAppointment(null)}>Cancel</button>
-                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>{recordBusy ? 'Saving…' : 'Save updated notes'}</button>
+                        <button type="submit" className="portal-primary-button" disabled={recordBusy}>
+                          {recordBusy ? 'Saving…' : 'Update visit notes'}
+                        </button>
                       </div>
                     </form>
                   )}

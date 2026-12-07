@@ -31,10 +31,33 @@ const scheduleSchema = z.object({
   breakEnd: z.string().regex(/^\d{2}:\d{2}$/).refine(isClockTime).nullable(),
   slotDurationMinutes: z.number().int().min(5).max(120),
 })
+const credentialsSchema = z.object({
+  email: z.string().email().max(254).transform((value) => value.trim().toLowerCase()).optional(),
+  username: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
+    z.string().trim().min(3).max(50).transform((value) => value.toLowerCase()).nullable().optional(),
+  ),
+  phone: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
+    z.string().trim().regex(
+      /^\+[1-9]\d{7,14}$/,
+      'Phone must use international format with a country code.',
+    ).nullable().optional(),
+  ),
+})
+const adminPasswordResetSchema = z.object({
+  password: z.string()
+    .min(12, 'Password must be at least 12 characters.')
+    .max(128, 'Password must be 128 characters or fewer.'),
+})
 const currentQueueStatuses = [
   AppointmentStatus.CONFIRMED,
   AppointmentStatus.IN_QUEUE,
   AppointmentStatus.IN_CONSULTATION,
+]
+const doctorMetricsStatuses = [
+  ...currentQueueStatuses,
+  AppointmentStatus.COMPLETED,
 ]
 const activeQueueStatuses: AppointmentStatus[] = [
   AppointmentStatus.PENDING,
@@ -42,6 +65,22 @@ const activeQueueStatuses: AppointmentStatus[] = [
   AppointmentStatus.IN_QUEUE,
   AppointmentStatus.IN_CONSULTATION,
 ]
+
+async function resolveDoctorRecord(prisma: PrismaClient, doctorOrUserId: string) {
+  let existing = await prisma.doctorProfile.findUnique({
+    where: { id: doctorOrUserId },
+    select: { id: true, userId: true },
+  })
+
+  if (!existing && typeof prisma.doctorProfile.findFirst === 'function') {
+    existing = await prisma.doctorProfile.findFirst({
+      where: { userId: doctorOrUserId },
+      select: { id: true, userId: true },
+    })
+  }
+
+  return existing
+}
 
 function isClockTime(value: string) {
   const [hour, minute] = value.split(':').map(Number)
@@ -130,16 +169,21 @@ export function createAdminRouter(prisma: PrismaClient) {
     }
 
     const today = new Date(`${getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')}T00:00:00.000Z`)
-    const [users, queueGroups] = await Promise.all([
+    const [users, queueGroups, openResetRequests] = await Promise.all([
       prisma.user.findMany({
         where: role ? { role: role as UserRole } : { role: { in: [UserRole.DOCTOR, UserRole.STAFF] } },
         select: {
           id: true,
           email: true,
+          username: true,
+          phone: true,
           firstName: true,
           lastName: true,
           role: true,
           isActive: true,
+          lastLoginAt: true,
+          passwordResetAt: true,
+          createdAt: true,
           doctorProfile: {
             select: {
               id: true,
@@ -156,12 +200,27 @@ export function createAdminRouter(prisma: PrismaClient) {
         by: ['doctorId', 'status'],
         where: {
           appointmentDate: today,
-          status: { in: currentQueueStatuses },
+          status: { in: doctorMetricsStatuses },
         },
         _count: { _all: true },
       }),
+      typeof prisma.passwordResetRequest?.findMany === 'function'
+        ? prisma.passwordResetRequest.findMany({
+          where: { status: 'OPEN' },
+          select: {
+            id: true,
+            userId: true,
+            requestedIdentifier: true,
+            note: true,
+            status: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        })
+        : Promise.resolve([]),
     ])
     const queueByDoctor = new Map<string, Partial<Record<AppointmentStatus, number>>>()
+    const resetByUserId = new Map<string, (typeof openResetRequests)[number]>()
 
     for (const group of queueGroups) {
       const counts = queueByDoctor.get(group.doctorId) ?? {}
@@ -169,15 +228,26 @@ export function createAdminRouter(prisma: PrismaClient) {
       queueByDoctor.set(group.doctorId, counts)
     }
 
+    for (const req of openResetRequests) {
+      if (!resetByUserId.has(req.userId)) {
+        resetByUserId.set(req.userId, req)
+      }
+    }
+
     response.json({
       users: users.map((user) => {
-        if (!user.doctorProfile) return user
+        const openResetRequest = resetByUserId.get(user.id) ?? null
+        if (!user.doctorProfile) {
+          return openResetRequest ? { ...user, openResetRequest } : user
+        }
 
         const counts = queueByDoctor.get(user.doctorProfile.id) ?? {}
         return {
           ...user,
+          ...(openResetRequest ? { openResetRequest } : {}),
           doctorProfile: {
             ...user.doctorProfile,
+            patientsSeenToday: counts[AppointmentStatus.COMPLETED] ?? 0,
             currentQueue: {
               confirmed: counts[AppointmentStatus.CONFIRMED] ?? 0,
               inQueue: counts[AppointmentStatus.IN_QUEUE] ?? 0,
@@ -336,17 +406,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    let existing = await prisma.doctorProfile.findUnique({
-      where: { id: doctorId },
-      select: { id: true, userId: true },
-    })
-
-    if (!existing && typeof prisma.doctorProfile.findFirst === 'function') {
-      existing = await prisma.doctorProfile.findFirst({
-        where: { userId: doctorId },
-        select: { id: true, userId: true },
-      })
-    }
+    const existing = await resolveDoctorRecord(prisma, doctorId)
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
@@ -376,17 +436,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    let existing = await prisma.doctorProfile.findUnique({
-      where: { id: doctorId },
-      select: { id: true, userId: true },
-    })
-
-    if (!existing && typeof prisma.doctorProfile.findFirst === 'function') {
-      existing = await prisma.doctorProfile.findFirst({
-        where: { userId: doctorId },
-        select: { id: true, userId: true },
-      })
-    }
+    const existing = await resolveDoctorRecord(prisma, doctorId)
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
@@ -409,6 +459,156 @@ export function createAdminRouter(prisma: PrismaClient) {
     response.status(200).json({ deleted: true, id: existing.id })
   })
 
+  router.get('/password-reset-requests', async (_request, response) => {
+    if (typeof prisma.passwordResetRequest?.findMany !== 'function') {
+      response.json({ requests: [] })
+      return
+    }
+
+    const requests = await prisma.passwordResetRequest.findMany({
+      select: {
+        id: true,
+        userId: true,
+        requestedIdentifier: true,
+        note: true,
+        status: true,
+        createdAt: true,
+        resolvedAt: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            username: true,
+            firstName: true,
+            lastName: true,
+            role: true,
+            isActive: true,
+            lastLoginAt: true,
+            passwordResetAt: true,
+            doctorProfile: {
+              select: {
+                id: true,
+                specialty: { select: { name: true } },
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+      take: 50,
+    })
+
+    response.json({ requests })
+  })
+
+  router.patch('/doctors/:doctorId/credentials', async (request, response) => {
+    const { doctorId } = request.params
+    const parsed = credentialsSchema.safeParse(request.body)
+
+    if (!z.string().uuid().safeParse(doctorId).success || !parsed.success || Object.keys(parsed.data).length === 0) {
+      response.status(400).json({ error: 'Provide a valid email, username, or phone update.' })
+      return
+    }
+
+    const existing = await resolveDoctorRecord(prisma, doctorId)
+    if (!existing) {
+      response.status(404).json({ error: 'Doctor not found.' })
+      return
+    }
+
+    const updatedUser = await prisma.user.update({
+      where: { id: existing.userId },
+      data: parsed.data,
+      select: {
+        id: true,
+        email: true,
+        username: true,
+        phone: true,
+        isActive: true,
+        lastLoginAt: true,
+        passwordResetAt: true,
+      },
+    })
+
+    response.json({
+      doctor: {
+        ...updatedUser,
+        id: existing.id,
+        userId: updatedUser.id,
+      },
+    })
+  })
+
+  router.patch('/doctors/:doctorId/password', async (request, response) => {
+    const { doctorId } = request.params
+    const parsed = adminPasswordResetSchema.safeParse(request.body)
+
+    if (!z.string().uuid().safeParse(doctorId).success || !parsed.success) {
+      response.status(400).json({
+        error: parsed.success ? 'Invalid doctor id.' : parsed.error.issues.map(({ message }) => message).join(' '),
+      })
+      return
+    }
+
+    const existing = await resolveDoctorRecord(prisma, doctorId)
+    if (!existing) {
+      response.status(404).json({ error: 'Doctor not found.' })
+      return
+    }
+
+    const now = new Date()
+    const passwordHash = await bcrypt.hash(parsed.data.password, 10)
+    await prisma.user.update({
+      where: { id: existing.userId },
+      data: { passwordHash, passwordResetAt: now },
+      select: { id: true, passwordResetAt: true },
+    })
+
+    if (typeof prisma.passwordResetRequest?.updateMany === 'function') {
+      await prisma.passwordResetRequest.updateMany({
+        where: { userId: existing.userId, status: 'OPEN' },
+        data: {
+          status: 'RESOLVED',
+          resolvedAt: now,
+          resolvedByUserId: request.authUser!.id,
+        },
+      })
+    }
+
+    response.json({
+      reset: true,
+      doctorId: existing.id,
+      userId: existing.userId,
+      passwordResetAt: now.toISOString(),
+    })
+  })
+
+  router.patch('/password-reset-requests/:id/dismiss', async (request, response) => {
+    const { id } = request.params
+
+    if (!z.string().uuid().safeParse(id).success) {
+      response.status(400).json({ error: 'Invalid request id.' })
+      return
+    }
+
+    if (typeof prisma.passwordResetRequest?.update !== 'function') {
+      response.status(404).json({ error: 'Password reset tracking is unavailable.' })
+      return
+    }
+
+    const resolved = await prisma.passwordResetRequest.update({
+      where: { id },
+      data: {
+        status: 'RESOLVED',
+        resolvedAt: new Date(),
+        resolvedByUserId: request.authUser!.id,
+      },
+      select: { id: true, status: true, resolvedAt: true },
+    })
+
+    response.json({ request: resolved })
+  })
+
   router.get('/doctors/stats', async (_request, response) => {
     const stats = await getDoctorAvailabilityStats(prisma)
     response.json(stats)
@@ -417,7 +617,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   router.get('/analytics', async (_request, response) => {
     const clinicDate = getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')
     const today = new Date(`${clinicDate}T00:00:00.000Z`)
-    const [activeSpecialties, doctorStats, appointmentCounts] = await Promise.all([
+    const [activeSpecialties, doctorStats, appointmentCounts, completedToday, openPasswordResetRequests] = await Promise.all([
       prisma.specialty.count({ where: { isActive: true } }),
       getDoctorAvailabilityStats(prisma),
       prisma.appointment.groupBy({
@@ -428,11 +628,27 @@ export function createAdminRouter(prisma: PrismaClient) {
         },
         _count: { _all: true },
       }),
+      typeof prisma.appointment.count === 'function'
+        ? prisma.appointment.count({
+          where: {
+            appointmentDate: today,
+            status: AppointmentStatus.COMPLETED,
+          },
+        })
+        : Promise.resolve(0),
+      typeof prisma.passwordResetRequest?.count === 'function'
+        ? prisma.passwordResetRequest.count({ where: { status: 'OPEN' } })
+        : Promise.resolve(0),
     ])
+
+    const activeAppointmentsToday = appointmentCounts.reduce((sum, entry) => sum + entry._count._all, 0)
 
     response.json({
       activeSpecialties,
       ...doctorStats,
+      completedToday,
+      totalOpsToday: activeAppointmentsToday + completedToday,
+      openPasswordResetRequests,
       appointmentsToday: Object.fromEntries(
         Object.values(AppointmentStatus).map((status) => [
           status,

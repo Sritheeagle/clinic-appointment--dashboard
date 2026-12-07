@@ -49,12 +49,15 @@ model User {
   role            UserRole @default(PATIENT)
   whatsappConsent Boolean  @default(false) @map("whatsapp_consent")
   isActive        Boolean  @default(true) @map("is_active")
+  lastLoginAt     DateTime? @map("last_login_at") @db.Timestamptz(3)
+  passwordResetAt DateTime? @map("password_reset_at") @db.Timestamptz(3)
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  doctorProfile DoctorProfile?
-  appointments  Appointment[]  @relation("PatientAppointments")
-  medicalHistory MedicalHistory[]
+  doctorProfile         DoctorProfile?
+  appointments          Appointment[]          @relation("PatientAppointments")
+  medicalHistory        MedicalHistory[]
+  passwordResetRequests PasswordResetRequest[]
 
   @@index([role, isActive])
   @@map("clinic_users")
@@ -199,4 +202,20 @@ model WhatsAppBookingSession {
   updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("clinic_whatsapp_sessions")
+}
+
+model PasswordResetRequest {
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @map("user_id") @db.Uuid
+  requestedIdentifier String    @map("requested_identifier") @db.VarChar(254)
+  note                String?   @db.VarChar(500)
+  status              String    @default("OPEN") @db.VarChar(20)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  resolvedAt          DateTime? @map("resolved_at") @db.Timestamptz(3)
+  resolvedByUserId    String?   @map("resolved_by_user_id") @db.Uuid
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([userId, status])
+  @@map("clinic_password_reset_requests")
 }
