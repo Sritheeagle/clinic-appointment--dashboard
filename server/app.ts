@@ -8,6 +8,7 @@ import { createAdminRouter } from './admin-routes.js'
 import { createAppointmentRouter } from './appointment-routes.js'
 import { createAuthRouter } from './auth.js'
 import { prisma } from './db.js'
+import { createWebhookRouter } from './webhooks.js'
 
 export function createApp(database: PrismaClient = prisma) {
   const app = express()
@@ -27,6 +28,7 @@ export function createApp(database: PrismaClient = prisma) {
     response.json({ status: 'ok' })
   })
 
+  app.use('/api/webhooks', express.json({ limit: '100kb', type: 'application/json' }), createWebhookRouter(database))
   app.use('/api/auth', createAuthRouter(database))
   app.use('/api/admin', createAdminRouter(database))
   app.use('/api', createAppointmentRouter(database))

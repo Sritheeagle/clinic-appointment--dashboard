@@ -35,6 +35,8 @@ services:
         sync: false
       - key: META_GRAPH_API_VERSION
         sync: false
+      - key: META_VERIFY_TOKEN
+        sync: false
       - key: META_TEMPLATE_BOOKING
         sync: false
       - key: META_TEMPLATE_QUEUE_READY

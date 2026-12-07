@@ -22,7 +22,7 @@ const whatsAppPayloadSchema = z.object({
   estimatedWaitMinutes: z.number().int().nonnegative().optional(),
 })
 
-type MetaConfiguration = {
+export type MetaConfiguration = {
   accessToken: string
   phoneNumberId: string
   graphApiVersion: string
@@ -37,6 +37,11 @@ const configurationKeys = [
   'META_TEMPLATE_QUEUE_READY',
   'META_TEMPLATE_DELAY_ALERT',
 ] as const
+
+export function getMetaVerifyToken(environment = process.env): string | null {
+  const token = environment.META_VERIFY_TOKEN?.trim() ?? ''
+  return token || null
+}
 
 export function getMetaConfiguration(environment = process.env): MetaConfiguration | null {
   const values = configurationKeys.map((key) => environment[key]?.trim() ?? '')
@@ -66,13 +71,11 @@ export function parseWhatsAppPayload(value: unknown) {
   return whatsAppPayloadSchema.parse(value)
 }
 
-function templateParameters(type: NotificationType, payload: WhatsAppPayload) {
+export function templateParameters(type: NotificationType, payload: WhatsAppPayload) {
   switch (type) {
     case NotificationType.BOOKING_CONFIRMATION:
       return [
         payload.firstName,
-        payload.doctorName,
-        payload.specialty,
         payload.appointmentDate,
         payload.appointmentTime,
         String(payload.tokenNumber),
@@ -123,5 +126,33 @@ export async function sendWhatsAppTemplate(
 
   if (!response.ok) {
     throw new Error(`Meta WhatsApp request failed with HTTP ${response.status}.`)
+  }
+}
+
+export async function sendWhatsAppTextMessage(
+  configuration: MetaConfiguration,
+  to: string,
+  body: string,
+) {
+  const response = await fetch(
+    `https://graph.facebook.com/${configuration.graphApiVersion}/${configuration.phoneNumberId}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${configuration.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to,
+        type: 'text',
+        text: { body },
+      }),
+    },
+  )
+
+  if (!response.ok) {
+    throw new Error(`Meta WhatsApp text reply failed with HTTP ${response.status}.`)
   }
 }

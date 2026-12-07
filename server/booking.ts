@@ -1,0 +1,120 @@
+import {
+  AppointmentStatus,
+  Prisma,
+  type PrismaClient,
+} from './generated/prisma/client.js'
+import { enqueueBookingConfirmation } from './queue.js'
+import { appointmentDateValue, generateAvailableSlots } from './slots.js'
+import { getClinicWeekday } from './time.js'
+
+export type CreateAppointmentInput = {
+  patientId: string
+  doctorId: string
+  specialtyId: string
+  appointmentDate: string
+  requestedStart: Date
+  timeZone: string
+}
+
+/**
+ * Validates slot availability under a doctor row lock, creates a CONFIRMED appointment
+ * with the next sequential token number, and enqueues its WhatsApp confirmation job.
+ */
+export async function createConfirmedAppointment(
+  prisma: PrismaClient,
+  input: CreateAppointmentInput,
+) {
+  const { patientId, doctorId, specialtyId, appointmentDate, requestedStart, timeZone } = input
+
+  return prisma.$transaction(async (transaction) => {
+    await transaction.$queryRaw(Prisma.sql`
+      SELECT id FROM clinic_doctor_profiles
+      WHERE id = ${doctorId}::uuid
+      FOR UPDATE
+    `)
+
+    const weekday = getClinicWeekday(appointmentDate)
+    const doctor = await transaction.doctorProfile.findUnique({
+      where: { id: doctorId },
+      include: {
+        user: { select: { isActive: true, firstName: true, lastName: true } },
+        specialty: { select: { id: true, name: true, isActive: true } },
+        schedules: { where: { dayOfWeek: weekday } },
+      },
+    })
+
+    if (
+      !doctor
+      || !doctor.isAvailable
+      || !doctor.user.isActive
+      || !doctor.specialty.isActive
+      || doctor.specialtyId !== specialtyId
+    ) {
+      return { error: 'The selected doctor is not available for this specialty.' as const }
+    }
+
+    const schedule = doctor.schedules[0]
+
+    if (!schedule) {
+      return { error: 'The doctor does not have a schedule for that day.' as const }
+    }
+
+    const dateValue = appointmentDateValue(appointmentDate)
+    const bookedAppointments = await transaction.appointment.findMany({
+      where: {
+        doctorId,
+        appointmentDate: dateValue,
+        status: { not: AppointmentStatus.CANCELLED },
+      },
+      select: { startTime: true, endTime: true },
+    })
+    const availableSlots = generateAvailableSlots(
+      appointmentDate,
+      schedule,
+      bookedAppointments,
+      timeZone,
+      new Date(),
+    )
+    const selectedSlot = availableSlots.find((slot) => slot.startTime === requestedStart.toISOString())
+
+    if (!selectedSlot) {
+      return { error: 'That appointment slot is no longer available.' as const }
+    }
+
+    const previousAppointment = await transaction.appointment.findFirst({
+      where: { doctorId, appointmentDate: dateValue },
+      orderBy: { tokenNumber: 'desc' },
+      select: { tokenNumber: true },
+    })
+    const appointment = await transaction.appointment.create({
+      data: {
+        patientId,
+        doctorId,
+        specialtyId,
+        appointmentDate: dateValue,
+        startTime: requestedStart,
+        endTime: new Date(selectedSlot.endTime),
+        status: AppointmentStatus.CONFIRMED,
+        tokenNumber: (previousAppointment?.tokenNumber ?? 0) + 1,
+      },
+      select: {
+        id: true,
+        patientId: true,
+        doctorId: true,
+        specialtyId: true,
+        appointmentDate: true,
+        startTime: true,
+        endTime: true,
+        status: true,
+        tokenNumber: true,
+        estimatedStartTime: true,
+        patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+        doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
+        specialty: { select: { id: true, name: true } },
+      },
+    })
+    const notificationQueued = await enqueueBookingConfirmation(transaction, appointment)
+
+    return { appointment, notificationQueued }
+  })
+}
