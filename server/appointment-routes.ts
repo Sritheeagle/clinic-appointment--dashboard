@@ -15,9 +15,15 @@ import {
   appointmentDateValue,
   isSlotConflict,
   listAvailableSlots,
+  listSpecialtySlotAvailability,
 } from './slots.js'
-import { getClinicDateKey } from './time.js'
+import { formatClinicTime, getClinicDateKey } from './time.js'
 import { updateQueueAfterStatusChange } from './queue.js'
+import {
+  format12HourWhatsAppTime,
+  getMetaConfiguration,
+  sendWhatsAppTextMessage,
+} from './notifications/meta-whatsapp.js'
 
 const dateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
   const date = new Date(`${value}T00:00:00.000Z`)
@@ -125,8 +131,14 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
-    const doctors = await listAvailableSlots(specialtyId.data, date.data, new Date(), timeZone, prisma)
-    response.json({ doctors, timeZone })
+    const availability = await listSpecialtySlotAvailability(
+      specialtyId.data,
+      date.data,
+      new Date(),
+      timeZone,
+      prisma,
+    )
+    response.json({ ...availability, timeZone })
   })
 
   router.post('/appointments', authenticate, async (request, response) => {
@@ -392,7 +404,9 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         }
       }
 
-      if (!isAllowedTransition(user.role, appointment.status, nextStatus)) {
+      const previousStatus = appointment.status
+
+      if (!isAllowedTransition(user.role, previousStatus, nextStatus)) {
         return { error: 'That status transition is not permitted.' as const, statusCode: 400 }
       }
 
@@ -409,6 +423,9 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           endTime: true,
           status: true,
           tokenNumber: true,
+          patientAge: true,
+          patientMobile: true,
+          healthIssue: true,
           estimatedStartTime: true,
           patient: { select: { id: true, firstName: true, lastName: true } },
           doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
@@ -416,16 +433,32 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         },
       })
 
+      let patientPhone: string | null = null
+      let patientWhatsappConsent = false
+      if (previousStatus === AppointmentStatus.PENDING && nextStatus === AppointmentStatus.CONFIRMED) {
+        const patientContact = await transaction.user.findUnique({
+          where: { id: appointment.patientId },
+          select: { phone: true, whatsappConsent: true },
+        }).catch(() => null)
+        patientPhone = patientContact?.phone ?? null
+        patientWhatsappConsent = Boolean(patientContact?.whatsappConsent)
+      }
+
       await updateQueueAfterStatusChange(
         transaction,
         appointment.doctorId,
         appointment.appointmentDate,
-        appointment.status,
+        previousStatus,
         nextStatus,
         { id: appointment.id, endTime: appointment.endTime, tokenNumber: appointment.tokenNumber },
       )
 
-      return { appointment: updated }
+      return {
+        appointment: updated,
+        previousStatus,
+        patientPhone,
+        patientWhatsappConsent,
+      }
     })
 
     if ('error' in result) {
@@ -435,6 +468,69 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
       response.status(result.statusCode).json({ error: result.error })
       return
+    }
+
+    if (result.previousStatus === AppointmentStatus.PENDING && result.appointment.status === AppointmentStatus.CONFIRMED) {
+      try {
+        const configuration = getMetaConfiguration()
+        if (configuration) {
+          const candidates = new Set<string>()
+          if (result.patientWhatsappConsent && result.patientPhone) {
+            candidates.add(result.patientPhone)
+          }
+          if (result.appointment.patientMobile) {
+            candidates.add(result.appointment.patientMobile)
+          }
+
+          const lookupMobile = result.appointment.patientMobile ?? result.patientPhone
+          if (lookupMobile && typeof prisma.whatsAppBookingSession?.findFirst === 'function') {
+            const matchingSession = await prisma.whatsAppBookingSession.findFirst({
+              where: {
+                doctorId: result.appointment.doctorId,
+                patientMobile: lookupMobile,
+              },
+              select: { phone: true },
+            }).catch(() => null)
+            if (matchingSession?.phone) {
+              candidates.add(matchingSession.phone)
+            }
+          }
+
+          if (candidates.size > 0) {
+            const appointmentDateKey = result.appointment.appointmentDate.toISOString().slice(0, 10)
+            const time24 = formatClinicTime(result.appointment.startTime, timeZone)
+            const patientName = `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`.trim()
+            const ageLabel = result.appointment.patientAge ? ` (Age ${result.appointment.patientAge})` : ''
+            const doctorName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`.trim()
+            const message = [
+              'OP Booking Approved!',
+              'Status: CONFIRMED',
+              `Patient: ${patientName}${ageLabel}`,
+              `Doctor: Dr. ${doctorName} (${result.appointment.specialty.name})`,
+              `Date & Time: ${appointmentDateKey} at ${format12HourWhatsAppTime(time24)}`,
+              `OP Token Number: #${result.appointment.tokenNumber}`,
+              ...(result.appointment.healthIssue ? [`Health Issue: ${result.appointment.healthIssue}`] : []),
+            ].join('\n')
+
+            const deliveries = await Promise.allSettled(
+              Array.from(candidates).map((recipient) => sendWhatsAppTextMessage(configuration, recipient, message)),
+            )
+            for (const delivery of deliveries) {
+              if (delivery.status === 'rejected') {
+                console.error(
+                  'WhatsApp approval notification failed:',
+                  delivery.reason instanceof Error ? delivery.reason.message : 'unknown error',
+                )
+              }
+            }
+          }
+        }
+      } catch (notificationError) {
+        console.error(
+          'WhatsApp approval notification error:',
+          notificationError instanceof Error ? notificationError.message : 'unknown error',
+        )
+      }
     }
 
     response.json({ appointment: result.appointment })

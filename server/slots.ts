@@ -141,6 +141,151 @@ export async function listAvailableSlots(
   }))
 }
 
+export type SpecialtySlotAvailability = {
+  doctors: Awaited<ReturnType<typeof listAvailableSlots>>
+  availabilityReason: 'AVAILABLE' | 'NO_DOCTOR_IN_SPECIALTY' | 'NO_TIMES_ON_DATE'
+  nextAvailableDate: string | null
+  nextAvailableByDoctor: Array<{
+    doctorId: string
+    doctorName: string
+    specialty: string
+    nextAvailableDate: string | null
+  }>
+}
+
+function addDaysToDateKey(dateKey: string, days: number) {
+  const value = new Date(`${dateKey}T00:00:00.000Z`)
+  value.setUTCDate(value.getUTCDate() + days)
+  return value.toISOString().slice(0, 10)
+}
+
+export async function listSpecialtySlotAvailability(
+  specialtyId: string,
+  date: string,
+  now = new Date(),
+  timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC',
+  client: PrismaClient = prisma,
+  lookaheadDays = 14,
+): Promise<SpecialtySlotAvailability> {
+  const specialtyDoctors = await client.doctorProfile.findMany({
+    where: {
+      specialtyId,
+      isAvailable: true,
+      user: { isActive: true },
+    },
+    include: {
+      user: { select: { id: true, firstName: true, lastName: true } },
+      specialty: { select: { id: true, name: true } },
+      schedules: true,
+    },
+    orderBy: [{ user: { lastName: 'asc' } }, { user: { firstName: 'asc' } }],
+  })
+
+  if (specialtyDoctors.length === 0) {
+    return {
+      doctors: [],
+      availabilityReason: 'NO_DOCTOR_IN_SPECIALTY',
+      nextAvailableDate: null,
+      nextAvailableByDoctor: [],
+    }
+  }
+
+  const todayKey = getClinicDateKey(now, timeZone)
+  const maxDateKey = addDaysToDateKey(todayKey, 90)
+  const searchDates: string[] = [date]
+
+  for (let offset = 1; offset <= lookaheadDays; offset += 1) {
+    const candidate = addDaysToDateKey(date, offset)
+    if (candidate <= maxDateKey) {
+      searchDates.push(candidate)
+    }
+  }
+
+  const startValue = appointmentDateValue(searchDates[0])
+  const endValue = appointmentDateValue(searchDates[searchDates.length - 1])
+  const bookedAppointments = await client.appointment.findMany({
+    where: {
+      doctorId: { in: specialtyDoctors.map(({ id }) => id) },
+      appointmentDate: { gte: startValue, lte: endValue },
+      status: { not: AppointmentStatus.CANCELLED },
+    },
+    select: { doctorId: true, appointmentDate: true, startTime: true, endTime: true },
+  })
+
+  const bookingsByDoctorAndDate = new Map<string, BookedInterval[]>()
+  for (const appointment of bookedAppointments) {
+    const appointmentDateKey = appointment.appointmentDate.toISOString().slice(0, 10)
+    const key = `${appointment.doctorId}:${appointmentDateKey}`
+    const list = bookingsByDoctorAndDate.get(key) ?? []
+    list.push({ startTime: appointment.startTime, endTime: appointment.endTime })
+    bookingsByDoctorAndDate.set(key, list)
+  }
+
+  const requestedWeekday = getClinicWeekday(date)
+  const doctors = specialtyDoctors
+    .filter((doctor) => doctor.schedules.some((schedule) => schedule.dayOfWeek === requestedWeekday))
+    .map((doctor) => {
+      const booked = bookingsByDoctorAndDate.get(`${doctor.id}:${date}`) ?? []
+      return {
+        doctorId: doctor.id,
+        doctorName: `${doctor.user.firstName} ${doctor.user.lastName}`,
+        specialtyId: doctor.specialty.id,
+        specialty: doctor.specialty.name,
+        availableSlots: doctor.schedules
+          .filter((schedule) => schedule.dayOfWeek === requestedWeekday)
+          .flatMap((schedule) => generateAvailableSlots(date, schedule, booked, timeZone, now)),
+      }
+    })
+
+  const hasOpenSlotOnDate = doctors.some((doctor) => doctor.availableSlots.length > 0)
+  let nextAvailableDate: string | null = null
+  const nextAvailableByDoctor = specialtyDoctors.map((doctor) => {
+    const doctorTodaySlots = doctors.find((entry) => entry.doctorId === doctor.id)?.availableSlots ?? []
+    if (doctorTodaySlots.length > 0) {
+      return {
+        doctorId: doctor.id,
+        doctorName: `${doctor.user.firstName} ${doctor.user.lastName}`,
+        specialty: doctor.specialty.name,
+        nextAvailableDate: date,
+      }
+    }
+
+    let foundDate: string | null = null
+    for (const candidateDate of searchDates.slice(1)) {
+      const candidateWeekday = getClinicWeekday(candidateDate)
+      const matchingSchedules = doctor.schedules.filter((schedule) => schedule.dayOfWeek === candidateWeekday)
+      if (matchingSchedules.length === 0) continue
+
+      const booked = bookingsByDoctorAndDate.get(`${doctor.id}:${candidateDate}`) ?? []
+      const hasSlots = matchingSchedules.some(
+        (schedule) => generateAvailableSlots(candidateDate, schedule, booked, timeZone, now).length > 0,
+      )
+      if (hasSlots) {
+        foundDate = candidateDate
+        break
+      }
+    }
+
+    if (foundDate && (!nextAvailableDate || foundDate < nextAvailableDate)) {
+      nextAvailableDate = foundDate
+    }
+
+    return {
+      doctorId: doctor.id,
+      doctorName: `${doctor.user.firstName} ${doctor.user.lastName}`,
+      specialty: doctor.specialty.name,
+      nextAvailableDate: foundDate,
+    }
+  })
+
+  return {
+    doctors,
+    availabilityReason: hasOpenSlotOnDate ? 'AVAILABLE' : 'NO_TIMES_ON_DATE',
+    nextAvailableDate,
+    nextAvailableByDoctor,
+  }
+}
+
 export function appointmentDateValue(date: string) {
   return new Date(`${date}T00:00:00.000Z`)
 }

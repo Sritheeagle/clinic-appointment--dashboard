@@ -82,6 +82,32 @@ export function parseWhatsAppPayload(value: unknown) {
   return whatsAppPayloadSchema.parse(value)
 }
 
+export function format12HourWhatsAppTime(hhmm: string) {
+  const [hourStr, minuteStr] = hhmm.split(':')
+  const hour24 = Number(hourStr)
+  const suffix = hour24 >= 12 ? 'PM' : 'AM'
+  const hour12 = hour24 % 12 || 12
+  return `${hour12}:${minuteStr} ${suffix}`
+}
+
+export function formatWhatsAppNotificationFallbackText(type: NotificationType, payload: WhatsAppPayload) {
+  switch (type) {
+    case NotificationType.BOOKING_CONFIRMATION:
+      return [
+        'OP Booking Confirmed!',
+        'Status: CONFIRMED',
+        `Patient: ${payload.firstName}`,
+        `Doctor: ${payload.doctorName} (${payload.specialty})`,
+        `Date & Time: ${payload.appointmentDate} at ${format12HourWhatsAppTime(payload.appointmentTime)}`,
+        `OP Token Number: #${payload.tokenNumber}`,
+      ].join('\n')
+    case NotificationType.QUEUE_READY:
+      return `Hi ${payload.firstName}, your Carepoint OP Token #${payload.tokenNumber} with ${payload.doctorName} is ready next.`
+    case NotificationType.DELAY_ALERT:
+      return `Hi ${payload.firstName}, your Carepoint OP Token #${payload.tokenNumber} with ${payload.doctorName} has an estimated wait of ${payload.estimatedWaitMinutes ?? 0} min.`
+  }
+}
+
 export function templateParameters(type: NotificationType, payload: WhatsAppPayload) {
   switch (type) {
     case NotificationType.BOOKING_CONFIRMATION:

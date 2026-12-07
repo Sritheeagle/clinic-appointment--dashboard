@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { generateAvailableSlots, listAvailableSlots } from './slots.ts'
+import { generateAvailableSlots, listAvailableSlots, listSpecialtySlotAvailability } from './slots.ts'
 import { localTimeToUtc } from './time.ts'
 
 function databaseTime(hour, minute = 0) {
@@ -120,4 +120,53 @@ test('listAvailableSlots uses updated 20-minute Monday schedule without altering
       { start: '10:40', end: '11:00', durationMinutes: 20 },
     ],
   )
+})
+
+test('listSpecialtySlotAvailability distinguishes no doctor vs no times on date and finds next available date', async () => {
+  const emptyPrisma = {
+    doctorProfile: { findMany: async () => [] },
+    appointment: { findMany: async () => [] },
+  }
+  const emptyResult = await listSpecialtySlotAvailability(
+    '00000000-0000-4000-8000-000000000099',
+    '2026-12-13',
+    new Date('2026-12-13T04:00:00.000Z'),
+    'Asia/Kolkata',
+    emptyPrisma,
+  )
+  assert.equal(emptyResult.availabilityReason, 'NO_DOCTOR_IN_SPECIALTY')
+  assert.equal(emptyResult.nextAvailableDate, null)
+
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const sundayClosedPrisma = {
+    doctorProfile: {
+      findMany: async () => [{
+        id: doctorId,
+        user: { id: 'doc-1', firstName: 'Raju', lastName: 'Rao' },
+        specialty: { id: specialtyId, name: 'Dentistry' },
+        schedules: [{
+          dayOfWeek: 1,
+          startTime: databaseTime(9),
+          endTime: databaseTime(10),
+          breakStart: null,
+          breakEnd: null,
+          slotDurationMinutes: 30,
+        }],
+      }],
+    },
+    appointment: { findMany: async () => [] },
+  }
+
+  const closedResult = await listSpecialtySlotAvailability(
+    specialtyId,
+    '2026-12-13',
+    new Date('2026-12-13T04:00:00.000Z'),
+    'Asia/Kolkata',
+    sundayClosedPrisma,
+  )
+  assert.equal(closedResult.availabilityReason, 'NO_TIMES_ON_DATE')
+  assert.equal(closedResult.doctors.length, 0)
+  assert.equal(closedResult.nextAvailableDate, '2026-12-14')
+  assert.equal(closedResult.nextAvailableByDoctor[0].nextAvailableDate, '2026-12-14')
 })

@@ -48,7 +48,7 @@ export async function api(path, options = {}) {
     }
   }
 
-  if (isGet && !force && inFlightGets.has(path)) {
+  if (isGet && !force && !fetchOptions.signal && inFlightGets.has(path)) {
     return inFlightGets.get(path)
   }
 
@@ -95,7 +95,7 @@ export async function api(path, options = {}) {
     return payload
   }
 
-  if (isGet) {
+  if (isGet && !fetchOptions.signal) {
     const promise = executeRequest().finally(() => {
       inFlightGets.delete(path)
     })

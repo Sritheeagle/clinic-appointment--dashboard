@@ -1,9 +1,11 @@
 import { NotificationStatus, NotificationType, Prisma } from '../generated/prisma/client.js'
 import { prisma } from '../db.js'
 import {
+  formatWhatsAppNotificationFallbackText,
   getMetaConfiguration,
   parseWhatsAppPayload,
   sendWhatsAppTemplate,
+  sendWhatsAppTextMessage,
 } from './meta-whatsapp.js'
 
 type ClaimedNotification = {
@@ -94,7 +96,20 @@ export function startNotificationWorker() {
             continue
           }
 
-          await sendWhatsAppTemplate(configuration, notification.type, payload)
+          try {
+            await sendWhatsAppTemplate(configuration, notification.type, payload)
+          } catch (templateError) {
+            const templateMessage = templateError instanceof Error ? templateError.message : ''
+            const missingTemplate = templateMessage.includes('132001') || templateMessage.includes('Template name does not exist')
+            if (!missingTemplate) {
+              throw templateError
+            }
+            await sendWhatsAppTextMessage(
+              configuration,
+              payload.to,
+              formatWhatsAppNotificationFallbackText(notification.type, payload),
+            )
+          }
           await prisma.notificationOutbox.update({
             where: { id: notification.id },
             data: {
@@ -106,7 +121,8 @@ export function startNotificationWorker() {
           })
         } catch (error) {
           const message = error instanceof Error ? error.message : 'WhatsApp template delivery failed.'
-          const attemptsExhausted = notification.attempts >= maxAttempts
+          const unrecoverable = message.includes('131030') || message.includes('Recipient phone number not in allowed list')
+          const attemptsExhausted = unrecoverable || notification.attempts >= maxAttempts
           const backoffMs = Math.min(30_000 * (2 ** (notification.attempts - 1)), 60 * 60_000)
           await prisma.notificationOutbox.update({
             where: { id: notification.id },
