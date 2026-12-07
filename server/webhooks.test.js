@@ -20,6 +20,32 @@ async function withApp(prisma, run) {
   }
 }
 
+function buildTextWebhook(body, from = '919876543210', name = 'Asha Rao') {
+  return {
+    entry: [{
+      changes: [{
+        value: {
+          contacts: [{ profile: { name } }],
+          messages: [{ from, type: 'text', text: { body } }],
+        },
+      }],
+    }],
+  }
+}
+
+function buildInteractiveWebhook(interactive, from = '919876543210', name = 'Asha Rao') {
+  return {
+    entry: [{
+      changes: [{
+        value: {
+          contacts: [{ profile: { name } }],
+          messages: [{ from, type: 'interactive', interactive }],
+        },
+      }],
+    }],
+  }
+}
+
 test('parseWhatsAppBookingMessage extracts patient, doctor, date, and time formats', () => {
   const now = new Date('2026-12-07T04:00:00.000Z')
   assert.deepEqual(
@@ -78,11 +104,12 @@ test('GET /api/webhooks/whatsapp validates META_VERIFY_TOKEN challenge', async (
   }
 })
 
-test('POST /api/webhooks/whatsapp books an unauthenticated slot and returns OP token', async () => {
+test('POST /api/webhooks/whatsapp executes full interactive Quick Reply -> Doctor List -> Slot List -> OP Booking flow', async () => {
   const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
   const specialtyId = '00000000-0000-4000-8000-000000000003'
   const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
-  const futureDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10)
+  const todayKey = new Date().toISOString().slice(0, 10)
+  const tomorrowKey = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
   const schedule = {
     startTime: new Date('1970-01-01T09:00:00.000Z'),
     endTime: new Date('1970-01-01T17:00:00.000Z'),
@@ -101,7 +128,15 @@ test('POST /api/webhooks/whatsapp books an unauthenticated slot and returns OP t
   let createdAppointmentData = null
   const prisma = {
     doctorProfile: {
-      findMany: async () => [doctorRecord],
+      findMany: async ({ where }) => {
+        if (where?.schedules) {
+          return [{
+            ...doctorRecord,
+            user: { id: 'doc-user-1', firstName: 'Maya', lastName: 'Sen' },
+          }]
+        }
+        return [doctorRecord]
+      },
       findUnique: async () => doctorRecord,
     },
     user: {
@@ -136,33 +171,108 @@ test('POST /api/webhooks/whatsapp books an unauthenticated slot and returns OP t
     $transaction: async (callback) => callback(prisma),
   }
 
-  await withApp(prisma, async (baseUrl) => {
-    const response = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        entry: [{
-          changes: [{
-            value: {
-              contacts: [{ profile: { name: 'Asha Rao' } }],
-              messages: [{
-                from: '919876543210',
-                type: 'text',
-                text: { body: `Name: Asha Rao, Doctor: Maya Sen, Date: ${futureDate}, Time: 10:00` },
-              }],
-            },
-          }],
-        }],
-      }),
-    })
-    const payload = await response.json()
+  const prevEnv = {
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  process.env.META_ACCESS_TOKEN = 'test-access-token'
+  process.env.META_PHONE_NUMBER_ID = '1515757541601430'
+  process.env.META_GRAPH_API_VERSION = 'v27.0'
+  process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+  process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+  process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
 
-    assert.equal(response.status, 200)
-    assert.equal(payload.status, 'booked')
-    assert.equal(payload.tokenNumber, 1)
-    assert.equal(createdAppointmentData.patientId, patientId)
-    assert.equal(createdAppointmentData.doctorId, doctorId)
-    assert.equal(createdAppointmentData.tokenNumber, 1)
-    assert.equal(createdAppointmentData.status, 'CONFIRMED')
-  })
+  const originalFetch = globalThis.fetch
+  const metaPayloads = []
+
+  try {
+    await withApp(prisma, async (baseUrl) => {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).startsWith('https://graph.facebook.com/')) {
+          metaPayloads.push(JSON.parse(init.body))
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.test' }] }), { status: 200 })
+        }
+        return originalFetch(url, init)
+      }
+
+      // Step 1: Greeting -> Quick Reply buttons
+      const step1 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildTextWebhook('Hi')),
+      })
+      assert.equal(step1.status, 200)
+      assert.equal((await step1.json()).status, 'greeting_sent')
+      assert.equal(metaPayloads[0].type, 'interactive')
+      assert.equal(metaPayloads[0].interactive.type, 'button')
+      assert.equal(metaPayloads[0].interactive.action.buttons[0].reply.title, 'OP Availability')
+      assert.equal(metaPayloads[0].interactive.action.buttons[1].reply.title, 'Yes')
+
+      // Step 2: Tap Yes -> Doctor List Message
+      const step2 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildInteractiveWebhook({
+          type: 'button_reply',
+          button_reply: { id: 'op_yes', title: 'Yes' },
+        })),
+      })
+      assert.equal(step2.status, 200)
+      const step2Body = await step2.json()
+      assert.equal(step2Body.status, 'doctor_list_sent')
+      assert.equal(metaPayloads[1].type, 'interactive')
+      assert.equal(metaPayloads[1].interactive.type, 'list')
+      const doctorRow = metaPayloads[1].interactive.action.sections[0].rows[0]
+      assert.ok(doctorRow.id.startsWith(`doc:${doctorId}:`))
+      assert.ok(doctorRow.title.length <= 24)
+      assert.ok([todayKey, tomorrowKey].includes(step2Body.date))
+
+      // Step 3: Tap Doctor -> Slot List Message
+      const step3 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildInteractiveWebhook({
+          type: 'list_reply',
+          list_reply: { id: doctorRow.id, title: doctorRow.title },
+        })),
+      })
+      assert.equal(step3.status, 200)
+      const step3Body = await step3.json()
+      assert.equal(step3Body.status, 'slot_list_sent')
+      assert.equal(metaPayloads[2].type, 'interactive')
+      assert.equal(metaPayloads[2].interactive.type, 'list')
+      const slotRow = metaPayloads[2].interactive.action.sections[0].rows[0]
+      assert.ok(slotRow.id.startsWith(`slot:${doctorId}:${step2Body.date}:`))
+      assert.ok(slotRow.title.length <= 24)
+
+      // Step 4: Tap Slot -> Creates Appointment & Sends OP Token
+      const step4 = await originalFetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildInteractiveWebhook({
+          type: 'list_reply',
+          list_reply: { id: slotRow.id, title: slotRow.title },
+        })),
+      })
+      assert.equal(step4.status, 200)
+      const step4Body = await step4.json()
+      assert.equal(step4Body.status, 'booked')
+      assert.equal(step4Body.tokenNumber, 1)
+      assert.equal(createdAppointmentData.patientId, patientId)
+      assert.equal(createdAppointmentData.doctorId, doctorId)
+      assert.equal(createdAppointmentData.status, 'CONFIRMED')
+      assert.equal(metaPayloads[3].type, 'text')
+      assert.match(metaPayloads[3].text.body, /#1/)
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
 })

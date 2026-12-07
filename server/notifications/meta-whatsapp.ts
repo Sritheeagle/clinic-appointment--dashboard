@@ -29,6 +29,17 @@ export type MetaConfiguration = {
   templates: Record<NotificationType, string>
 }
 
+export type InteractiveButton = {
+  id: string
+  title: string
+}
+
+export type InteractiveListRow = {
+  id: string
+  title: string
+  description?: string
+}
+
 const configurationKeys = [
   'META_ACCESS_TOKEN',
   'META_PHONE_NUMBER_ID',
@@ -91,10 +102,10 @@ export function templateParameters(type: NotificationType, payload: WhatsAppPayl
   }
 }
 
-export async function sendWhatsAppTemplate(
+async function postWhatsAppMessage(
   configuration: MetaConfiguration,
-  type: NotificationType,
-  payload: WhatsAppPayload,
+  payload: Record<string, unknown>,
+  errorLabel: string,
 ) {
   const response = await fetch(
     `https://graph.facebook.com/${configuration.graphApiVersion}/${configuration.phoneNumberId}/messages`,
@@ -107,26 +118,40 @@ export async function sendWhatsAppTemplate(
       signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         messaging_product: 'whatsapp',
-        to: payload.to,
-        type: 'template',
-        template: {
-          name: configuration.templates[type],
-          language: { code: 'en_US' },
-          components: [{
-            type: 'body',
-            parameters: templateParameters(type, payload).map((text) => ({
-              type: 'text',
-              text,
-            })),
-          }],
-        },
+        ...payload,
       }),
     },
   )
 
   if (!response.ok) {
-    throw new Error(`Meta WhatsApp request failed with HTTP ${response.status}.`)
+    throw new Error(`${errorLabel} with HTTP ${response.status}.`)
   }
+}
+
+export async function sendWhatsAppTemplate(
+  configuration: MetaConfiguration,
+  type: NotificationType,
+  payload: WhatsAppPayload,
+) {
+  await postWhatsAppMessage(
+    configuration,
+    {
+      to: payload.to,
+      type: 'template',
+      template: {
+        name: configuration.templates[type],
+        language: { code: 'en_US' },
+        components: [{
+          type: 'body',
+          parameters: templateParameters(type, payload).map((text) => ({
+            type: 'text',
+            text,
+          })),
+        }],
+      },
+    },
+    'Meta WhatsApp request failed',
+  )
 }
 
 export async function sendWhatsAppTextMessage(
@@ -134,25 +159,85 @@ export async function sendWhatsAppTextMessage(
   to: string,
   body: string,
 ) {
-  const response = await fetch(
-    `https://graph.facebook.com/${configuration.graphApiVersion}/${configuration.phoneNumberId}/messages`,
+  await postWhatsAppMessage(
+    configuration,
     {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${configuration.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      signal: AbortSignal.timeout(10_000),
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        to,
-        type: 'text',
-        text: { body },
-      }),
+      to,
+      type: 'text',
+      text: { body },
     },
+    'Meta WhatsApp text reply failed',
   )
+}
 
-  if (!response.ok) {
-    throw new Error(`Meta WhatsApp text reply failed with HTTP ${response.status}.`)
-  }
+export async function sendWhatsAppInteractiveButtons(
+  configuration: MetaConfiguration,
+  to: string,
+  bodyText: string,
+  buttons: InteractiveButton[],
+) {
+  await postWhatsAppMessage(
+    configuration,
+    {
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: bodyText.slice(0, 1024) },
+        action: {
+          buttons: buttons.slice(0, 3).map((button) => ({
+            type: 'reply',
+            reply: {
+              id: button.id.slice(0, 256),
+              title: button.title.slice(0, 20),
+            },
+          })),
+        },
+      },
+    },
+    'Meta WhatsApp interactive button reply failed',
+  )
+}
+
+export async function sendWhatsAppInteractiveList(
+  configuration: MetaConfiguration,
+  to: string,
+  {
+    headerText,
+    bodyText,
+    buttonLabel,
+    sectionTitle,
+    rows,
+  }: {
+    headerText?: string
+    bodyText: string
+    buttonLabel: string
+    sectionTitle: string
+    rows: InteractiveListRow[]
+  },
+) {
+  await postWhatsAppMessage(
+    configuration,
+    {
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'list',
+        ...(headerText ? { header: { type: 'text', text: headerText.slice(0, 60) } } : {}),
+        body: { text: bodyText.slice(0, 1024) },
+        action: {
+          button: buttonLabel.slice(0, 20),
+          sections: [{
+            title: sectionTitle.slice(0, 24),
+            rows: rows.slice(0, 10).map((row) => ({
+              id: row.id.slice(0, 200),
+              title: row.title.slice(0, 24),
+              ...(row.description ? { description: row.description.slice(0, 72) } : {}),
+            })),
+          }],
+        },
+      },
+    },
+    'Meta WhatsApp interactive list reply failed',
+  )
 }

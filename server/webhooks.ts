@@ -7,6 +7,8 @@ import { createConfirmedAppointment } from './booking.js'
 import {
   getMetaConfiguration,
   getMetaVerifyToken,
+  sendWhatsAppInteractiveButtons,
+  sendWhatsAppInteractiveList,
   sendWhatsAppTextMessage,
 } from './notifications/meta-whatsapp.js'
 import { isSlotConflict, listAvailableSlots } from './slots.js'
@@ -28,6 +30,11 @@ const webhookBodySchema = z.object({
           from: z.string().min(1),
           type: z.string(),
           text: z.object({ body: z.string() }).optional(),
+          interactive: z.object({
+            type: z.string(),
+            button_reply: z.object({ id: z.string(), title: z.string() }).optional(),
+            list_reply: z.object({ id: z.string(), title: z.string() }).optional(),
+          }).optional(),
         })).optional(),
       }),
     })),
@@ -64,6 +71,14 @@ function normalizeTime(rawTime: string): string | null {
   if (meridiem && (hour < 0 || hour > 23)) return null
 
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+}
+
+function format12HourTime(hhmm: string) {
+  const [hourStr, minuteStr] = hhmm.split(':')
+  const hour24 = Number(hourStr)
+  const suffix = hour24 >= 12 ? 'PM' : 'AM'
+  const hour12 = hour24 % 12 || 12
+  return `${hour12}:${minuteStr} ${suffix}`
 }
 
 function splitName(fullName: string) {
@@ -109,7 +124,6 @@ export function parseWhatsAppBookingMessage(
   let specialtyQuery = specialtyMatch?.[1]?.trim() || null
   let appointmentTime = normalizeTime(labeledTimeMatch?.[1] ?? inlineTimeMatch?.[1] ?? '')
 
-  // Support pipe- or comma-delimited shorthand: "Book | Asha Rao | Dr. Gopi S | 2026-12-07 | 15:00"
   if (!doctorQuery && !specialtyQuery && (text.includes('|') || text.split(',').length >= 3)) {
     const delimiter = text.includes('|') ? '|' : ','
     const parts = text.split(delimiter).map((part) => part.trim()).filter(Boolean)
@@ -195,14 +209,274 @@ async function resolveOrCreateWhatsAppPatient(
   })
 }
 
-async function notifyWhatsAppReply(to: string, message: string) {
+async function sendSafeWhatsApp(action: (configuration: NonNullable<ReturnType<typeof getMetaConfiguration>>) => Promise<void>) {
   const configuration = getMetaConfiguration()
   if (!configuration) return
 
   try {
-    await sendWhatsAppTextMessage(configuration, to, message)
+    await action(configuration)
   } catch (error) {
     console.error('WhatsApp webhook reply failed:', error instanceof Error ? error.message : 'unknown error')
+  }
+}
+
+async function notifyWhatsAppReply(to: string, message: string) {
+  await sendSafeWhatsApp((configuration) => sendWhatsAppTextMessage(configuration, to, message))
+}
+
+async function findAvailableDoctorsWithSlots(prisma: PrismaClient, targetDate: string, now = new Date()) {
+  const activeDoctors = await prisma.doctorProfile.findMany({
+    where: {
+      isAvailable: true,
+      user: { isActive: true },
+      specialty: { isActive: true },
+    },
+    include: {
+      user: { select: { firstName: true, lastName: true } },
+      specialty: { select: { id: true, name: true } },
+    },
+    orderBy: [{ user: { firstName: 'asc' } }, { user: { lastName: 'asc' } }],
+  })
+
+  if (activeDoctors.length === 0) return []
+
+  const specialtyIds = [...new Set(activeDoctors.map((doctor) => doctor.specialtyId))]
+  const availabilityBySpecialty = await Promise.all(
+    specialtyIds.map((specialtyId) => listAvailableSlots(specialtyId, targetDate, now, timeZone, prisma)),
+  )
+  const slotsByDoctorId = new Map<string, Array<{ startTime: string; endTime: string }>>()
+
+  for (const specialtyDoctors of availabilityBySpecialty) {
+    for (const doctorEntry of specialtyDoctors) {
+      slotsByDoctorId.set(doctorEntry.doctorId, doctorEntry.availableSlots)
+    }
+  }
+
+  return activeDoctors
+    .map((doctor) => ({
+      doctorId: doctor.id,
+      specialtyId: doctor.specialtyId,
+      doctorName: `${doctor.user.firstName} ${doctor.user.lastName}`,
+      specialtyName: doctor.specialty.name,
+      availableSlots: slotsByDoctorId.get(doctor.id) ?? [],
+    }))
+    .filter((entry) => entry.availableSlots.length > 0)
+}
+
+async function sendGreetingQuickReply(to: string, firstName: string) {
+  const greetingText = `Hi ${firstName}! Welcome to Carepoint Clinic. Tap below to check OP Availability and book an appointment.`
+  await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveButtons(
+    configuration,
+    to,
+    greetingText,
+    [
+      { id: 'op_availability', title: 'OP Availability' },
+      { id: 'op_yes', title: 'Yes' },
+    ],
+  ))
+}
+
+async function sendDoctorList(prisma: PrismaClient, to: string, now = new Date()) {
+  const todayKey = getClinicDateKey(now, timeZone)
+  let targetDate = todayKey
+  let availableDoctors = await findAvailableDoctorsWithSlots(prisma, targetDate, now)
+
+  if (availableDoctors.length === 0) {
+    const tomorrowKey = addDays(todayKey, 1)
+    const tomorrowDoctors = await findAvailableDoctorsWithSlots(prisma, tomorrowKey, now)
+    if (tomorrowDoctors.length > 0) {
+      targetDate = tomorrowKey
+      availableDoctors = tomorrowDoctors
+    }
+  }
+
+  if (availableDoctors.length === 0) {
+    await notifyWhatsAppReply(
+      to,
+      'No doctors have open OP slots remaining for today or tomorrow. Please check back later.',
+    )
+    return { status: 'no_doctors_available' as const }
+  }
+
+  const rows = availableDoctors.slice(0, 10).map((doctor) => ({
+    id: `doc:${doctor.doctorId}:${targetDate}`,
+    title: `Dr. ${doctor.doctorName}`.slice(0, 24),
+    description: `${doctor.specialtyName} · ${doctor.availableSlots.length} slot${doctor.availableSlots.length === 1 ? '' : 's'} on ${targetDate}`.slice(0, 72),
+  }))
+
+  await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveList(
+    configuration,
+    to,
+    {
+      headerText: 'Available OP Doctors',
+      bodyText: `Choose a doctor with open OP slots for ${targetDate}:`,
+      buttonLabel: 'Select Doctor',
+      sectionTitle: 'Doctors',
+      rows,
+    },
+  ))
+
+  return { status: 'doctor_list_sent' as const, date: targetDate, doctorCount: rows.length }
+}
+
+async function sendDoctorSlotsList(
+  prisma: PrismaClient,
+  to: string,
+  doctorId: string,
+  appointmentDate: string,
+  now = new Date(),
+) {
+  const doctor = await prisma.doctorProfile.findUnique({
+    where: { id: doctorId },
+    include: {
+      user: { select: { isActive: true, firstName: true, lastName: true } },
+      specialty: { select: { id: true, name: true, isActive: true } },
+    },
+  })
+
+  if (!doctor || !doctor.isAvailable || !doctor.user.isActive || !doctor.specialty.isActive) {
+    await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveButtons(
+      configuration,
+      to,
+      'That doctor is currently unavailable. Tap below to pick another doctor.',
+      [{ id: 'op_availability', title: 'OP Availability' }],
+    ))
+    return { status: 'doctor_unavailable' as const }
+  }
+
+  const specialtyDoctors = await listAvailableSlots(doctor.specialtyId, appointmentDate, now, timeZone, prisma)
+  const doctorEntry = specialtyDoctors.find((entry) => entry.doctorId === doctor.id)
+  const availableSlots = doctorEntry?.availableSlots ?? []
+
+  if (availableSlots.length === 0) {
+    await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveButtons(
+      configuration,
+      to,
+      `Dr. ${doctor.user.firstName} ${doctor.user.lastName} has no open slots left on ${appointmentDate}. Tap below to choose another doctor.`,
+      [{ id: 'op_availability', title: 'OP Availability' }],
+    ))
+    return { status: 'slot_unavailable' as const }
+  }
+
+  const doctorDisplayName = `${doctor.user.firstName} ${doctor.user.lastName}`
+  const rows = availableSlots.slice(0, 10).map((slot) => {
+    const time24 = formatClinicTime(new Date(slot.startTime), timeZone)
+    return {
+      id: `slot:${doctor.id}:${appointmentDate}:${time24}`,
+      title: `${format12HourTime(time24)} (${time24})`.slice(0, 24),
+      description: `Dr. ${doctorDisplayName} · ${doctor.specialty.name}`.slice(0, 72),
+    }
+  })
+
+  await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveList(
+    configuration,
+    to,
+    {
+      headerText: `Dr. ${doctorDisplayName}`.slice(0, 60),
+      bodyText: `Select an open ${doctor.specialty.name} time slot on ${appointmentDate}:`,
+      buttonLabel: 'Select Slot',
+      sectionTitle: 'Available Slots',
+      rows,
+    },
+  ))
+
+  return { status: 'slot_list_sent' as const, date: appointmentDate, slotCount: rows.length }
+}
+
+async function bookSelectedSlot(
+  prisma: PrismaClient,
+  {
+    phone,
+    patientName,
+    doctorId,
+    appointmentDate,
+    appointmentTime,
+  }: {
+    phone: string
+    patientName: string
+    doctorId: string
+    appointmentDate: string
+    appointmentTime: string
+  },
+) {
+  if (!isWithinBookingWindow(appointmentDate)) {
+    await notifyWhatsAppReply(
+      phone,
+      'Appointments can only be booked from today through the next 90 days.',
+    )
+    return { status: 'invalid_date' as const }
+  }
+
+  const doctor = await prisma.doctorProfile.findUnique({
+    where: { id: doctorId },
+    include: {
+      user: { select: { isActive: true, firstName: true, lastName: true } },
+      specialty: { select: { id: true, name: true, isActive: true } },
+    },
+  })
+
+  if (!doctor || !doctor.isAvailable || !doctor.user.isActive || !doctor.specialty.isActive) {
+    await notifyWhatsAppReply(
+      phone,
+      'The selected doctor is no longer available. Send Hi to view active doctors.',
+    )
+    return { status: 'doctor_not_found' as const }
+  }
+
+  const now = new Date()
+  const specialtyDoctors = await listAvailableSlots(doctor.specialtyId, appointmentDate, now, timeZone, prisma)
+  const doctorAvailability = specialtyDoctors.find((entry) => entry.doctorId === doctor.id)
+  const matchedSlot = doctorAvailability?.availableSlots.find(
+    (entry) => formatClinicTime(new Date(entry.startTime), timeZone) === appointmentTime,
+  )
+
+  if (!matchedSlot) {
+    await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveButtons(
+      configuration,
+      phone,
+      `The ${appointmentTime} slot on ${appointmentDate} is no longer available. Tap below to choose another doctor or slot.`,
+      [{ id: 'op_availability', title: 'OP Availability' }],
+    ))
+    return { status: 'slot_unavailable' as const }
+  }
+
+  try {
+    const patient = await resolveOrCreateWhatsAppPatient(prisma, phone, patientName)
+    const result = await createConfirmedAppointment(prisma, {
+      patientId: patient.id,
+      doctorId: doctor.id,
+      specialtyId: doctor.specialtyId,
+      appointmentDate,
+      requestedStart: new Date(matchedSlot.startTime),
+      timeZone,
+    })
+
+    if ('error' in result && result.error) {
+      await notifyWhatsAppReply(phone, result.error)
+      return { status: 'conflict' as const, error: result.error }
+    }
+
+    const confirmedTime = formatClinicTime(result.appointment.startTime, timeZone)
+    const doctorDisplayName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`
+    await notifyWhatsAppReply(
+      phone,
+      `Hi ${result.appointment.patient.firstName}, your Carepoint OP appointment with Dr. ${doctorDisplayName} is confirmed for ${appointmentDate} at ${format12HourTime(confirmedTime)} (${confirmedTime}). Your OP queue token number is #${result.appointment.tokenNumber}.`,
+    )
+
+    return {
+      status: 'booked' as const,
+      appointmentId: result.appointment.id,
+      tokenNumber: result.appointment.tokenNumber,
+      notificationQueued: result.notificationQueued,
+    }
+  } catch (error) {
+    if (isSlotConflict(error)) {
+      await notifyWhatsAppReply(phone, 'That appointment slot was booked by another patient. Send Hi to pick another time.')
+      return { status: 'conflict' as const }
+    }
+
+    console.error('WhatsApp webhook booking failed:', error instanceof Error ? error.message : 'unknown error')
+    return { status: 'error' as const }
   }
 }
 
@@ -238,9 +512,11 @@ export function createWebhookRouter(prisma: PrismaClient) {
     }
 
     const changeValue = parsed.data.entry?.[0]?.changes?.[0]?.value
-    const inboundMessage = changeValue?.messages?.find((entry) => entry.type === 'text' && entry.text?.body)
+    const inboundMessage = changeValue?.messages?.find(
+      (entry) => (entry.type === 'text' && entry.text?.body) || (entry.type === 'interactive' && entry.interactive),
+    )
 
-    if (!inboundMessage || !inboundMessage.text?.body) {
+    if (!inboundMessage) {
       response.status(200).json({ status: 'ignored' })
       return
     }
@@ -253,137 +529,116 @@ export function createWebhookRouter(prisma: PrismaClient) {
 
     const phone = `+${digits}`
     const contactName = changeValue?.contacts?.[0]?.profile?.name ?? 'WhatsApp Patient'
-    const bookingRequest = parseWhatsAppBookingMessage(inboundMessage.text.body, contactName)
+    const firstName = splitName(contactName).firstName
 
+    // 1. Handle Meta Interactive Replies (Quick Reply buttons & List selections)
+    if (inboundMessage.type === 'interactive' && inboundMessage.interactive) {
+      const buttonReply = inboundMessage.interactive.button_reply
+      const listReply = inboundMessage.interactive.list_reply
+
+      if (buttonReply) {
+        const normalizedButton = buttonReply.id.toLowerCase()
+        const normalizedTitle = buttonReply.title.trim().toLowerCase()
+        if (
+          normalizedButton === 'op_availability'
+          || normalizedButton === 'op_yes'
+          || normalizedTitle === 'yes'
+          || normalizedTitle === 'op availability'
+        ) {
+          const result = await sendDoctorList(prisma, phone)
+          response.status(200).json(result)
+          return
+        }
+      }
+
+      if (listReply) {
+        if (listReply.id.startsWith('doc:')) {
+          const [, doctorId, appointmentDate] = listReply.id.split(':')
+          if (doctorId && appointmentDate) {
+            const result = await sendDoctorSlotsList(prisma, phone, doctorId, appointmentDate)
+            response.status(200).json(result)
+            return
+          }
+        }
+
+        if (listReply.id.startsWith('slot:')) {
+          const match = listReply.id.match(/^slot:([^:]+):(\d{4}-\d{2}-\d{2}):(\d{2}:\d{2})$/)
+          if (match) {
+            const [, doctorId, appointmentDate, appointmentTime] = match
+            const result = await bookSelectedSlot(prisma, {
+              phone,
+              patientName: contactName,
+              doctorId,
+              appointmentDate,
+              appointmentTime,
+            })
+            response.status(200).json(result)
+            return
+          }
+        }
+      }
+
+      await sendGreetingQuickReply(phone, firstName)
+      response.status(200).json({ status: 'greeting_sent' })
+      return
+    }
+
+    // 2. Handle Text Messages: Greeting / Opt-In OR Fallback Direct Text Booking
+    const rawBody = inboundMessage.text?.body?.trim() ?? ''
+    const lowerBody = rawBody.toLowerCase()
+
+    if (/^(hi|hello|hey|start|menu|book|op)$/i.test(lowerBody)) {
+      await sendGreetingQuickReply(phone, firstName)
+      response.status(200).json({ status: 'greeting_sent' })
+      return
+    }
+
+    if (/^(yes|op availability|availability)$/i.test(lowerBody)) {
+      const result = await sendDoctorList(prisma, phone)
+      response.status(200).json(result)
+      return
+    }
+
+    const bookingRequest = parseWhatsAppBookingMessage(rawBody, contactName)
     if ((!bookingRequest.doctorQuery && !bookingRequest.specialtyQuery) || !bookingRequest.appointmentTime) {
-      await notifyWhatsAppReply(
-        phone,
-        'To book an OP appointment, reply with: Name: <Your Name>, Doctor: <Doctor Name>, Date: YYYY-MM-DD, Time: HH:MM (e.g. Name: Asha Rao, Doctor: Gopi S, Date: today, Time: 15:00).',
-      )
-      response.status(200).json({ status: 'needs_details' })
+      await sendGreetingQuickReply(phone, firstName)
+      response.status(200).json({ status: 'greeting_sent' })
       return
     }
 
     if (!isWithinBookingWindow(bookingRequest.appointmentDate)) {
-      await notifyWhatsAppReply(
-        phone,
-        'Appointments can only be booked from today through the next 90 days.',
-      )
+      await notifyWhatsAppReply(phone, 'Appointments can only be booked from today through the next 90 days.')
       response.status(200).json({ status: 'invalid_date' })
       return
     }
 
-    const activeDoctors = await prisma.doctorProfile.findMany({
-      where: {
-        isAvailable: true,
-        user: { isActive: true },
-        specialty: { isActive: true },
-      },
-      include: {
-        user: { select: { firstName: true, lastName: true } },
-        specialty: { select: { id: true, name: true } },
-      },
-      orderBy: [{ user: { firstName: 'asc' } }, { user: { lastName: 'asc' } }],
-    })
-
-    const matchedDoctors = activeDoctors.filter((doctor) => {
-      const fullDoctorName = `${doctor.user.firstName} ${doctor.user.lastName}`.toLowerCase()
-      const specialtyName = doctor.specialty.name.toLowerCase()
-
+    const availableDoctors = await findAvailableDoctorsWithSlots(prisma, bookingRequest.appointmentDate)
+    const matchedDoctor = availableDoctors.find((doctor) => {
       if (bookingRequest.doctorQuery) {
         const query = bookingRequest.doctorQuery.toLowerCase()
-        return fullDoctorName.includes(query) || query.includes(fullDoctorName)
+        const name = doctor.doctorName.toLowerCase()
+        return name.includes(query) || query.includes(name)
       }
-
       if (bookingRequest.specialtyQuery) {
-        return specialtyName.includes(bookingRequest.specialtyQuery.toLowerCase())
+        return doctor.specialtyName.toLowerCase().includes(bookingRequest.specialtyQuery.toLowerCase())
       }
-
       return false
     })
 
-    if (matchedDoctors.length === 0) {
-      await notifyWhatsAppReply(
-        phone,
-        'No available doctor matched your request. Please check the doctor or specialty name and try again.',
-      )
+    if (!matchedDoctor) {
+      await sendDoctorList(prisma, phone)
       response.status(200).json({ status: 'doctor_not_found' })
       return
     }
 
-    const now = new Date()
-    let selectedDoctor: (typeof matchedDoctors)[number] | null = null
-    let matchedSlot: { startTime: string; endTime: string } | null = null
-
-    for (const candidate of matchedDoctors) {
-      const specialtyAvailability = await listAvailableSlots(
-        candidate.specialtyId,
-        bookingRequest.appointmentDate,
-        now,
-        timeZone,
-        prisma,
-      )
-      const doctorAvailability = specialtyAvailability.find((entry) => entry.doctorId === candidate.id)
-      const slot = doctorAvailability?.availableSlots.find(
-        (entry) => formatClinicTime(new Date(entry.startTime), timeZone) === bookingRequest.appointmentTime,
-      )
-
-      if (slot) {
-        selectedDoctor = candidate
-        matchedSlot = slot
-        break
-      }
-    }
-
-    if (!selectedDoctor || !matchedSlot) {
-      await notifyWhatsAppReply(
-        phone,
-        `No open slot was found at ${bookingRequest.appointmentTime} on ${bookingRequest.appointmentDate}. Please choose another time.`,
-      )
-      response.status(200).json({ status: 'slot_unavailable' })
-      return
-    }
-
-    try {
-      const patient = await resolveOrCreateWhatsAppPatient(prisma, phone, bookingRequest.patientName)
-      const result = await createConfirmedAppointment(prisma, {
-        patientId: patient.id,
-        doctorId: selectedDoctor.id,
-        specialtyId: selectedDoctor.specialtyId,
-        appointmentDate: bookingRequest.appointmentDate,
-        requestedStart: new Date(matchedSlot.startTime),
-        timeZone,
-      })
-
-      if ('error' in result && result.error) {
-        await notifyWhatsAppReply(phone, result.error)
-        response.status(200).json({ status: 'conflict', error: result.error })
-        return
-      }
-
-      const confirmedTime = formatClinicTime(result.appointment.startTime, timeZone)
-      const doctorDisplayName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`
-      await notifyWhatsAppReply(
-        phone,
-        `Hi ${result.appointment.patient.firstName}, your Carepoint appointment with Dr. ${doctorDisplayName} is confirmed for ${bookingRequest.appointmentDate} at ${confirmedTime}. Your OP queue number is #${result.appointment.tokenNumber}.`,
-      )
-
-      response.status(200).json({
-        status: 'booked',
-        appointmentId: result.appointment.id,
-        tokenNumber: result.appointment.tokenNumber,
-        notificationQueued: result.notificationQueued,
-      })
-    } catch (error) {
-      if (isSlotConflict(error)) {
-        await notifyWhatsAppReply(phone, 'That appointment slot was booked by another patient. Please pick another time.')
-        response.status(200).json({ status: 'conflict' })
-        return
-      }
-
-      console.error('WhatsApp webhook booking failed:', error instanceof Error ? error.message : 'unknown error')
-      response.status(200).json({ status: 'error' })
-    }
+    const result = await bookSelectedSlot(prisma, {
+      phone,
+      patientName: bookingRequest.patientName,
+      doctorId: matchedDoctor.doctorId,
+      appointmentDate: bookingRequest.appointmentDate,
+      appointmentTime: bookingRequest.appointmentTime,
+    })
+    response.status(200).json(result)
   })
 
   return router
