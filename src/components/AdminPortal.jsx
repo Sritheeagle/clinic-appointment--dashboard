@@ -90,7 +90,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     || (view === 'queue' && getCachedApi('/api/queue/today', 15_000))
     || ((view === 'team' || view === 'settings') && getCachedApi('/api/admin/users', 30_000))
   ))
-  const inFlightRefreshRef = useRef(false)
+  const inFlightViewRef = useRef('')
   const lastRefreshAtRef = useRef(0)
   const hasDataRef = useRef(Boolean(
     getCachedApi('/api/admin/analytics', 30_000)
@@ -98,6 +98,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     || getCachedApi('/api/queue/today', 15_000),
   ))
   const hasAnalyticsRef = useRef(Boolean(getCachedApi('/api/admin/analytics', 30_000)))
+  const hasSpecialtiesRef = useRef(Boolean(getCachedApi('/api/admin/specialties', 60_000)))
 
   const activeSpecialties = useMemo(() => specialties.filter((specialty) => specialty.isActive), [specialties])
   const doctors = useMemo(
@@ -110,11 +111,11 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   )
 
   const refresh = useCallback(async ({ silent = false, forceAll = false } = {}) => {
-    if (inFlightRefreshRef.current && silent && !forceAll) {
+    if (inFlightViewRef.current === view && silent && !forceAll) {
       return
     }
 
-    inFlightRefreshRef.current = true
+    inFlightViewRef.current = view
     if (!silent) {
       setLoading(true)
     }
@@ -123,7 +124,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       const needAnalytics = forceAll || view === 'dashboard' || (view !== 'settings' && !hasAnalyticsRef.current)
       const needQueue = forceAll || view === 'dashboard' || view === 'queue'
       const needUsers = forceAll || view === 'dashboard' || view === 'team' || view === 'settings'
-      const needSpecialties = forceAll || view === 'team' || view === 'settings'
+      const needSpecialties = forceAll || view === 'team' || view === 'settings' || !hasSpecialtiesRef.current
 
       const tasks = []
       const requestOptions = forceAll ? { force: true } : undefined
@@ -166,6 +167,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
 
       if (needSpecialties) {
         const specialtiesTask = api('/api/admin/specialties', { cacheTtlMs: forceAll ? 0 : 60_000, ...(forceAll ? { force: true } : {}) }).then((specialtyData) => {
+          hasSpecialtiesRef.current = true
           hasDataRef.current = true
           setSpecialties(specialtyData.specialties)
         })
@@ -175,7 +177,9 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       await Promise.all(tasks)
       lastRefreshAtRef.current = Date.now()
     } finally {
-      inFlightRefreshRef.current = false
+      if (inFlightViewRef.current === view) {
+        inFlightViewRef.current = ''
+      }
       if (!silent) {
         setLoading(false)
       }
