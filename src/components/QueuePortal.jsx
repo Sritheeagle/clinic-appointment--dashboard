@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api.js'
 
-const refreshIntervalMs = 10_000
+const refreshIntervalMs = 5_000
 const emptyRecord = {
   symptoms: '',
   diagnosis: '',
@@ -66,20 +66,30 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       })
 
     const pollQueue = async () => {
-      try {
-        await refresh()
-      } catch (requestError) {
-        if (active) setError(requestError.message)
+      if (active && document.visibilityState === 'visible') {
+        try {
+          await refresh()
+        } catch (requestError) {
+          if (active) setError(requestError.message)
+        }
       }
 
       if (active) timer = setTimeout(pollQueue, refreshIntervalMs)
     }
 
+    const onVisibilityChange = () => {
+      if (active && document.visibilityState === 'visible') {
+        refresh().catch(() => undefined)
+      }
+    }
+
     timer = setTimeout(pollQueue, refreshIntervalMs)
+    document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
       active = false
       clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [refresh, user.role])
 
@@ -249,7 +259,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
         <div>
           <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'STAFF PORTAL'}</p>
           <h1>{view === 'queue' ? 'Active patient queue' : 'Live clinic queue'}</h1>
-          <p>Queue updates refresh every 10 seconds. Status changes are saved immediately.</p>
+          <p>Queue updates refresh every 5 seconds. Status changes are saved immediately.</p>
         </div>
         <div className="queue-heading-actions">
           {user.role === 'DOCTOR' && (

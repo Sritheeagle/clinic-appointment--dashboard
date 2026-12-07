@@ -68,8 +68,10 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     () => users.filter((user) => user.role === 'DOCTOR' && user.isActive && user.doctorProfile),
     [users],
   )
-  const refresh = useCallback(async () => {
-    setLoading(true)
+  const refresh = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true)
+    }
     try {
       const requests = [
         api('/api/admin/specialties'),
@@ -87,13 +89,40 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         setQueueItems(queueData.queue ?? [])
         setCompletedVisits(queueData.completedVisits ?? [])
       }
+      if (silent) {
+        setError('')
+      }
     } finally {
-      setLoading(false)
+      if (!silent) {
+        setLoading(false)
+      }
     }
   }, [view])
 
   useEffect(() => {
-    refresh().catch((requestError) => setError(requestError.message))
+    let active = true
+    refresh().catch((requestError) => {
+      if (active) setError(requestError.message)
+    })
+
+    const pollTimer = setInterval(() => {
+      if (active && document.visibilityState === 'visible') {
+        refresh({ silent: true }).catch(() => undefined)
+      }
+    }, 5_000)
+
+    const onVisibilityChange = () => {
+      if (active && document.visibilityState === 'visible') {
+        refresh({ silent: true }).catch(() => undefined)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      active = false
+      clearInterval(pollTimer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [refresh])
 
   useEffect(() => {

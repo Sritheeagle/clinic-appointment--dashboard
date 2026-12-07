@@ -104,16 +104,24 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   useEffect(() => {
     let active = true
     const timer = setInterval(() => {
-      if (active) {
+      if (active && document.visibilityState === 'visible') {
         refreshAppointments().catch((requestError) => {
           if (active) setError(requestError.message)
         })
       }
-    }, 15_000)
+    }, 10_000)
+
+    const onVisibilityChange = () => {
+      if (active && document.visibilityState === 'visible') {
+        refreshAppointments().catch(() => undefined)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
       active = false
       clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [refreshAppointments])
 
