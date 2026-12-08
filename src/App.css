@@ -3125,18 +3125,6 @@ button {
   margin-left: 224px;
 }
 
-@media (max-width: 960px) {
-  .main-panel {
-    margin-left: 72px;
-  }
-}
-
-@media (max-width: 420px) {
-  .main-panel {
-    margin-left: 56px;
-  }
-}
-
 .sidebar-label {
   margin: var(--space-3) var(--space-1) var(--space-1);
   color: var(--text-muted);
@@ -3529,5 +3517,32 @@ button {
 
   .payment-inline-actions > button {
     width: 100%;
+  }
+}
+
+@media (max-width: 960px) {
+  .sidebar {
+    width: 72px;
+    padding: var(--space-2) var(--space-1);
+  }
+
+  .nav-link {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .main-panel {
+    margin-left: 72px;
+  }
+}
+
+@media (max-width: 420px) {
+  .sidebar {
+    width: 56px;
+    padding: var(--space-2) 6px;
+  }
+
+  .main-panel {
+    margin-left: 56px;
   }
 }
