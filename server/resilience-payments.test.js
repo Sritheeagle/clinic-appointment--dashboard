@@ -1239,6 +1239,24 @@ test('Razorpay Standard Checkout /api/create-order and /api/verify-payment enfor
       assert.equal(prisma.payments[0].providerPaymentId, 'pay_test_std_808')
       assert.equal(prisma.appointments[0].status, 'CONFIRMED')
       assert.equal(prisma.appointments[0].paymentStatus, 'CAPTURED')
+
+      // 6. Webhook order.paid replay with payload.order.entity resolves idempotently
+      process.env.RAZORPAY_WEBHOOK_SECRET = 'wh_sec_test_321'
+      const orderPaidPayload = JSON.stringify({
+        event: 'order.paid',
+        payload: {
+          order: { entity: { id: 'order_test_std_808', notes: { appointmentId: appt.id } } },
+          payment: { entity: { id: 'pay_test_std_808', order_id: 'order_test_std_808' } },
+        },
+      })
+      const orderPaidSig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(orderPaidPayload).digest('hex')
+      const orderPaidWh = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': orderPaidSig },
+        body: orderPaidPayload,
+      })
+      assert.equal(orderPaidWh.status, 200)
+      assert.equal((await orderPaidWh.json()).status, 'idempotent_duplicate')
     })
   } finally {
     setRazorpayOrderCreatorForTest(null)

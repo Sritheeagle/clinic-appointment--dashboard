@@ -1907,16 +1907,18 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
       event?: string
       payload?: {
         payment?: { entity?: { id?: string; order_id?: string; error_description?: string; notes?: { appointmentId?: string } } }
+        order?: { entity?: { id?: string; receipt?: string; notes?: { appointmentId?: string } } }
         payment_link?: { entity?: { id?: string; reference_id?: string } }
       }
     }
 
     const eventName = body.event ?? ''
     const paymentEntity = body.payload?.payment?.entity
+    const orderEntity = body.payload?.order?.entity
     const linkEntity = body.payload?.payment_link?.entity
-    const providerOrderId = linkEntity?.id || paymentEntity?.order_id
+    const providerOrderId = linkEntity?.id || paymentEntity?.order_id || orderEntity?.id
     const providerPaymentId = paymentEntity?.id
-    const appointmentId = linkEntity?.reference_id || paymentEntity?.notes?.appointmentId
+    const appointmentId = linkEntity?.reference_id || paymentEntity?.notes?.appointmentId || orderEntity?.notes?.appointmentId
 
     if (eventName === 'payment.captured' || eventName === 'payment_link.paid' || eventName === 'order.paid') {
       const confirmed = await confirmCapturedPayment(prisma, {
@@ -1925,7 +1927,11 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
         appointmentId,
       })
       if (confirmed && !confirmed.alreadyCaptured) {
-        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
+        const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
+          confirmed.appointment?.patientMobile,
+          confirmed.appointment?.patient?.phone,
+        ])
+        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients)
       }
       response.json({ status: confirmed?.alreadyCaptured ? 'idempotent_duplicate' : 'confirmed' })
       return
