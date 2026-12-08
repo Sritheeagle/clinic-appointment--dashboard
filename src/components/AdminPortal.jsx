@@ -296,7 +296,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         method: 'PATCH',
         body: JSON.stringify({ isActive: !specialty.isActive }),
       })
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       setError(requestError.message)
     }
@@ -311,7 +311,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       setNotice(
         `Removed ${result.deletedUsersCount} demo account(s) and ${result.deletedAppointmentCount} demo appointment(s).`,
       )
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -426,7 +426,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         method: 'PATCH',
         body: JSON.stringify({ averageConsultationMinutes: Number(averageConsultationMinutes) }),
       })
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
       setScheduleDraft(null)
       setNotice('Doctor schedule saved.')
     } catch (requestError) {
@@ -446,7 +446,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         method: 'PATCH',
         body: JSON.stringify({ isAvailable: !doctor.doctorProfile.isAvailable }),
       })
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -466,7 +466,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         body: JSON.stringify({ isActive: nextActive }),
       })
       setNotice(`Dr. ${doctor.firstName} ${doctor.lastName} marked as ${nextActive ? 'active' : 'inactive'}.`)
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -483,8 +483,12 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         method: 'DELETE',
       })
       setForceDeleteDoctorId('')
+      setUsers((prev) => prev.filter((item) => item.doctorProfile?.id !== doctor.doctorProfile.id))
+      setQueueItems((prev) => prev.filter((item) => item.doctor?.id !== doctor.doctorProfile.id))
+      setUpcomingQueue((prev) => prev.filter((item) => item.doctor?.id !== doctor.doctorProfile.id))
+      setCompletedVisits((prev) => prev.filter((item) => item.doctor?.id !== doctor.doctorProfile.id))
       setNotice(`Dr. ${doctor.firstName} ${doctor.lastName} removed.`)
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       if (requestError.status === 409 && !force) {
         setForceDeleteDoctorId(doctor.doctorProfile.id)
@@ -504,8 +508,30 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       })
+      if (status === 'CANCELLED' || status === 'NO_SHOW') {
+        setQueueItems((prev) => prev.filter((item) => item.id !== appointment.id))
+        setUpcomingQueue((prev) => prev.filter((item) => item.id !== appointment.id))
+      }
       setNotice(`Token #${appointment.tokenNumber} updated to ${status.replaceAll('_', ' ').toLowerCase()}.`)
-      await refresh({ silent: true })
+      await refresh({ silent: true, forceAll: true })
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setDoctorBusyId('')
+    }
+  }
+
+  async function deleteAppointment(appointment) {
+    setError('')
+    setNotice('')
+    setDoctorBusyId(appointment.id)
+    try {
+      await api(`/api/admin/appointments/${appointment.id}`, { method: 'DELETE' })
+      setQueueItems((prev) => prev.filter((item) => item.id !== appointment.id))
+      setUpcomingQueue((prev) => prev.filter((item) => item.id !== appointment.id))
+      setCompletedVisits((prev) => prev.filter((item) => item.id !== appointment.id))
+      setNotice(`Token #${appointment.tokenNumber} permanently deleted from database.`)
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -537,7 +563,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       return (
         <>
           <span className="status-badge status-confirmed">Fee Paid</span>
-          {auditRef && <span className="family-badge">UTR: {auditRef}</span>}
+          {auditRef && <span className="family-badge">Ref: {auditRef}</span>}
         </>
       )
     }
@@ -572,6 +598,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     setDoctorBusyId(ticket.id)
     try {
       await api(`/api/help-desk/${ticket.id}/resolve`, { method: 'PATCH' })
+      setHelpDeskTickets((prev) => prev.filter((item) => item.id !== ticket.id))
       setNotice(`Help desk request for ${ticket.patientName || ticket.phone} marked resolved.`)
       await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
@@ -650,6 +677,14 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
               Cancel / No-show
             </button>
           )}
+          <button
+            type="button"
+            className="portal-danger-button"
+            disabled={doctorBusyId === appointment.id}
+            onClick={() => deleteAppointment(appointment)}
+          >
+            Delete
+          </button>
         </div>
       </article>
     )
@@ -940,6 +975,34 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                       </span>
                       <div className="queue-actions">
                         {renderVerifyPaymentAction(appointment)}
+                        {appointment.status === 'PENDING' && (
+                          <>
+                            <button
+                              type="button"
+                              className="portal-primary-button"
+                              disabled={doctorBusyId === appointment.id}
+                              onClick={() => updateQueueStatus(appointment, 'CONFIRMED')}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="portal-danger-button"
+                              disabled={doctorBusyId === appointment.id}
+                              onClick={() => updateQueueStatus(appointment, 'CANCELLED')}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className="portal-danger-button"
+                          disabled={doctorBusyId === appointment.id}
+                          onClick={() => deleteAppointment(appointment)}
+                        >
+                          Delete
+                        </button>
                       </div>
                     </article>
                   ))}
@@ -1043,6 +1106,14 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                           No-show
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="portal-danger-button"
+                        disabled={doctorBusyId === appointment.id}
+                        onClick={() => deleteAppointment(appointment)}
+                      >
+                        Delete
+                      </button>
                     </div>
                   </article>
                 ))}
@@ -1089,6 +1160,16 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                       {visit.vitals && <small className="vitals-note">Vitals: {visit.vitals}</small>}
                     </div>
                     <span className="status-badge status-completed">COMPLETED</span>
+                    <div className="queue-actions">
+                      <button
+                        type="button"
+                        className="portal-danger-button"
+                        disabled={doctorBusyId === visit.id}
+                        onClick={() => deleteAppointment(visit)}
+                      >
+                        Delete
+                      </button>
+                    </div>
                     {visit.medicalHistory && (
                       <div className="queue-row-details">
                         <article className="history-record">

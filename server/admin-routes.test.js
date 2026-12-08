@@ -763,3 +763,77 @@ test('admin users and analytics include per-doctor upcomingOpsCount and activeQu
     assert.equal(analytics.totalOpsToday, 0)
   })
 })
+
+test('admin can permanently delete an OP appointment with linked payment and records', async () => {
+  const apptId = 'aaaaaaaa-1111-4111-8111-111111111111'
+  const deletedTables = []
+  let present = true
+  const prisma = {
+    appointment: {
+      findUnique: async ({ where }) => (
+        present && where.id === apptId
+          ? {
+            id: apptId,
+            doctorId: 'c8cc692b-553b-44e1-b731-6e25b4bde0a8',
+            appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+            status: 'CONFIRMED',
+          }
+          : null
+      ),
+    },
+    $transaction: async (callback) => callback({
+      medicalHistory: {
+        deleteMany: async () => {
+          deletedTables.push('medicalHistory')
+          return { count: 1 }
+        },
+      },
+      notificationOutbox: {
+        deleteMany: async () => {
+          deletedTables.push('notificationOutbox')
+          return { count: 1 }
+        },
+      },
+      payment: {
+        deleteMany: async () => {
+          deletedTables.push('payment')
+          return { count: 1 }
+        },
+      },
+      appointment: {
+        delete: async () => {
+          present = false
+          deletedTables.push('appointment')
+          return { id: apptId }
+        },
+      },
+    }),
+  }
+  const token = jwt.sign(
+    { role: 'ADMIN' },
+    process.env.JWT_SECRET,
+    { subject: '7c7cfdfb-100f-45bf-b642-35b21ade30b1', issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const badRes = await fetch(`${baseUrl}/api/admin/appointments/not-a-uuid`, {
+      method: 'DELETE',
+      headers: { Cookie: `clinic_session=${token}` },
+    })
+    assert.equal(badRes.status, 400)
+
+    const delRes = await fetch(`${baseUrl}/api/admin/appointments/${apptId}`, {
+      method: 'DELETE',
+      headers: { Cookie: `clinic_session=${token}` },
+    })
+    assert.equal(delRes.status, 200)
+    assert.deepEqual(await delRes.json(), { deleted: true, id: apptId })
+    assert.deepEqual(deletedTables, ['medicalHistory', 'notificationOutbox', 'payment', 'appointment'])
+
+    const missingRes = await fetch(`${baseUrl}/api/admin/appointments/${apptId}`, {
+      method: 'DELETE',
+      headers: { Cookie: `clinic_session=${token}` },
+    })
+    assert.equal(missingRes.status, 404)
+  })
+})

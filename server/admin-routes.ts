@@ -4,6 +4,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { authenticate, authorize } from './auth.js'
 import { verifyPaymentsSchemaAndForeignKeys } from './db-verify.js'
+import { recalculateQueue } from './queue.js'
 import { getClinicDateKey } from './time.js'
 
 const specialtySchema = z.object({
@@ -507,6 +508,55 @@ export function createAdminRouter(prisma: PrismaClient) {
     }
 
     await prisma.user.delete({ where: { id: existing.userId } })
+    response.status(200).json({ deleted: true, id: existing.id })
+  })
+
+  router.delete('/appointments/:appointmentId', async (request, response) => {
+    const { appointmentId } = request.params
+
+    if (!z.string().uuid().safeParse(appointmentId).success) {
+      response.status(400).json({ error: 'Invalid appointment id.' })
+      return
+    }
+
+    const existing = await prisma.appointment.findUnique({
+      where: { id: appointmentId },
+      select: {
+        id: true,
+        doctorId: true,
+        appointmentDate: true,
+        status: true,
+      },
+    })
+
+    if (!existing) {
+      response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+
+    await prisma.$transaction(async (transaction) => {
+      if (typeof transaction.medicalHistory?.deleteMany === 'function') {
+        await transaction.medicalHistory.deleteMany({ where: { appointmentId } })
+      }
+      if (typeof transaction.notificationOutbox?.deleteMany === 'function') {
+        await transaction.notificationOutbox.deleteMany({ where: { appointmentId } })
+      }
+      if (typeof transaction.payment?.deleteMany === 'function') {
+        await transaction.payment.deleteMany({ where: { appointmentId } })
+      }
+      await transaction.appointment.delete({ where: { id: appointmentId } })
+
+      if (
+        (existing.status === AppointmentStatus.PENDING
+          || existing.status === AppointmentStatus.CONFIRMED
+          || existing.status === AppointmentStatus.IN_QUEUE
+          || existing.status === AppointmentStatus.IN_CONSULTATION)
+        && typeof transaction.doctorProfile?.findUnique === 'function'
+      ) {
+        await recalculateQueue(transaction, existing.doctorId, existing.appointmentDate).catch(() => undefined)
+      }
+    })
+
     response.status(200).json({ deleted: true, id: existing.id })
   })
 
