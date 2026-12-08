@@ -3388,6 +3388,15 @@ button {
 }
 
 /* Auth footer & payment & offline bars */
+.auth-brand {
+  min-height: 36px;
+  margin-bottom: var(--space-2);
+}
+
+.auth-brand > span:last-child {
+  display: inline !important;
+}
+
 .auth-footer-links {
   display: grid;
   gap: var(--space-1);

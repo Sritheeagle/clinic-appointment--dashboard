@@ -43,6 +43,24 @@ services:
         sync: false
       - key: META_TEMPLATE_DELAY_ALERT
         sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: CLINIC_CONSULTATION_FEE_PAISE
+        value: "50000"
+      - key: CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM
+        value: "false"
+      - key: NOTIFICATION_WORKER_CONCURRENCY
+        value: "3"
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
 
 databases:
   - name: carepoint-clinic-db

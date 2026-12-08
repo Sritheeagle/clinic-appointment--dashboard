@@ -547,6 +547,68 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     }
   }
 
+  function renderAppointmentPaymentBox(appointment) {
+    const payRecord = paymentsByAppointmentId[appointment.id]
+    const isPaid = appointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
+    const payBusy = paymentBusyId === appointment.id
+    return (
+      <div className="payment-inline-box">
+        <div className="payment-inline-copy">
+          <strong>
+            Consultation payment{' '}
+            <span className={`status-badge ${isPaid ? 'status-confirmed' : payRecord?.status === 'FAILED' ? 'status-cancelled' : 'status-pending'}`}>
+              {isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'OPTIONAL / PAY AT CLINIC')}
+            </span>
+          </strong>
+          {payRecord?.paymentLinkUrl && !isPaid && (
+            <span className="payment-link-note">
+              UPI Reference ready —{' '}
+              <a href={payRecord.paymentLinkUrl} target="_blank" rel="noreferrer">
+                Open UPI / Payment Link
+              </a>
+            </span>
+          )}
+          {payRecord?.failureReason && (
+            <small className="field-error">{payRecord.failureReason}</small>
+          )}
+        </div>
+        {!isPaid && (
+          <div className="payment-inline-actions">
+            {payRecord?.id ? (
+              <>
+                <button
+                  type="button"
+                  className="portal-primary-button"
+                  disabled={payBusy}
+                  onClick={() => verifyPaymentStatus(appointment, payRecord)}
+                >
+                  {payBusy ? 'Verifying…' : 'Verify Payment Status'}
+                </button>
+                <button
+                  type="button"
+                  className="portal-secondary-button"
+                  disabled={payBusy}
+                  onClick={() => initiatePayment(appointment, true)}
+                >
+                  Retry Payment
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="portal-primary-button"
+                disabled={payBusy}
+                onClick={() => initiatePayment(appointment)}
+              >
+                {payBusy ? 'Preparing UPI…' : 'Pay OP Fee (UPI)'}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const selectedSpecialty = specialties.find((specialty) => specialty.id === specialtyId)
 
   if (view === 'settings') {
@@ -677,6 +739,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                       </span>
                       {appointment.healthIssue && <small>Reported issue: {appointment.healthIssue}</small>}
                       {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
+                      {['PENDING', 'CONFIRMED'].includes(appointment.status) && renderAppointmentPaymentBox(appointment)}
                       {appointment.medicalHistory && (
                         <div className="consultation-sync-note">
                           <strong>Consultation notes ({appointment.medicalHistory.diagnosis})</strong>
@@ -819,67 +882,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
             </div>
             {['PENDING', 'CONFIRMED'].includes(activeTokenAppointment.status) && (
               <>
-                {(() => {
-                  const payRecord = paymentsByAppointmentId[activeTokenAppointment.id]
-                  const isPaid = activeTokenAppointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
-                  const payBusy = paymentBusyId === activeTokenAppointment.id
-                  return (
-                    <div className="payment-inline-box">
-                      <div className="payment-inline-copy">
-                        <strong>
-                          Consultation payment{' '}
-                          <span className={`status-badge ${isPaid ? 'status-confirmed' : payRecord?.status === 'FAILED' ? 'status-cancelled' : 'status-pending'}`}>
-                            {isPaid ? 'CAPTURED' : (payRecord?.status || activeTokenAppointment.paymentStatus || 'OPTIONAL / PAY AT CLINIC')}
-                          </span>
-                        </strong>
-                        {payRecord?.paymentLinkUrl && !isPaid && (
-                          <span className="payment-link-note">
-                            UPI Reference ready —{' '}
-                            <a href={payRecord.paymentLinkUrl} target="_blank" rel="noreferrer">
-                              Open UPI / Payment Link
-                            </a>
-                          </span>
-                        )}
-                        {payRecord?.failureReason && (
-                          <small className="field-error">{payRecord.failureReason}</small>
-                        )}
-                      </div>
-                      {!isPaid && (
-                        <div className="payment-inline-actions">
-                          {payRecord?.id ? (
-                            <>
-                              <button
-                                type="button"
-                                className="portal-primary-button"
-                                disabled={payBusy}
-                                onClick={() => verifyPaymentStatus(activeTokenAppointment, payRecord)}
-                              >
-                                {payBusy ? 'Verifying…' : 'Verify Payment Status'}
-                              </button>
-                              <button
-                                type="button"
-                                className="portal-secondary-button"
-                                disabled={payBusy}
-                                onClick={() => initiatePayment(activeTokenAppointment, true)}
-                              >
-                                Retry Payment
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="portal-primary-button"
-                              disabled={payBusy}
-                              onClick={() => initiatePayment(activeTokenAppointment)}
-                            >
-                              {payBusy ? 'Preparing UPI…' : 'Pay OP Fee (UPI)'}
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })()}
+                {renderAppointmentPaymentBox(activeTokenAppointment)}
                 <div className="booking-confirm-actions">
                   <button
                     type="button"
