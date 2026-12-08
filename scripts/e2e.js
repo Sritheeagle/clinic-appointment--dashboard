@@ -188,7 +188,9 @@ async function main() {
     const health = await request(baseUrl, '/api/healthz')
     assertStatus(health, 200, 'Database health check')
     assert.equal(health.data.status, 'ok')
-    console.log('PASS system health and PostgreSQL connectivity')
+    assert.equal(health.data.database?.paymentsTable, 'verified')
+    assert.equal(health.data.database?.foreignKeysVerified, true)
+    console.log('PASS system health, PostgreSQL connectivity, and clinic_payments FK verification')
 
     const unauthenticatedAppointments = await request(baseUrl, '/api/appointments')
     assertStatus(unauthenticatedAppointments, 401, 'Unauthenticated appointments request')

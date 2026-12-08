@@ -588,3 +588,61 @@ test('Production payment webhook fails closed without secret and paid hook gener
     }
   }
 })
+
+test('verifyPaymentsSchemaAndForeignKeys confirms required columns and foreign keys and reports failures clearly', async () => {
+  const { verifyPaymentsSchemaAndForeignKeys } = await import('./db-verify.ts')
+
+  const healthyPrisma = {
+    $queryRaw: async (strings) => {
+      const sql = strings.join(' ')
+      if (sql.includes('information_schema.columns')) {
+        return [
+          { column_name: 'id' },
+          { column_name: 'transaction_id' },
+          { column_name: 'user_id' },
+          { column_name: 'appointment_id' },
+          { column_name: 'amount_paise' },
+          { column_name: 'payment_method' },
+          { column_name: 'status' },
+          { column_name: 'created_at' },
+        ]
+      }
+      return [
+        {
+          constraint_name: 'clinic_payments_appointment_id_fkey',
+          column_name: 'appointment_id',
+          foreign_table_name: 'clinic_appointments',
+          foreign_column_name: 'id',
+        },
+        {
+          constraint_name: 'clinic_payments_user_id_fkey',
+          column_name: 'user_id',
+          foreign_table_name: 'clinic_users',
+          foreign_column_name: 'id',
+        },
+      ]
+    },
+  }
+
+  const okReport = await verifyPaymentsSchemaAndForeignKeys(healthyPrisma)
+  assert.equal(okReport.ok, true)
+  assert.deepEqual(okReport.missingColumns, [])
+  assert.equal(okReport.foreignKeys.every((fk) => fk.verified), true)
+
+  const brokenPrisma = {
+    $queryRaw: async (strings) => {
+      const sql = strings.join(' ')
+      if (sql.includes('information_schema.columns')) {
+        return [{ column_name: 'id' }, { column_name: 'status' }]
+      }
+      return []
+    },
+  }
+
+  const failReport = await verifyPaymentsSchemaAndForeignKeys(brokenPrisma)
+  assert.equal(failReport.ok, false)
+  assert.ok(failReport.missingColumns.includes('transaction_id'))
+  assert.ok(failReport.missingColumns.includes('payment_method'))
+  assert.ok(failReport.errors.some((e) => e.includes('clinic_payments.appointment_id -> clinic_appointments.id')))
+  assert.ok(failReport.errors.some((e) => e.includes('clinic_payments.user_id -> clinic_users.id')))
+})

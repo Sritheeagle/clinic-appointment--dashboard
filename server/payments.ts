@@ -261,13 +261,17 @@ export async function initiateAppointmentPayment(
     paymentLinkUrl = razorpayResponse.short_url || upiIntentUrl
   }
 
+  const paymentMethod = config.configured ? 'RAZORPAY_UPI' : 'UPI'
+
   if (typeof prisma.payment?.create !== 'function') {
     return {
       payment: {
         id: randomUUID(),
         appointmentId,
         userId,
+        transactionId: providerOrderId,
         provider,
+        paymentMethod,
         idempotencyKey: effectiveKey,
         providerOrderId,
         amountPaise: chargePaise,
@@ -285,7 +289,9 @@ export async function initiateAppointmentPayment(
       data: {
         appointmentId,
         userId,
+        transactionId: providerOrderId,
         provider,
+        paymentMethod,
         idempotencyKey: effectiveKey,
         providerOrderId,
         amountPaise: chargePaise,
@@ -371,7 +377,7 @@ export async function confirmCapturedPayment(
       where: { id: existing.id },
       data: {
         status: PaymentStatus.CAPTURED,
-        ...(providerPaymentId ? { providerPaymentId } : {}),
+        ...(providerPaymentId ? { providerPaymentId, transactionId: providerPaymentId } : {}),
         lastReconciledAt: new Date(),
         failureReason: null,
       },
@@ -624,7 +630,9 @@ export async function verifyAppointmentPaymentByStaff(
       data: {
         appointmentId,
         userId: appointment.patientId,
+        transactionId: providerPaymentId,
         provider: 'CLINIC_DESK',
+        paymentMethod: 'CLINIC_DESK',
         idempotencyKey: `desk_${appointmentId}_${randomUUID().slice(0, 8)}`,
         providerOrderId: `desk_ord_${randomUUID().slice(0, 12)}`,
         providerPaymentId,

@@ -8,6 +8,7 @@ import { createAdminRouter } from './admin-routes.js'
 import { createAppointmentRouter } from './appointment-routes.js'
 import { createAuthRouter } from './auth.js'
 import { prisma } from './db.js'
+import { type PaymentSchemaReport, verifyPaymentsSchemaAndForeignKeys } from './db-verify.js'
 import { createPaymentRouter, createPaymentWebhookRouter } from './payments.js'
 import { getResilienceStatus } from './resilience.js'
 import { createRateLimiters, requireMetaWebhookSignature } from './security.js'
@@ -31,9 +32,30 @@ export function createApp(database: PrismaClient = prisma) {
     next()
   })
 
+  let cachedSchemaReport: PaymentSchemaReport | null = null
+
   app.get('/api/healthz', async (_request, response) => {
     await database.$queryRaw`SELECT 1`
-    response.json({ status: 'ok', resilience: getResilienceStatus() })
+
+    let databaseReport: Record<string, unknown> | undefined
+    if (typeof (database as { $connect?: unknown }).$connect === 'function') {
+      if (!cachedSchemaReport?.ok) {
+        cachedSchemaReport = await verifyPaymentsSchemaAndForeignKeys(database)
+      }
+      databaseReport = {
+        paymentsTable: cachedSchemaReport.ok ? 'verified' : 'unverified',
+        foreignKeysVerified: cachedSchemaReport.foreignKeys.every((fk) => fk.verified),
+        columnsVerified: cachedSchemaReport.requiredColumns.length - cachedSchemaReport.missingColumns.length,
+        foreignKeys: cachedSchemaReport.foreignKeys,
+        ...(cachedSchemaReport.errors.length > 0 ? { errors: cachedSchemaReport.errors } : {}),
+      }
+    }
+
+    response.json({
+      status: 'ok',
+      resilience: getResilienceStatus(),
+      ...(databaseReport ? { database: databaseReport } : {}),
+    })
   })
 
   app.use('/api/webhooks/razorpay', createPaymentWebhookRouter(database))
