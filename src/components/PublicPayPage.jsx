@@ -142,7 +142,8 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
                 idKey={appointment.id}
                 tokenNumber={appointment.tokenNumber}
                 payRecord={payment}
-                upiId={details?.clinicUpiVpa || '9182030946-2@axl'}
+                upiId={details?.clinicUpiVpa || 'q374832599@ybl'}
+                upiPayeeName={details?.clinicUpiPayeeName || 'SAI srinivasa automobiles'}
                 feePaise={feePaise}
                 feeRupeeLabel={feeRupeeLabel}
                 feeTypeLabel={feeTypeLabel}

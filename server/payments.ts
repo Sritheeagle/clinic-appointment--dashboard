@@ -17,11 +17,20 @@ import { formatClinicTime, getClinicDateKey } from './time.js'
 
 const defaultFeePaise = 200
 const defaultEmergencyFeePaise = 500
-const defaultUpiVpa = '9182030946-2@axl'
+const defaultUpiVpa = 'q374832599@ybl'
+const defaultUpiPayeeName = 'SAI srinivasa automobiles'
 const tls13Agent = new https.Agent({ minVersion: 'TLSv1.3', keepAlive: true })
 
 export function getClinicUpiVpa(environment = process.env) {
   return environment.CLINIC_UPI_VPA?.trim() || defaultUpiVpa
+}
+
+export function getClinicUpiPayeeName(environment = process.env) {
+  const rawName = (environment.CLINIC_UPI_PAYEE_NAME?.trim() || defaultUpiPayeeName)
+    .replace(/[^A-Za-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return rawName || defaultUpiPayeeName
 }
 
 export function getConsultationFeePaise(isEmergency = false, environment = process.env) {
@@ -125,16 +134,13 @@ export function buildUpiIntentLink({
   includeAmount?: boolean
 }) {
   const vpa = getClinicUpiVpa()
-  const rawName = (process.env.CLINIC_NAME?.trim() || 'Carepoint Clinic')
-    .replace(/[^A-Za-z0-9 ]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim() || 'Carepoint Clinic'
+  const payeeName = getClinicUpiPayeeName()
 
-  // Strict P2P NPCI UPI URI format: keep literal '@' in VPA, avoid merchant 'tr=' and '#' or '+'
-  // because PhonePe/GPay block personal non-merchant VPAs with "declined for security reasons" otherwise.
+  // Strict NPCI UPI URI format: keep literal '@' in VPA, avoid merchant 'tr=' and '#' or '+'
+  // so both verified merchant VPAs (q374832599@ybl) and personal P2P fallback work cleanly.
   const parts = [
     `pa=${vpa}`,
-    `pn=${encodeURIComponent(rawName)}`,
+    `pn=${encodeURIComponent(payeeName)}`,
   ]
   if (includeAmount) {
     parts.push(`am=${formatAmountInr(amountPaise)}`)
@@ -907,7 +913,11 @@ export function createPaymentRouter(prisma: PrismaClient) {
       })
       : []
 
-    response.json({ payments, upiVpa: getClinicUpiVpa() })
+    response.json({
+      payments,
+      upiVpa: getClinicUpiVpa(),
+      upiPayeeName: getClinicUpiPayeeName(),
+    })
   })
 
   router.post(
@@ -975,6 +985,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
       payment: result.payment,
       reused: result.reused,
       upiVpa: getClinicUpiVpa(),
+      upiPayeeName: getClinicUpiPayeeName(),
     })
   })
 
@@ -1130,12 +1141,14 @@ export function createPaymentRouter(prisma: PrismaClient) {
           paymentMethod: payment.paymentMethod,
           transactionId: payment.transactionId,
           upiVpa,
+          upiPayeeName: getClinicUpiPayeeName(),
           upiIntentUrl: cleanUpiUrl,
           openAmountUpiUrl,
           checkoutUrl: buildPublicCheckoutUrl(appointment.id),
         }
         : null,
       clinicUpiVpa: upiVpa,
+      clinicUpiPayeeName: getClinicUpiPayeeName(),
       razorpayConfigured: getRazorpayConfig().configured,
     })
   })

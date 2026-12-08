@@ -92,7 +92,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [depForm, setDepForm] = useState({ fullName: '', relationship: 'Son', gender: 'Male', age: '' })
   const [depBusy, setDepBusy] = useState(false)
   const [paymentsByAppointmentId, setPaymentsByAppointmentId] = useState({})
-  const [clinicUpiVpa, setClinicUpiVpa] = useState('9182030946-2@axl')
+  const [clinicUpiVpa, setClinicUpiVpa] = useState('q374832599@ybl')
+  const [clinicUpiPayeeName, setClinicUpiPayeeName] = useState('SAI srinivasa automobiles')
   const [copiedPaymentId, setCopiedPaymentId] = useState('')
   const [utrDrafts, setUtrDrafts] = useState({})
   const [paymentBusyId, setPaymentBusyId] = useState('')
@@ -107,6 +108,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const nextAppointments = data.appointments ?? []
     setAppointments(nextAppointments)
     if (data.upiVpa) setClinicUpiVpa(data.upiVpa)
+    if (data.upiPayeeName) setClinicUpiPayeeName(data.upiPayeeName)
     setTimeZone(data.timeZone)
     lastAppointmentsRefreshRef.current = Date.now()
 
@@ -417,6 +419,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       }
       const confirmedAppointment = result.appointment
       if (result.upiVpa) setClinicUpiVpa(result.upiVpa)
+      if (result.upiPayeeName) setClinicUpiPayeeName(result.upiPayeeName)
       if (result.payment && confirmedAppointment?.id) {
         setPaymentsByAppointmentId((current) => ({
           ...current,
@@ -653,6 +656,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               tokenNumber={appointment.tokenNumber}
               payRecord={payRecord}
               upiId={upiId}
+              upiPayeeName={clinicUpiPayeeName}
               feePaise={feePaise}
               feeRupeeLabel={feeRupeeLabel}
               feeTypeLabel={feeTypeLabel}

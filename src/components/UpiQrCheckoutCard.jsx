@@ -3,17 +3,19 @@ import QRCode from 'qrcode'
 
 export function buildCleanUpiQrTargets({
   payRecord,
-  upiId = '9182030946-2@axl',
+  upiId = 'q374832599@ybl',
+  upiPayeeName = 'SAI srinivasa automobiles',
   feePaise = 200,
   tokenNumber,
 }) {
-  const effectiveVpa = String(payRecord?.upiVpa || upiId || '9182030946-2@axl').trim()
+  const effectiveVpa = String(payRecord?.upiVpa || upiId || 'q374832599@ybl').trim()
+  const effectivePayeeName = String(payRecord?.upiPayeeName || upiPayeeName || 'SAI srinivasa automobiles').trim()
   const amountInr = ((feePaise || 200) / 100).toFixed(2)
-  const payeeName = encodeURIComponent('Carepoint Clinic')
+  const payeeName = encodeURIComponent(effectivePayeeName)
   const tokenParam = tokenNumber ? `&tn=${encodeURIComponent(`OP Token ${tokenNumber}`)}` : ''
 
-  // Use clean P2P NPCI UPI URI: literal '@' in pa=, no merchant 'tr=', no '#' or '+'
-  // so PhonePe/GPay do not block personal VPAs with "declined for security reasons".
+  // Clean NPCI UPI URI: literal '@' in pa=, no synthetic 'tr=', no '#' or '+'
+  // so verified merchant VPAs (q374832599@ybl) open smoothly on PhonePe, GPay, and Paytm.
   const presetFromApi = typeof payRecord?.upiIntentUrl === 'string'
     && payRecord.upiIntentUrl.startsWith('upi://pay?')
     && !payRecord.upiIntentUrl.includes('tr=')
@@ -32,6 +34,7 @@ export function buildCleanUpiQrTargets({
 
   return {
     effectiveVpa,
+    effectivePayeeName,
     standardUpiUrl: presetFromApi,
     openAmountUpiUrl,
     hostedCheckoutUrl,
@@ -77,7 +80,8 @@ export default function UpiQrCheckoutCard({
   idKey,
   tokenNumber,
   payRecord,
-  upiId = '9182030946-2@axl',
+  upiId = 'q374832599@ybl',
+  upiPayeeName = 'SAI srinivasa automobiles',
   feePaise = 200,
   feeRupeeLabel,
   feeTypeLabel,
@@ -89,10 +93,11 @@ export default function UpiQrCheckoutCard({
   copied = false,
   onCopyUpi,
 }) {
-  const [qrMode, setQrMode] = useState('open')
+  const [qrMode, setQrMode] = useState('preset')
   const appLinks = buildCleanUpiQrTargets({
     payRecord,
     upiId,
+    upiPayeeName,
     feePaise,
     tokenNumber,
   })
@@ -104,17 +109,9 @@ export default function UpiQrCheckoutCard({
         <UpiQrImage upiUrl={activeQrUrl} tokenNumber={tokenNumber} />
         <div className="upi-qr-details">
           <span className="payment-link-note">
-            <strong>Scan QR in PhonePe / GPay / Paytm</strong> and pay <strong>{feeRupeeLabel}</strong> ({feeTypeLabel}) — Static P2P QR avoids NPCI security &amp; risk policy blocks.
+            <strong>Scan QR or tap Pay via UPI App</strong> to pay <strong>{feeRupeeLabel}</strong> ({feeTypeLabel}) to <strong>{appLinks.effectivePayeeName}</strong>.
           </span>
           <div className="upi-qr-mode-row" style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-            <button
-              type="button"
-              className={`specialty-choice${qrMode === 'open' ? ' selected' : ''}`}
-              aria-pressed={qrMode === 'open'}
-              onClick={() => setQrMode('open')}
-            >
-              Simple Open-Amount QR (enter {feeRupeeLabel} manually)
-            </button>
             <button
               type="button"
               className={`specialty-choice${qrMode === 'preset' ? ' selected' : ''}`}
@@ -123,9 +120,17 @@ export default function UpiQrCheckoutCard({
             >
               Preset {feeRupeeLabel} QR
             </button>
+            <button
+              type="button"
+              className={`specialty-choice${qrMode === 'open' ? ' selected' : ''}`}
+              aria-pressed={qrMode === 'open'}
+              onClick={() => setQrMode('open')}
+            >
+              Simple Open-Amount QR (enter {feeRupeeLabel} manually)
+            </button>
           </div>
           <span className="payment-link-note">
-            UPI ID: <code>{appLinks.effectiveVpa}</code>{' '}
+            Merchant UPI ID: <code>{appLinks.effectiveVpa}</code>{' '}
             <button
               type="button"
               className="specialty-choice"
@@ -137,16 +142,19 @@ export default function UpiQrCheckoutCard({
               {copied ? 'Copied UPI ID' : 'Copy UPI ID'}
             </button>
           </span>
-          <span className="payment-link-note" style={{ fontSize: '12px', color: '#475569' }}>
-            Note: Personal UPI IDs block self-transfers (`{appLinks.effectiveVpa}`). Pay <strong>{feeRupeeLabel}</strong> from another UPI account via Static QR or To UPI ID, then enter your 12-digit UTR below.
-          </span>
-          {appLinks.hostedCheckoutUrl && (
-            <div className="upi-app-row">
-              <a className="upi-app-btn upi-app-btn-primary" href={appLinks.hostedCheckoutUrl} target="_blank" rel="noreferrer">
+          <div className="upi-app-row" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            <a className="upi-app-btn upi-app-btn-primary" href={appLinks.standardUpiUrl}>
+              Pay via UPI App ({feeRupeeLabel})
+            </a>
+            {appLinks.hostedCheckoutUrl && (
+              <a className="upi-app-btn" href={appLinks.hostedCheckoutUrl} target="_blank" rel="noreferrer">
                 Online Banking / Card / UPI Checkout ({feeRupeeLabel})
               </a>
-            </div>
-          )}
+            )}
+          </div>
+          <span className="payment-link-note" style={{ fontSize: '12px', color: '#475569' }}>
+            After paying <strong>{feeRupeeLabel}</strong> to <strong>{appLinks.effectivePayeeName}</strong> (from a patient UPI account), enter your 12-digit UTR below for instant OP confirmation.
+          </span>
         </div>
       </div>
       {!isRazorpay && (

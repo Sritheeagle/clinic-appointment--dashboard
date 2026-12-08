@@ -605,7 +605,7 @@ if (process.env.SKIP_WORKFLOW_TEST !== '1') {
     assert.equal(bookRes.status, 201)
     const bookPayload = await bookRes.json()
     const bookedId = bookPayload.appointment.id
-    assert.match(bookPayload.payment?.upiIntentUrl || '', /^upi:\/\/pay\?.*pa=9182030946-2@axl/)
+    assert.match(bookPayload.payment?.upiIntentUrl || '', /^upi:\/\/pay\?.*pa=q374832599@ybl/)
     assert.match(bookPayload.payment?.upiIntentUrl || '', /am=2\.00/)
 
     // Calling initiate idempotently reuses the auto-initiated UPI payment without duplicating it

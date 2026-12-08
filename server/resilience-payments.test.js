@@ -418,9 +418,10 @@ test('Staff/Admin can verify OP payment in-clinic, promote PENDING appointment, 
   }
 })
 
-test('Default UPI ID 9182030946-2@axl uses strict NPCI P2P format (INR 2 Normal/Family OP, INR 5 Emergency OP, Open-Amount QR)', async () => {
-  const { buildUpiIntentLink, getClinicUpiVpa, getConsultationFeePaise } = await import('./payments.ts')
-  assert.equal(getClinicUpiVpa({}), '9182030946-2@axl')
+test('Default Merchant UPI ID q374832599@ybl uses clean NPCI URI format with SAI srinivasa automobiles payee name', async () => {
+  const { buildUpiIntentLink, getClinicUpiPayeeName, getClinicUpiVpa, getConsultationFeePaise } = await import('./payments.ts')
+  assert.equal(getClinicUpiVpa({}), 'q374832599@ybl')
+  assert.equal(getClinicUpiPayeeName({}), 'SAI srinivasa automobiles')
   assert.equal(getConsultationFeePaise(false, {}), 200)
   assert.equal(getConsultationFeePaise(true, {}), 500)
 
@@ -430,7 +431,8 @@ test('Default UPI ID 9182030946-2@axl uses strict NPCI P2P format (INR 2 Normal/
     patientName: 'Ravi Kumar',
     tokenNumber: 1,
   })
-  assert.match(normalUpi, /pa=9182030946-2@axl/)
+  assert.match(normalUpi, /pa=q374832599@ybl/)
+  assert.match(normalUpi, /pn=SAI%20srinivasa%20automobiles/)
   assert.match(normalUpi, /am=2\.00/)
   assert.doesNotMatch(normalUpi, /(?:[?&]tr=|%40|%23|#|\+)/)
 
@@ -440,7 +442,8 @@ test('Default UPI ID 9182030946-2@axl uses strict NPCI P2P format (INR 2 Normal/
     patientName: 'Ravi Kumar',
     tokenNumber: 2,
   })
-  assert.match(emergencyUpi, /pa=9182030946-2@axl/)
+  assert.match(emergencyUpi, /pa=q374832599@ybl/)
+  assert.match(emergencyUpi, /pn=SAI%20srinivasa%20automobiles/)
   assert.match(emergencyUpi, /am=5\.00/)
   assert.doesNotMatch(emergencyUpi, /(?:[?&]tr=|%40|%23|#|\+)/)
 
@@ -449,7 +452,7 @@ test('Default UPI ID 9182030946-2@axl uses strict NPCI P2P format (INR 2 Normal/
     tokenNumber: 1,
     includeAmount: false,
   })
-  assert.equal(openAmountUpi, 'upi://pay?pa=9182030946-2@axl&pn=Carepoint%20Clinic&cu=INR')
+  assert.equal(openAmountUpi, 'upi://pay?pa=q374832599@ybl&pn=SAI%20srinivasa%20automobiles&cu=INR')
 })
 
 test('Production payment webhook fails closed without secret and paid hook generates OP confirmation & WhatsApp receipt', async () => {
@@ -917,8 +920,8 @@ test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejec
       assert.equal(pubGet.status, 200)
       const pubData = await pubGet.json()
       assert.equal(pubData.appointment.tokenNumber, 7)
-      assert.match(pubData.payment.upiIntentUrl, /^upi:\/\/pay\?pa=9182030946-2@axl/)
-      assert.equal(pubData.payment.openAmountUpiUrl, 'upi://pay?pa=9182030946-2@axl&pn=Carepoint%20Clinic&cu=INR')
+      assert.match(pubData.payment.upiIntentUrl, /^upi:\/\/pay\?pa=q374832599@ybl&pn=SAI%20srinivasa%20automobiles/)
+      assert.equal(pubData.payment.openAmountUpiUrl, 'upi://pay?pa=q374832599@ybl&pn=SAI%20srinivasa%20automobiles&cu=INR')
 
       const pubConfirm = await fetch(`${pubBaseUrl}/api/payments/public/${publicApptId}/confirm-upi`, {
         method: 'POST',
