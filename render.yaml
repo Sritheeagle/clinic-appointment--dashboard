@@ -60,7 +60,7 @@ services:
       - key: CLINIC_EMERGENCY_FEE_PAISE
         value: "500"
       - key: CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM
-        value: "false"
+        value: "true"
       - key: NOTIFICATION_WORKER_CONCURRENCY
         value: "3"
       - key: UPSTASH_REDIS_REST_URL

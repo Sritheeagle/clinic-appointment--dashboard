@@ -25,6 +25,13 @@ export function getClinicUpiVpa(environment = process.env) {
   return environment.CLINIC_UPI_VPA?.trim() || defaultUpiVpa
 }
 
+export function isPaymentRequiredBeforeConfirm(environment = process.env) {
+  const raw = environment.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM?.trim().toLowerCase()
+  if (raw === 'true') return true
+  if (raw === 'false') return false
+  return environment.NODE_ENV === 'production'
+}
+
 export function getClinicUpiPayeeName(environment = process.env) {
   const rawName = (environment.CLINIC_UPI_PAYEE_NAME?.trim() || defaultUpiPayeeName)
     .replace(/[^A-Za-z0-9 ]+/g, ' ')
@@ -741,11 +748,13 @@ export async function confirmDirectUpiByRecord(
     appointmentId,
     userId,
     utr,
+    sendWhatsAppReceipt = true,
   }: {
     paymentId?: string
     appointmentId?: string
     userId: string
     utr: string
+    sendWhatsAppReceipt?: boolean
   },
 ) {
   let payment: { id: string; userId: string; status: PaymentStatus; provider: string } | null = paymentId
@@ -825,7 +834,7 @@ export async function confirmDirectUpiByRecord(
     return { statusCode: 404, error: 'Unable to confirm payment record.' }
   }
 
-  if (!confirmed.alreadyCaptured) {
+  if (!confirmed.alreadyCaptured && sendWhatsAppReceipt) {
     await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
   }
 
@@ -841,6 +850,61 @@ export async function confirmDirectUpiByRecord(
   }
 }
 
+export async function findUnpaidWhatsAppAppointment(
+  prisma: PrismaClient,
+  phone: string,
+) {
+  if (typeof prisma.appointment?.findFirst !== 'function') {
+    return null
+  }
+
+  const session = typeof prisma.whatsAppBookingSession?.findUnique === 'function'
+    ? await prisma.whatsAppBookingSession.findUnique({ where: { phone } }).catch(() => null)
+    : null
+
+  const candidateRawPhones = [phone, session?.patientMobile].filter((value): value is string => Boolean(value))
+  const expanded = new Set<string>()
+  for (const raw of candidateRawPhones) {
+    const digits = raw.replace(/\D/g, '')
+    const lastTen = digits.length >= 10 ? digits.slice(-10) : digits
+    expanded.add(raw)
+    if (digits) expanded.add(`+${digits}`)
+    if (lastTen) {
+      expanded.add(`+91${lastTen}`)
+      expanded.add(lastTen)
+    }
+  }
+
+  const phoneCandidates = Array.from(expanded)
+  if (phoneCandidates.length === 0) {
+    return null
+  }
+
+  return prisma.appointment.findFirst({
+    where: {
+      status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW, AppointmentStatus.COMPLETED] },
+      OR: [
+        { paymentStatus: PaymentStatus.PENDING },
+        { paymentStatus: null },
+        { status: AppointmentStatus.PENDING },
+      ],
+      AND: {
+        OR: [
+          { patientMobile: { in: phoneCandidates } },
+          { patient: { phone: { in: phoneCandidates } } },
+        ],
+      },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: {
+      id: true,
+      patientId: true,
+      tokenNumber: true,
+      consultationFeePaise: true,
+    },
+  })
+}
+
 export async function confirmPendingUpiByPhoneAndUtr(
   prisma: PrismaClient,
   {
@@ -851,44 +915,17 @@ export async function confirmPendingUpiByPhoneAndUtr(
     utr: string
   },
 ) {
-  if (typeof prisma.appointment?.findFirst !== 'function') {
-    return { statusCode: 404 as const, error: 'No pending OP payment found for this WhatsApp number.' }
-  }
+  const unpaidAppointment = await findUnpaidWhatsAppAppointment(prisma, phone)
 
-  const digits = phone.replace(/\D/g, '')
-  const lastTen = digits.length >= 10 ? digits.slice(-10) : digits
-  const phoneCandidates = Array.from(new Set([
-    phone,
-    digits ? `+${digits}` : '',
-    lastTen ? `+91${lastTen}` : '',
-    lastTen,
-  ].filter(Boolean)))
-
-  const pendingAppointment = await prisma.appointment.findFirst({
-    where: {
-      status: AppointmentStatus.PENDING,
-      OR: [
-        { patientMobile: { in: phoneCandidates } },
-        { patient: { phone: { in: phoneCandidates } } },
-      ],
-    },
-    orderBy: { createdAt: 'desc' },
-    select: {
-      id: true,
-      patientId: true,
-      tokenNumber: true,
-      consultationFeePaise: true,
-    },
-  })
-
-  if (!pendingAppointment) {
+  if (!unpaidAppointment) {
     return { statusCode: 404 as const, error: 'No pending OP booking found waiting for UPI UTR on this WhatsApp number.' }
   }
 
   return confirmDirectUpiByRecord(prisma, {
-    appointmentId: pendingAppointment.id,
-    userId: pendingAppointment.patientId,
+    appointmentId: unpaidAppointment.id,
+    userId: unpaidAppointment.patientId,
     utr,
+    sendWhatsAppReceipt: false,
   })
 }
 

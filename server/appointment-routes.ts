@@ -12,7 +12,7 @@ import {
   requireAuthUser,
 } from './auth.js'
 import { createConfirmedAppointment } from './booking.js'
-import { getClinicUpiPayeeName, getClinicUpiVpa, initiateAppointmentPayment } from './payments.js'
+import { getClinicUpiPayeeName, getClinicUpiVpa, initiateAppointmentPayment, isPaymentRequiredBeforeConfirm } from './payments.js'
 import {
   appointmentDateValue,
   generateAvailableSlots,
@@ -298,7 +298,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
 
     try {
-      const requirePaymentBeforeConfirm = process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM === 'true'
+      const requirePaymentBeforeConfirm = isPaymentRequiredBeforeConfirm()
       const result = await createConfirmedAppointment(prisma, {
         patientId: user.id,
         doctorId,

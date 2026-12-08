@@ -19,6 +19,7 @@ import {
   formatWhatsAppUpiPaymentBlock,
   getConsultationFeePaise,
   initiateAppointmentPayment,
+  isPaymentRequiredBeforeConfirm,
 } from './payments.js'
 import { sanitizePlainText } from './security.js'
 import { isSlotConflict, listAvailableSlots } from './slots.js'
@@ -1209,7 +1210,7 @@ async function finalizeWhatsAppBooking(
 
   try {
     let patient = existingByMobile
-    const paymentRequired = process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM === 'true' && !isEmergency
+    const paymentRequired = isPaymentRequiredBeforeConfirm()
     const isVerifiedSenderMatch = isEmergency || Boolean(dependantId) || patientMobile === senderPhone || Boolean(existingByMobile)
     const bookingStatus = paymentRequired
       ? AppointmentStatus.PENDING

@@ -934,6 +934,89 @@ test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejec
       assert.equal(publicApptRecord.status, 'CONFIRMED')
       assert.equal(publicPayments[0].providerPaymentId, '601234567890')
     })
+
+    // 8. When CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM='true', bookings stay PENDING until WhatsApp/public UTR confirms them
+    const { isPaymentRequiredBeforeConfirm } = await import('./payments.ts')
+    assert.equal(isPaymentRequiredBeforeConfirm({ CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM: 'true', NODE_ENV: 'development' }), true)
+    assert.equal(isPaymentRequiredBeforeConfirm({ NODE_ENV: 'production' }), true)
+    assert.equal(isPaymentRequiredBeforeConfirm({ CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM: 'false', NODE_ENV: 'production' }), false)
+
+    const prevSkipWorkflow = process.env.SKIP_WORKFLOW_TEST
+    process.env.SKIP_WORKFLOW_TEST = '1'
+    const { createStatefulClinicPrisma } = await import('./doctor-patient-workflow.test.js')
+    if (prevSkipWorkflow === undefined) delete process.env.SKIP_WORKFLOW_TEST
+    else process.env.SKIP_WORKFLOW_TEST = prevSkipWorkflow
+    const waFlowPrisma = createStatefulClinicPrisma()
+    const waSenderPhone = '+919988776655'
+    const waPatientMobile = '+919110573199'
+    const waUser = await waFlowPrisma.user.create({
+      data: {
+        email: 'harsha.wa@clinic.local',
+        passwordHash: 'hash',
+        firstName: 'Harsha',
+        lastName: 'Patient',
+        phone: waPatientMobile,
+        role: 'PATIENT',
+        whatsappConsent: true,
+      },
+    })
+    const waDoc = await waFlowPrisma.user.create({
+      data: {
+        email: 'doc.wa@clinic.local',
+        passwordHash: 'hash',
+        firstName: 'Priya',
+        lastName: 'Nair',
+        role: 'DOCTOR',
+        doctorProfile: { create: { specialtyId: waFlowPrisma.specialties[0].id } },
+      },
+    })
+    const waAppt = await waFlowPrisma.appointment.create({
+      data: {
+        patientId: waUser.id,
+        doctorId: waDoc.doctorProfile.id,
+        specialtyId: waFlowPrisma.specialties[0].id,
+        appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+        startTime: new Date('2026-12-09T03:30:00.000Z'),
+        endTime: new Date('2026-12-09T03:45:00.000Z'),
+        status: 'PENDING',
+        tokenNumber: 5,
+        consultationFeePaise: 200,
+        paymentStatus: 'PENDING',
+        patientMobile: waPatientMobile,
+      },
+    })
+    await waFlowPrisma.payment.create({
+      data: {
+        appointmentId: waAppt.id,
+        userId: waUser.id,
+        transactionId: 'order_demo_wa_1',
+        provider: 'DEMO_UPI',
+        paymentMethod: 'UPI',
+        idempotencyKey: `oppay_${waAppt.id}`,
+        providerOrderId: 'order_demo_wa_1',
+        amountPaise: 200,
+        currency: 'INR',
+        status: 'PENDING',
+      },
+    })
+    waFlowPrisma.whatsAppBookingSession = {
+      findUnique: async ({ where }) => (
+        where.phone === waSenderPhone
+          ? { phone: waSenderPhone, step: 'COMPLETED', patientMobile: waPatientMobile }
+          : null
+      ),
+      deleteMany: async () => ({ count: 1 }),
+    }
+    const { confirmPendingUpiByPhoneAndUtr } = await import('./payments.ts')
+    const waUtrResult = await confirmPendingUpiByPhoneAndUtr(waFlowPrisma, {
+      phone: waSenderPhone,
+      utr: '901234567890',
+    })
+    assert.equal('error' in waUtrResult, false)
+    assert.equal(waUtrResult.body.status, 'CAPTURED')
+    assert.equal(waFlowPrisma.appointments[0].status, 'CONFIRMED')
+    assert.equal(waFlowPrisma.appointments[0].paymentStatus, 'CAPTURED')
+    assert.equal(waFlowPrisma.payments[0].transactionId, '901234567890')
   } finally {
     for (const [key, value] of Object.entries(prevEnv)) {
       if (value === undefined) delete process.env[key]
