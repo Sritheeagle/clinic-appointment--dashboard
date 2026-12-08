@@ -665,6 +665,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                       {name}
                       {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
                       {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                      {appointment.paymentStatus === 'CAPTURED' && <span className="status-badge status-confirmed">Fee Paid</span>}
+                      {appointment.paymentStatus === 'PENDING' && <span className="status-badge status-pending">Fee Pending</span>}
+                      {appointment.paymentStatus === 'FAILED' && <span className="status-badge status-cancelled">Fee Failed</span>}
                       {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
                       {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                     </strong>
@@ -748,6 +751,9 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                       {name}
                       {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
                       {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                      {appointment.paymentStatus === 'CAPTURED' && <span className="status-badge status-confirmed">Fee Paid</span>}
+                      {appointment.paymentStatus === 'PENDING' && <span className="status-badge status-pending">Fee Pending</span>}
+                      {appointment.paymentStatus === 'FAILED' && <span className="status-badge status-cancelled">Fee Failed</span>}
                       {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
                       {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                     </strong>

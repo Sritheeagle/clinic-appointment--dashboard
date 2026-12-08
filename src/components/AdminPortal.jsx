@@ -513,6 +513,53 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     }
   }
 
+  async function verifyAppointmentPayment(appointment) {
+    setError('')
+    setNotice('')
+    setDoctorBusyId(appointment.id)
+    try {
+      await api(`/api/payments/appointment/${appointment.id}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      })
+      setNotice(`OP payment verified for Token #${appointment.tokenNumber}.`)
+      await refresh({ silent: true, forceAll: true })
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setDoctorBusyId('')
+    }
+  }
+
+  function renderPaymentBadge(appointment) {
+    if (appointment.paymentStatus === 'CAPTURED') {
+      return <span className="status-badge status-confirmed">Fee Paid</span>
+    }
+    if (appointment.paymentStatus === 'FAILED') {
+      return <span className="status-badge status-cancelled">Payment Failed</span>
+    }
+    if (appointment.paymentStatus === 'PENDING') {
+      return <span className="status-badge status-pending">Payment Pending</span>
+    }
+    return null
+  }
+
+  function renderVerifyPaymentAction(appointment) {
+    if (appointment.paymentStatus === 'CAPTURED' || ['COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(appointment.status)) {
+      return null
+    }
+    return (
+      <button
+        type="button"
+        className="portal-secondary-button"
+        disabled={doctorBusyId === appointment.id}
+        onClick={() => verifyAppointmentPayment(appointment)}
+      >
+        Verify Payment
+      </button>
+    )
+  }
+
   async function resolveHelpDeskTicket(ticket) {
     setError('')
     setNotice('')
@@ -551,6 +598,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
             {patientName}
             {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
             {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+            {renderPaymentBadge(appointment)}
             {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
             {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
           </strong>
@@ -565,6 +613,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
           {appointment.status.replaceAll('_', ' ')}
         </span>
         <div className="queue-actions">
+          {renderVerifyPaymentAction(appointment)}
           {appointment.status === 'PENDING' && (
             <>
               <button
@@ -869,6 +918,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                           {getAdminPatientName(appointment)}
                           {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
                           {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                          {renderPaymentBadge(appointment)}
                           {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
                           {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                         </strong>
@@ -882,6 +932,9 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                       <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
                         {appointment.status.replaceAll('_', ' ')}
                       </span>
+                      <div className="queue-actions">
+                        {renderVerifyPaymentAction(appointment)}
+                      </div>
                     </article>
                   ))}
                   {upcomingQueue.map(renderUpcomingBookingRow)}
@@ -931,6 +984,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                         {getAdminPatientName(appointment)}
                         {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
                         {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                        {renderPaymentBadge(appointment)}
                         {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
                         {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                       </strong>
@@ -942,6 +996,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                       {appointment.status.replaceAll('_', ' ')}
                     </span>
                     <div className="queue-actions">
+                      {renderVerifyPaymentAction(appointment)}
                       {appointment.status === 'PENDING' && (
                         <>
                           <button

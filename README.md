@@ -214,7 +214,7 @@ docker compose up --build
   - `GET /api/specialties`, `GET /api/slots?specialtyId=<id>&date=YYYY-MM-DD`
   - `GET /api/dependants`, `POST /api/dependants`
   - `POST /api/appointments`, `GET /api/appointments`, `POST /api/appointments/:id/reschedule`, `PATCH /api/appointments/:id/status`
-  - `GET /api/payments/appointment/:appointmentId`, `POST /api/payments/initiate`, `POST /api/payments/:id/reconcile`
+  - `GET /api/payments/appointment/:appointmentId`, `POST /api/payments/initiate`, `POST /api/payments/:id/reconcile`, `POST /api/payments/appointment/:appointmentId/verify` (Staff/Admin OP verification)
 - **Doctor & Staff Queue Operations**
   - `GET /api/queue/today?date=<YYYY-MM-DD>`, `GET /api/doctors/me`, `PATCH /api/doctors/me/availability`
   - `POST /api/doctor/call-next` — alerts the next active OP token via WhatsApp & updates queue state.

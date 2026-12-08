@@ -313,3 +313,107 @@ test('Payment gateway supports idempotent initiation, HMAC webhook confirmation,
     }
   }
 })
+
+test('Staff/Admin can verify OP payment in-clinic, promote PENDING appointment, and block non-staff verification', async () => {
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbb'
+  const adminId = 'aaaaaaaa-1111-4111-8111-111111111111'
+  const appointmentId = 'bbbbbbbb-2222-4222-8222-222222222222'
+  const payments = []
+  const outbox = []
+  const appointmentRecord = {
+    id: appointmentId,
+    patientId,
+    doctorId: 'c8cc692b-553b-44e1-b731-6e25b4bde0a8',
+    specialtyId: '00000000-0000-4000-8000-000000000003',
+    appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+    startTime: new Date('2026-12-09T09:00:00.000Z'),
+    status: 'PENDING',
+    tokenNumber: 9,
+    consultationFeePaise: 50_000,
+    paymentStatus: 'PENDING',
+    patientMobile: '+919876543210',
+    patient: { firstName: 'Vikram', lastName: 'Rao', phone: '+919876543210', email: 'vikram@example.invalid', whatsappConsent: true },
+    dependant: null,
+    doctor: { user: { firstName: 'Maya', lastName: 'Sen' } },
+    specialty: { name: 'Dentistry' },
+  }
+
+  const prisma = {
+    appointment: {
+      findUnique: async ({ where }) => (where.id === appointmentId ? { ...appointmentRecord } : null),
+      update: async ({ data }) => {
+        Object.assign(appointmentRecord, data)
+        return { ...appointmentRecord }
+      },
+    },
+    payment: {
+      findUnique: async ({ where }) => payments.find((p) => p.id === where.id || p.providerPaymentId === where.providerPaymentId) ?? null,
+      findFirst: async ({ where }) => payments.find((p) => p.appointmentId === where.appointmentId) ?? null,
+      create: async ({ data }) => {
+        const created = { id: `cccccccc-3333-4333-8333-33333333333${payments.length + 1}`, createdAt: new Date(), updatedAt: new Date(), ...data }
+        payments.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const found = payments.find((p) => p.id === where.id)
+        Object.assign(found, data)
+        return found
+      },
+    },
+    notificationOutbox: {
+      createMany: async ({ data }) => {
+        outbox.push(...data)
+        return { count: data.length }
+      },
+    },
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const patientToken = jwt.sign({ role: 'PATIENT' }, process.env.JWT_SECRET, { subject: patientId, issuer: 'clinic-api', audience: 'clinic-web' })
+  const adminToken = jwt.sign({ role: 'ADMIN' }, process.env.JWT_SECRET, { subject: adminId, issuer: 'clinic-api', audience: 'clinic-web' })
+
+  const prevEnv = {
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  process.env.META_ACCESS_TOKEN = 'test-token'
+  process.env.META_PHONE_NUMBER_ID = '1515757541601430'
+  process.env.META_GRAPH_API_VERSION = 'v27.0'
+  process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+  process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+  process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
+
+  try {
+    await withApp(prisma, async (baseUrl) => {
+      const patientAttempt = await fetch(`${baseUrl}/api/payments/appointment/${appointmentId}/verify`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      assert.equal(patientAttempt.status, 403)
+
+      const adminVerify = await fetch(`${baseUrl}/api/payments/appointment/${appointmentId}/verify`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerReference: 'UPI-UTR-998877' }),
+      })
+      assert.equal(adminVerify.status, 200)
+      const verifyPayload = await adminVerify.json()
+      assert.equal(verifyPayload.status, 'CAPTURED')
+      assert.equal(verifyPayload.payment.provider, 'CLINIC_DESK')
+      assert.equal(verifyPayload.payment.providerPaymentId, 'UPI-UTR-998877')
+      assert.equal(appointmentRecord.status, 'CONFIRMED')
+      assert.equal(appointmentRecord.paymentStatus, 'CAPTURED')
+      assert.equal(outbox.length, 1)
+    })
+  } finally {
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

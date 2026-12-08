@@ -3,11 +3,12 @@ import { randomUUID } from 'node:crypto'
 import {
   AppointmentStatus,
   PaymentStatus,
+  UserRole,
   type PrismaClient,
 } from './generated/prisma/client.js'
 import { Router, type Request, type Response } from 'express'
 import { z } from 'zod'
-import { authenticate, requireAuthUser } from './auth.js'
+import { authenticate, authorize, requireAuthUser } from './auth.js'
 import { getMetaConfiguration, sendWhatsAppTextMessage } from './notifications/meta-whatsapp.js'
 import { enqueueBookingConfirmation } from './queue.js'
 import { paymentCircuitBreaker, withExponentialBackoff } from './resilience.js'
@@ -482,6 +483,109 @@ async function sendPaymentConfirmedWhatsApp(
   ).catch(() => undefined)
 }
 
+export async function verifyAppointmentPaymentByStaff(
+  prisma: PrismaClient,
+  {
+    appointmentId,
+    providerReference,
+  }: {
+    appointmentId: string
+    providerReference?: string
+  },
+) {
+  const appointment = await prisma.appointment.findUnique({
+    where: { id: appointmentId },
+    select: {
+      id: true,
+      patientId: true,
+      status: true,
+      paymentStatus: true,
+      consultationFeePaise: true,
+    },
+  })
+
+  if (!appointment) {
+    return { error: 'Appointment not found.' as const, statusCode: 404 as const }
+  }
+
+  if (appointment.status === AppointmentStatus.CANCELLED || appointment.status === AppointmentStatus.NO_SHOW) {
+    return { error: 'Payment cannot be verified for cancelled appointments.' as const, statusCode: 400 as const }
+  }
+
+  const cleanRef = providerReference ? sanitizePlainText(providerReference, 80) : undefined
+  const existing = typeof prisma.payment?.findFirst === 'function'
+    ? await prisma.payment.findFirst({
+      where: { appointmentId },
+      orderBy: { createdAt: 'desc' },
+    })
+    : null
+
+  if (existing) {
+    const confirmed = await confirmCapturedPayment(prisma, {
+      paymentId: existing.id,
+      providerPaymentId: existing.providerPaymentId || cleanRef || `desk_${randomUUID().slice(0, 12)}`,
+    })
+    if (confirmed && !confirmed.alreadyCaptured) {
+      await sendPaymentConfirmedWhatsApp(confirmed.appointment)
+    }
+    return {
+      payment: confirmed?.payment ?? existing,
+      appointment: confirmed?.appointment ?? appointment,
+      alreadyCaptured: Boolean(confirmed?.alreadyCaptured),
+    }
+  }
+
+  const chargePaise = appointment.consultationFeePaise > 0
+    ? appointment.consultationFeePaise
+    : getRazorpayConfig().feePaise
+  const providerPaymentId = cleanRef || `desk_${randomUUID().slice(0, 12)}`
+  const createdResult = await prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.create({
+      data: {
+        appointmentId,
+        userId: appointment.patientId,
+        provider: 'CLINIC_DESK',
+        idempotencyKey: `desk_${appointmentId}_${randomUUID().slice(0, 8)}`,
+        providerOrderId: `desk_ord_${randomUUID().slice(0, 12)}`,
+        providerPaymentId,
+        amountPaise: chargePaise,
+        currency: 'INR',
+        status: PaymentStatus.CAPTURED,
+        lastReconciledAt: new Date(),
+      },
+    })
+
+    const promotedAppointment = await tx.appointment.update({
+      where: { id: appointmentId },
+      data: {
+        consultationFeePaise: chargePaise,
+        paymentStatus: PaymentStatus.CAPTURED,
+        ...(appointment.status === AppointmentStatus.PENDING
+          ? { status: AppointmentStatus.CONFIRMED }
+          : {}),
+      },
+      include: {
+        patient: { select: { firstName: true, phone: true, whatsappConsent: true } },
+        doctor: { include: { user: { select: { firstName: true, lastName: true } } } },
+        specialty: { select: { name: true } },
+      },
+    })
+
+    if (promotedAppointment.status === AppointmentStatus.CONFIRMED) {
+      await enqueueBookingConfirmation(tx, promotedAppointment)
+    }
+
+    return { payment, appointment: promotedAppointment }
+  })
+
+  await sendPaymentConfirmedWhatsApp(createdResult.appointment)
+  return {
+    payment: createdResult.payment,
+    appointment: createdResult.appointment,
+    alreadyCaptured: false,
+  }
+}
+
 export function createPaymentRouter(prisma: PrismaClient) {
   const router = Router()
   const { paymentLimiter } = createRateLimiters()
@@ -505,6 +609,43 @@ export function createPaymentRouter(prisma: PrismaClient) {
 
     response.json({ payments })
   })
+
+  router.post(
+    '/appointment/:appointmentId/verify',
+    authenticate,
+    authorize(UserRole.ADMIN, UserRole.STAFF),
+    paymentLimiter,
+    async (request: Request, response: Response) => {
+      const parsedId = z.string().uuid().safeParse(request.params.appointmentId)
+      if (!parsedId.success) {
+        response.status(400).json({ error: 'Invalid appointment id.' })
+        return
+      }
+
+      const parsedBody = z.object({
+        providerReference: z.string().trim().min(2).max(80).optional(),
+      }).safeParse(request.body ?? {})
+
+      const result = await verifyAppointmentPaymentByStaff(prisma, {
+        appointmentId: parsedId.data,
+        ...(parsedBody.success && parsedBody.data.providerReference
+          ? { providerReference: parsedBody.data.providerReference }
+          : {}),
+      })
+
+      if ('error' in result) {
+        response.status(result.statusCode ?? 400).json({ error: result.error })
+        return
+      }
+
+      response.json({
+        status: 'CAPTURED',
+        payment: result.payment,
+        appointment: result.appointment,
+        alreadyCaptured: result.alreadyCaptured,
+      })
+    },
+  )
 
   router.post('/initiate', authenticate, paymentLimiter, async (request: Request, response: Response) => {
     const authUser = requireAuthUser(request)

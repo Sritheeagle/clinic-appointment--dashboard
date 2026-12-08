@@ -558,11 +558,13 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const payRecord = paymentsByAppointmentId[appointment.id]
     const isPaid = appointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
     const payBusy = paymentBusyId === appointment.id
+    const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || 0
+    const feeText = feePaise > 0 ? ` (INR ${(feePaise / 100).toFixed(0)})` : ''
     return (
       <div className="payment-inline-box">
         <div className="payment-inline-copy">
           <strong>
-            Consultation payment{' '}
+            Consultation payment{feeText}{' '}
             <span className={`status-badge ${isPaid ? 'status-confirmed' : payRecord?.status === 'FAILED' ? 'status-cancelled' : 'status-pending'}`}>
               {isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'OPTIONAL / PAY AT CLINIC')}
             </span>
