@@ -505,6 +505,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                         {new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium' }).format(new Date(appointment.appointmentDate))}
                         {' · '}
                         {formatTime(appointment.startTime, timeZone)}
+                        {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
                         {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                       </span>
                       {appointment.healthIssue && <small>Reported issue: {appointment.healthIssue}</small>}

@@ -15,6 +15,7 @@ export type CreateAppointmentInput = {
   requestedStart: Date
   timeZone: string
   status?: typeof AppointmentStatus.CONFIRMED | typeof AppointmentStatus.PENDING
+  patientGender?: string | null
   patientAge?: number | null
   patientMobile?: string | null
   healthIssue?: string | null
@@ -36,6 +37,7 @@ export async function createConfirmedAppointment(
     requestedStart,
     timeZone,
     status = AppointmentStatus.CONFIRMED,
+    patientGender = null,
     patientAge = null,
     patientMobile = null,
     healthIssue = null,
@@ -111,6 +113,7 @@ export async function createConfirmedAppointment(
         endTime: new Date(selectedSlot.endTime),
         status,
         tokenNumber: (previousAppointment?.tokenNumber ?? 0) + 1,
+        patientGender,
         patientAge,
         patientMobile,
         healthIssue,
@@ -125,6 +128,7 @@ export async function createConfirmedAppointment(
         endTime: true,
         status: true,
         tokenNumber: true,
+        patientGender: true,
         patientAge: true,
         patientMobile: true,
         healthIssue: true,

@@ -500,7 +500,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       <article className="queue-row" key={appointment.id}>
         <div className="token-number">#{appointment.tokenNumber}</div>
         <div className="queue-patient">
-          <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+          <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
           <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
           <small>
             {formatQueueDate(appointment.appointmentDate)} · {formatQueueTime(appointment.startTime, queueTimeZone)}
@@ -765,7 +765,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                     <article className="queue-row" key={appointment.id}>
                       <div className="token-number">#{appointment.tokenNumber}</div>
                       <div className="queue-patient">
-                        <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                        <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
                         <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                         <small>
                           Today · {formatQueueTime(appointment.startTime, queueTimeZone)}
@@ -820,7 +820,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                   <article className="queue-row" key={appointment.id}>
                     <div className="token-number">#{appointment.tokenNumber}</div>
                     <div className="queue-patient">
-                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
                       <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                       {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
                     </div>
@@ -902,7 +902,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                   <article className="queue-row" key={visit.id}>
                     <div className="token-number">#{visit.tokenNumber}</div>
                     <div className="queue-patient">
-                      <strong>{visit.patient.firstName} {visit.patient.lastName}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
+                      <strong>{visit.patient.firstName} {visit.patient.lastName}{visit.patientGender ? ` · ${visit.patientGender}` : ''}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
                       <span>{visit.specialty.name} · Dr. {visit.doctor.user.firstName} {visit.doctor.user.lastName}</span>
                       {visit.healthIssue && <small>Reported issue: {visit.healthIssue}</small>}
                     </div>

@@ -593,7 +593,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 <article className="queue-row" key={appointment.id}>
                   <div className="token-number">#{appointment.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                    <strong>{name}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
                     <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                     {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
                   </div>
@@ -669,7 +669,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 <article className="queue-row" key={appointment.id}>
                   <div className="token-number">#{appointment.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                    <strong>{name}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
                     <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                     {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
                   </div>
@@ -702,7 +702,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 <article className="queue-row" key={visit.id}>
                   <div className="token-number">#{visit.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
+                    <strong>{name}{visit.patientGender ? ` · ${visit.patientGender}` : ''}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
                     <span>{visit.specialty.name} · {formatTime(visit.startTime, timeZone)}</span>
                     {visit.healthIssue && <small>Reported issue: {visit.healthIssue}</small>}
                   </div>

@@ -212,7 +212,7 @@ test('GET /api/webhooks/whatsapp validates META_VERIFY_TOKEN challenge', async (
   }
 })
 
-test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles Confirmed, Pending, and Mismatch', async () => {
+test('POST /api/webhooks/whatsapp collects Name->Gender->Age->Mobile->Issue and handles Confirmed, Pending, and Mismatch', async () => {
   const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
   const specialtyId = '00000000-0000-4000-8000-000000000003'
   const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
@@ -295,7 +295,21 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
         list_reply: { id: slotRow.id, title: slotRow.title },
       }))
       assert.equal(tapSlot.json.status, 'collecting_name')
-      assert.equal((await sendPost(buildTextWebhook('Asha Rao'))).json.status, 'collecting_age')
+      const afterName = await sendPost(buildTextWebhook('Asha Rao'))
+      assert.equal(afterName.json.status, 'collecting_gender')
+      assert.equal(metaPayloads.at(-1).interactive.type, 'button')
+      assert.deepEqual(
+        metaPayloads.at(-1).interactive.action.buttons.map((b) => b.reply.title),
+        ['Male', 'Female', 'Other'],
+      )
+      assert.equal((await sendPost(buildTextWebhook('invalid-gender'))).json.status, 'collecting_gender')
+      assert.equal(
+        (await sendPost(buildInteractiveWebhook({
+          type: 'button_reply',
+          button_reply: { id: 'gender_female', title: 'Female' },
+        }))).json.status,
+        'collecting_age',
+      )
       assert.equal((await sendPost(buildTextWebhook('29'))).json.status, 'collecting_mobile')
       assert.equal((await sendPost(buildTextWebhook('+919876543210'))).json.status, 'collecting_health_issue')
 
@@ -304,9 +318,11 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       assert.equal(confirmed.json.status, 'booked')
       assert.equal(confirmed.json.bookingStatus, 'CONFIRMED')
       assert.equal(confirmed.json.tokenNumber, 1)
+      assert.equal(prisma.appointments[0].patientGender, 'Female')
       assert.equal(prisma.appointments[0].patientAge, 29)
       assert.equal(prisma.appointments[0].healthIssue, 'Toothache for 2 days')
       assert.match(metaPayloads.at(-1).text.body, /Status: CONFIRMED/)
+      assert.match(metaPayloads.at(-1).text.body, /Asha Rao \(Female, Age 29\)/)
       assert.equal(prisma.sessions.get('+919876543210')?.step, 'COMPLETED')
 
       // Conversational replies after COMPLETED booking acknowledge cleanly without restarting booking flow
@@ -325,6 +341,7 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       // 3. MISMATCH when provided name does not match existing clinic record
       await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }))
       await sendPost(buildTextWebhook('Wrong Name'))
+      await sendPost(buildTextWebhook('Male'))
       await sendPost(buildTextWebhook('40'))
       await sendPost(buildTextWebhook('+919876543210'))
       const mismatch = await sendPost(buildTextWebhook('Fever'))
@@ -344,22 +361,26 @@ test('POST /api/webhooks/whatsapp collects Name->Age->Mobile->Issue and handles 
       })
       await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }, '919876543299', 'Vinay M'))
       await sendPost(buildTextWebhook('Vinay M', '919876543299', 'Vinay M'))
+      await sendPost(buildTextWebhook('M', '919876543299', 'Vinay M'))
       await sendPost(buildTextWebhook('25', '919876543299', 'Vinay M'))
       await sendPost(buildTextWebhook('+919876543299', '919876543299', 'Vinay M'))
       const vinayBooked = await sendPost(buildTextWebhook('Cold and cough', '919876543299', 'Vinay M'))
       assert.equal(vinayBooked.json.status, 'booked')
+      assert.equal(prisma.appointments[1].patientGender, 'Male')
       assert.equal(existingUsersByPhone.get('+919876543299').firstName, 'Vinay')
       assert.equal(existingUsersByPhone.get('+919876543299').lastName, 'M')
 
       // 4. PENDING when booking with an unverified alternate mobile
       await sendPost(buildInteractiveWebhook({ type: 'list_reply', list_reply: { id: slotRow.id, title: slotRow.title } }))
       await sendPost(buildTextWebhook('Ramesh Babu'))
+      await sendPost(buildTextWebhook('Male'))
       await sendPost(buildTextWebhook('52'))
       await sendPost(buildTextWebhook('9123456789'))
       const pending = await sendPost(buildTextWebhook('Knee pain'))
       assert.equal(pending.json.status, 'pending')
       assert.equal(pending.json.bookingStatus, 'PENDING')
       assert.equal(prisma.appointments[2].status, 'PENDING')
+      assert.equal(prisma.appointments[2].patientGender, 'Male')
       assert.equal(prisma.appointments[2].patientAge, 52)
       assert.equal(prisma.appointments[2].patientMobile, '+919123456789')
       assert.equal(prisma.appointments[2].healthIssue, 'Knee pain')
@@ -515,6 +536,11 @@ test('WhatsApp patient details are strictly isolated to the chosen doctor in que
     await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Female')),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(buildTextWebhook('31')),
     })
     await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
@@ -547,6 +573,7 @@ test('WhatsApp patient details are strictly isolated to the chosen doctor in que
     assert.equal(docAQueue.upcomingQueue.length, 0)
     assert.equal(docBQueue.upcomingQueue.length, 1)
     assert.equal(docBQueue.upcomingQueue[0].patient.firstName, 'Sita')
+    assert.equal(docBQueue.upcomingQueue[0].patientGender, 'Female')
     assert.equal(docBQueue.upcomingQueue[0].patientAge, 31)
     assert.equal(docBQueue.upcomingQueue[0].healthIssue, 'Migraine')
   })

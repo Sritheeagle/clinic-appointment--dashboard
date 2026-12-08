@@ -374,6 +374,7 @@ test('patient appointments endpoint selects only required dashboard fields', asy
       startTime: true,
       status: true,
       tokenNumber: true,
+      patientGender: true,
       patientAge: true,
       healthIssue: true,
       estimatedStartTime: true,

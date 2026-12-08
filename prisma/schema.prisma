@@ -118,6 +118,7 @@ model Appointment {
   endTime            DateTime          @map("end_time") @db.Timestamptz(3)
   status             AppointmentStatus @default(CONFIRMED)
   tokenNumber        Int               @map("token_number")
+  patientGender      String?           @map("patient_gender") @db.VarChar(30)
   patientAge         Int?              @map("patient_age") @db.SmallInt
   patientMobile      String?           @map("patient_mobile") @db.VarChar(20)
   healthIssue        String?           @map("health_issue") @db.Text
@@ -197,6 +198,7 @@ model WhatsAppBookingSession {
   appointmentDate String   @map("appointment_date") @db.VarChar(10)
   appointmentTime String   @map("appointment_time") @db.VarChar(5)
   patientName     String?  @map("patient_name") @db.VarChar(160)
+  patientGender   String?  @map("patient_gender") @db.VarChar(30)
   patientAge      Int?     @map("patient_age") @db.SmallInt
   patientMobile   String?  @map("patient_mobile") @db.VarChar(20)
   updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)

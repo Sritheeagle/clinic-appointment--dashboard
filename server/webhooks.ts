@@ -95,6 +95,20 @@ function format12HourTime(hhmm: string) {
   return `${hour12}:${minuteStr} ${suffix}`
 }
 
+function normalizeGenderInput(rawGender: string): 'Male' | 'Female' | 'Other' | null {
+  const normalized = rawGender.trim().toLowerCase()
+  if (normalized === 'gender_male' || /^(m|male|man|boy)$/.test(normalized)) {
+    return 'Male'
+  }
+  if (normalized === 'gender_female' || /^(f|female|woman|girl)$/.test(normalized)) {
+    return 'Female'
+  }
+  if (normalized === 'gender_other' || /^(o|other|non[- ]?binary|prefer not to say)$/.test(normalized)) {
+    return 'Other'
+  }
+  return null
+}
+
 function splitName(fullName: string) {
   const parts = fullName.trim().split(/\s+/).filter(Boolean)
   if (parts.length === 0) return { firstName: 'WhatsApp', lastName: 'Patient' }
@@ -213,6 +227,7 @@ async function markSessionCompleted(
     appointmentDate,
     appointmentTime,
     patientName,
+    patientGender,
     patientAge,
     patientMobile,
   }: {
@@ -221,6 +236,7 @@ async function markSessionCompleted(
     appointmentDate: string
     appointmentTime: string
     patientName: string
+    patientGender: string | null
     patientAge: number | null
     patientMobile: string
   },
@@ -236,6 +252,7 @@ async function markSessionCompleted(
       appointmentDate,
       appointmentTime,
       patientName,
+      patientGender,
       patientAge,
       patientMobile,
     },
@@ -245,6 +262,7 @@ async function markSessionCompleted(
       appointmentDate,
       appointmentTime,
       patientName,
+      patientGender,
       patientAge,
       patientMobile,
     },
@@ -277,6 +295,22 @@ async function sendSafeWhatsApp(
 
 async function notifyWhatsAppReply(to: string, message: string) {
   await sendSafeWhatsApp((configuration) => sendWhatsAppTextMessage(configuration, to, message))
+}
+
+async function sendGenderPrompt(to: string, bodyText: string) {
+  await sendSafeWhatsApp(
+    (configuration) => sendWhatsAppInteractiveButtons(
+      configuration,
+      to,
+      bodyText,
+      [
+        { id: 'gender_male', title: 'Male' },
+        { id: 'gender_female', title: 'Female' },
+        { id: 'gender_other', title: 'Other' },
+      ],
+    ),
+    { to, body: bodyText },
+  )
 }
 
 async function findAvailableDoctorsWithSlots(prisma: PrismaClient, targetDate: string, now = new Date()) {
@@ -550,6 +584,7 @@ async function startSlotIntakeCollection(
       appointmentDate,
       appointmentTime,
       patientName: null,
+      patientGender: null,
       patientAge: null,
       patientMobile: null,
     },
@@ -559,6 +594,7 @@ async function startSlotIntakeCollection(
       appointmentDate,
       appointmentTime,
       patientName: null,
+      patientGender: null,
       patientAge: null,
       patientMobile: null,
     },
@@ -566,7 +602,7 @@ async function startSlotIntakeCollection(
 
   await notifyWhatsAppReply(
     phone,
-    `Selected Dr. ${doctor.user.firstName} ${doctor.user.lastName} on ${appointmentDate} at ${format12HourTime(appointmentTime)}.\n\nStep 1/4: Please reply with the patient's full name.`,
+    `Selected Dr. ${doctor.user.firstName} ${doctor.user.lastName} on ${appointmentDate} at ${format12HourTime(appointmentTime)}.\n\nStep 1/5: Please reply with the patient's full name.`,
   )
 
   return { status: 'collecting_name' as const }
@@ -577,6 +613,7 @@ async function finalizeWhatsAppBooking(
   {
     senderPhone,
     patientName,
+    patientGender = null,
     patientAge = null,
     patientMobile,
     healthIssue = null,
@@ -586,6 +623,7 @@ async function finalizeWhatsAppBooking(
   }: {
     senderPhone: string
     patientName: string
+    patientGender?: string | null
     patientAge?: number | null
     patientMobile: string
     healthIssue?: string | null
@@ -694,6 +732,7 @@ async function finalizeWhatsAppBooking(
       requestedStart: new Date(matchedSlot.startTime),
       timeZone,
       status: bookingStatus,
+      patientGender,
       patientAge,
       patientMobile,
       healthIssue,
@@ -707,7 +746,8 @@ async function finalizeWhatsAppBooking(
 
     const confirmedTime = formatClinicTime(result.appointment.startTime, timeZone)
     const doctorDisplayName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`
-    const ageLabel = patientAge ? ` (Age ${patientAge})` : ''
+    const detailParts = [patientGender, patientAge ? `Age ${patientAge}` : null].filter(Boolean)
+    const ageLabel = detailParts.length > 0 ? ` (${detailParts.join(', ')})` : ''
 
     await markSessionCompleted(prisma, {
       phone: senderPhone,
@@ -715,6 +755,7 @@ async function finalizeWhatsAppBooking(
       appointmentDate,
       appointmentTime: confirmedTime,
       patientName,
+      patientGender,
       patientAge,
       patientMobile,
     })
@@ -768,6 +809,7 @@ async function handleSessionStep(
     appointmentDate: string
     appointmentTime: string
     patientName: string | null
+    patientGender?: string | null
     patientAge: number | null
     patientMobile: string | null
   },
@@ -783,9 +825,30 @@ async function handleSessionStep(
 
     await prisma.whatsAppBookingSession.update({
       where: { phone: session.phone },
-      data: { step: 'AWAITING_AGE', patientName: input },
+      data: { step: 'AWAITING_GENDER', patientName: input },
     })
-    await notifyWhatsAppReply(session.phone, 'Step 2/4: Please enter the patient\'s age (1–120).')
+    await sendGenderPrompt(
+      session.phone,
+      'Step 2/5: Please select or reply with the patient\'s gender (Male, Female, or Other).',
+    )
+    return { status: 'collecting_gender' as const }
+  }
+
+  if (session.step === 'AWAITING_GENDER') {
+    const normalizedGender = normalizeGenderInput(input)
+    if (!normalizedGender) {
+      await sendGenderPrompt(
+        session.phone,
+        'Please select or reply with a valid gender: Male, Female, or Other.',
+      )
+      return { status: 'collecting_gender' as const }
+    }
+
+    await prisma.whatsAppBookingSession.update({
+      where: { phone: session.phone },
+      data: { step: 'AWAITING_AGE', patientGender: normalizedGender },
+    })
+    await notifyWhatsAppReply(session.phone, 'Step 3/5: Please enter the patient\'s age (1–120).')
     return { status: 'collecting_age' as const }
   }
 
@@ -800,7 +863,7 @@ async function handleSessionStep(
       where: { phone: session.phone },
       data: { step: 'AWAITING_MOBILE', patientAge: age },
     })
-    await notifyWhatsAppReply(session.phone, 'Step 3/4: Please enter the patient\'s mobile number (e.g. +919876543210 or 9876543210).')
+    await notifyWhatsAppReply(session.phone, 'Step 4/5: Please enter the patient\'s mobile number (e.g. +919876543210 or 9876543210).')
     return { status: 'collecting_mobile' as const }
   }
 
@@ -815,7 +878,7 @@ async function handleSessionStep(
       where: { phone: session.phone },
       data: { step: 'AWAITING_HEALTH_ISSUE', patientMobile: normalized },
     })
-    await notifyWhatsAppReply(session.phone, 'Step 4/4: Briefly describe the patient\'s health issue or symptoms.')
+    await notifyWhatsAppReply(session.phone, 'Step 5/5: Briefly describe the patient\'s health issue or symptoms.')
     return { status: 'collecting_health_issue' as const }
   }
 
@@ -828,6 +891,7 @@ async function handleSessionStep(
     return finalizeWhatsAppBooking(prisma, {
       senderPhone: session.phone,
       patientName: session.patientName ?? 'WhatsApp Patient',
+      patientGender: session.patientGender ?? null,
       patientAge: session.patientAge,
       patientMobile: session.patientMobile ?? session.phone,
       healthIssue: input,
@@ -919,6 +983,25 @@ export function createWebhookRouter(prisma: PrismaClient) {
       if (buttonReply) {
         const normalizedButton = buttonReply.id.toLowerCase()
         const normalizedTitle = buttonReply.title.trim().toLowerCase()
+        if (
+          normalizedButton.startsWith('gender_')
+          || ['male', 'female', 'other'].includes(normalizedTitle)
+        ) {
+          if (prisma.whatsAppBookingSession) {
+            const activeSession = await prisma.whatsAppBookingSession.findUnique({ where: { phone } })
+            if (activeSession?.step === 'AWAITING_GENDER') {
+              const sessionResult = await handleSessionStep(
+                prisma,
+                activeSession,
+                buttonReply.title || buttonReply.id,
+              )
+              if (sessionResult) {
+                response.status(200).json(sessionResult)
+                return
+              }
+            }
+          }
+        }
         if (
           normalizedButton === 'op_availability'
           || normalizedButton === 'op_yes'

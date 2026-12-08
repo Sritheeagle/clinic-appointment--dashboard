@@ -39,6 +39,7 @@ const bookingSchema = z.object({
   doctorId: z.string().uuid(),
   appointmentDate: dateSchema,
   startTime: z.string().datetime({ offset: true }),
+  patientGender: z.string().trim().min(1).max(30).nullable().optional(),
 })
 const statusSchema = z.object({ status: z.nativeEnum(AppointmentStatus) })
 const medicalRecordSchema = z.object({
@@ -227,7 +228,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
-    const { doctorId, specialtyId, appointmentDate, startTime } = parsed.data
+    const { doctorId, specialtyId, appointmentDate, startTime, patientGender } = parsed.data
     const requestedStart = new Date(startTime)
 
     if (!isWithinBookingWindow(appointmentDate)) {
@@ -248,6 +249,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         appointmentDate,
         requestedStart,
         timeZone,
+        ...(patientGender !== undefined ? { patientGender } : {}),
       })
 
       if ('error' in result) {
@@ -412,6 +414,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
             endTime: true,
             status: true,
             tokenNumber: true,
+            patientGender: true,
             patientAge: true,
             patientMobile: true,
             healthIssue: true,
@@ -484,6 +487,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           startTime: true,
           status: true,
           tokenNumber: true,
+          patientGender: true,
           patientAge: true,
           healthIssue: true,
           estimatedStartTime: true,
@@ -512,6 +516,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           endTime: true,
           status: true,
           tokenNumber: true,
+          patientGender: true,
           patientAge: true,
           patientMobile: true,
           healthIssue: true,
@@ -670,6 +675,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           endTime: true,
           status: true,
           tokenNumber: true,
+          patientGender: true,
           patientAge: true,
           patientMobile: true,
           healthIssue: true,
@@ -729,7 +735,11 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           const appointmentDateKey = result.appointment.appointmentDate.toISOString().slice(0, 10)
           const time24 = formatClinicTime(result.appointment.startTime, timeZone)
           const patientName = `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`.trim()
-          const ageLabel = result.appointment.patientAge ? ` (Age ${result.appointment.patientAge})` : ''
+          const detailParts = [
+            result.appointment.patientGender,
+            result.appointment.patientAge ? `Age ${result.appointment.patientAge}` : null,
+          ].filter(Boolean)
+          const ageLabel = detailParts.length > 0 ? ` (${detailParts.join(', ')})` : ''
           const doctorName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`.trim()
           const message = [
             'OP Booking Approved!',
@@ -1206,6 +1216,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           select: {
             appointmentDate: true,
             tokenNumber: true,
+            patientGender: true,
             patientAge: true,
             healthIssue: true,
             patient: { select: { firstName: true, lastName: true } },
@@ -1215,7 +1226,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
     })
     const rows = [
-      ['visit_date', 'patient_name', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at', 'token_number', 'patient_age', 'reported_issue'],
+      ['visit_date', 'patient_name', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at', 'token_number', 'patient_age', 'reported_issue', 'patient_gender'],
       ...records.map((record) => [
         record.appointment.appointmentDate.toISOString().slice(0, 10),
         `${record.appointment.patient.firstName} ${record.appointment.patient.lastName}`,
@@ -1228,6 +1239,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         String(record.appointment.tokenNumber ?? ''),
         record.appointment.patientAge ? String(record.appointment.patientAge) : '',
         record.appointment.healthIssue ?? '',
+        record.appointment.patientGender ?? '',
       ]),
     ]
     const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`
@@ -1300,6 +1312,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       endTime: true,
       status: true,
       tokenNumber: true,
+      patientGender: true,
       patientAge: true,
       patientMobile: true,
       healthIssue: true,
