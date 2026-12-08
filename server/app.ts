@@ -50,6 +50,7 @@ export function createApp(database: PrismaClient = prisma) {
   const frontendDirectory = resolve(process.cwd(), 'dist')
 
   app.use('/assets', express.static(assetDirectory, {
+    dotfiles: 'allow',
     setHeaders(response, path) {
       if (/[.-][\w-]{8,}\./.test(path)) {
         response.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
@@ -58,6 +59,7 @@ export function createApp(database: PrismaClient = prisma) {
   }))
   app.use(express.static(frontendDirectory, {
     index: false,
+    dotfiles: 'allow',
     setHeaders(response, path) {
       if (path.endsWith('.html')) {
         response.setHeader('Cache-Control', 'no-cache')
@@ -71,7 +73,7 @@ export function createApp(database: PrismaClient = prisma) {
     }
 
     response.setHeader('Cache-Control', 'no-cache')
-    response.sendFile(resolve(frontendDirectory, 'index.html'))
+    response.sendFile('index.html', { root: frontendDirectory, dotfiles: 'allow' })
   })
 
   const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {

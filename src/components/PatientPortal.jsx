@@ -100,9 +100,27 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
   const refreshAppointments = useCallback(async ({ usePrefetchCache = false } = {}) => {
     const data = await api('/api/appointments', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
-    setAppointments(data.appointments)
+    const nextAppointments = data.appointments ?? []
+    setAppointments(nextAppointments)
     setTimeZone(data.timeZone)
     lastAppointmentsRefreshRef.current = Date.now()
+
+    const payable = nextAppointments.filter(
+      (entry) => ['PENDING', 'CONFIRMED'].includes(entry.status) && ['PENDING', 'FAILED'].includes(entry.paymentStatus),
+    )
+    if (payable.length > 0) {
+      Promise.all(
+        payable.slice(0, 3).map((entry) => api(`/api/payments/appointment/${entry.id}`).then((res) => [entry.id, res.payments?.[0] ?? null]).catch(() => [entry.id, null])),
+      ).then((entries) => {
+        setPaymentsByAppointmentId((current) => {
+          const next = { ...current }
+          for (const [id, latest] of entries) {
+            if (latest) next[id] = latest
+          }
+          return next
+        })
+      })
+    }
   }, [])
 
   useEffect(() => {
@@ -373,17 +391,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       const endpoint = isRescheduling
         ? `/api/appointments/${rescheduleTarget.id}/reschedule`
         : '/api/appointments'
-      const idempotencyKey = `webpay_${appointment.id}_${Date.now()}`
-      setPaymentsByAppointmentId((current) => ({
-        ...current,
-        [appointment.id]: {
-          ...(current[appointment.id] || {}),
-          status: 'PENDING',
-          optimistic: true,
-          idempotencyKey,
-        },
-      }))
-
       const result = await api(endpoint, {
         method: 'POST',
         queueIfOffline: true,

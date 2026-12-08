@@ -870,6 +870,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           </div>
           <div className="rx-template-save-row">
             <input
+              id={`${idPrefix}-custom-template-name-${targetAppointment.id}`}
+              name="customTemplateName"
               type="text"
               aria-label="Custom template name"
               placeholder="Custom template name…"
