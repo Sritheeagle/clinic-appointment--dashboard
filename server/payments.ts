@@ -766,36 +766,82 @@ export function createPaymentRouter(prisma: PrismaClient) {
     })
   })
 
-  router.post('/:id/submit-utr', authenticate, paymentLimiter, async (request: Request, response: Response) => {
+  const utrConfirmationSchema = z.object({
+    paymentId: z.string().uuid().optional(),
+    appointmentId: z.string().uuid().optional(),
+    utr: z.string().trim().regex(
+      /^[A-Za-z0-9]{12,32}$/,
+      'Enter the valid 12-digit UPI UTR (or 12–32 character bank reference ID).',
+    ),
+  })
+
+  async function handleDirectUpiConfirm(
+    request: Request,
+    response: Response,
+    overridePaymentId?: string,
+  ) {
     const authUser = requireAuthUser(request)
+    const parsed = utrConfirmationSchema.safeParse({
+      ...(request.body ?? {}),
+      ...(overridePaymentId ? { paymentId: overridePaymentId } : {}),
+    })
 
-    const parsedId = z.string().uuid().safeParse(request.params.id)
-    const parsedBody = z.object({
-      utr: z.string().trim().regex(
-        /^[A-Za-z0-9_-]{6,64}$/,
-        'Enter a valid 6–64 character UPI / NetBanking UTR reference ID.',
-      ),
-    }).safeParse(request.body)
-
-    if (!parsedId.success || !parsedBody.success) {
+    if (!parsed.success || (!parsed.data.paymentId && !parsed.data.appointmentId)) {
       response.status(400).json({
-        error: parsedBody.success ? 'Invalid payment id.' : (parsedBody.error.issues[0]?.message ?? 'Invalid UTR reference.'),
+        error: parsed.success
+          ? 'A paymentId or appointmentId is required.'
+          : (parsed.error.issues[0]?.message ?? 'Enter a valid 12-digit UPI UTR reference.'),
       })
       return
     }
 
-    const payment = await prisma.payment.findUnique({ where: { id: parsedId.data } })
+    let payment: { id: string; userId: string; status: PaymentStatus; provider: string } | null = parsed.data.paymentId
+      ? await prisma.payment.findUnique({ where: { id: parsed.data.paymentId } })
+      : null
+
+    if (!payment && parsed.data.appointmentId) {
+      payment = await prisma.payment.findFirst({
+        where: { appointmentId: parsed.data.appointmentId, userId: authUser.id },
+        orderBy: { createdAt: 'desc' },
+      })
+      if (!payment) {
+        const initRes = await initiateAppointmentPayment(prisma, {
+          appointmentId: parsed.data.appointmentId,
+          userId: authUser.id,
+          sendWhatsAppLink: false,
+        })
+        if ('error' in initRes) {
+          response.status(initRes.statusCode ?? 400).json({ error: initRes.error })
+          return
+        }
+        payment = initRes.payment
+      }
+    }
+
     if (!payment || payment.userId !== authUser.id) {
       response.status(404).json({ error: 'Payment record not found.' })
       return
     }
 
     if (payment.status === PaymentStatus.CAPTURED) {
-      response.status(409).json({ error: 'This payment is already captured.' })
+      response.json({
+        status: 'CAPTURED',
+        payment,
+        verifiedAutomatic: true,
+        message: 'Payment is already captured and OP token is confirmed.',
+      })
       return
     }
 
-    const cleanUtr = sanitizePlainText(parsedBody.data.utr, 64)
+    const config = getRazorpayConfig()
+    if (config.configured && payment.provider === 'RAZORPAY') {
+      response.status(400).json({
+        error: 'Razorpay gateway is active — complete checkout or click Verify Payment Status to confirm automatically.',
+      })
+      return
+    }
+
+    const cleanUtr = sanitizePlainText(parsed.data.utr, 64)
     const duplicate = await prisma.payment.findFirst({
       where: {
         id: { not: payment.id },
@@ -811,21 +857,93 @@ export function createPaymentRouter(prisma: PrismaClient) {
       return
     }
 
-    const updated = await prisma.payment.update({
+    await prisma.payment.update({
       where: { id: payment.id },
-      data: {
-        transactionId: cleanUtr,
-        providerPaymentId: cleanUtr,
-        paymentMethod: 'UPI_UTR',
-        failureReason: null,
-        lastReconciledAt: new Date(),
-      },
+      data: { paymentMethod: 'UPI' },
     })
 
+    const confirmed = await confirmCapturedPayment(prisma, {
+      paymentId: payment.id,
+      providerPaymentId: cleanUtr,
+    })
+
+    if (!confirmed) {
+      response.status(404).json({ error: 'Unable to confirm payment record.' })
+      return
+    }
+
+    if (!confirmed.alreadyCaptured) {
+      await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
+    }
+
     response.json({
-      status: 'PENDING_VERIFICATION',
-      payment: updated,
-      message: 'UPI / Bank UTR submitted. Admin / Staff can now verify and update your OP receipt.',
+      status: 'CAPTURED',
+      payment: confirmed.payment,
+      appointment: confirmed.appointment ?? null,
+      verifiedAutomatic: true,
+      message: 'Payment confirmed & OP Token approved automatically!',
+    })
+  }
+
+  router.post('/confirm-upi', authenticate, paymentLimiter, (request: Request, response: Response) => (
+    handleDirectUpiConfirm(request, response)
+  ))
+
+  router.post('/:id/submit-utr', authenticate, paymentLimiter, (request: Request, response: Response) => {
+    const parsedId = z.string().uuid().safeParse(request.params.id)
+    if (!parsedId.success) {
+      response.status(400).json({ error: 'Invalid payment id.' })
+      return
+    }
+    return handleDirectUpiConfirm(request, response, parsedId.data)
+  })
+
+  router.post('/verify', authenticate, paymentLimiter, async (request: Request, response: Response) => {
+    const authUser = requireAuthUser(request)
+    const parsed = z.object({
+      razorpay_order_id: z.string().trim().min(4).max(128),
+      razorpay_payment_id: z.string().trim().min(4).max(128),
+      razorpay_signature: z.string().trim().min(16).max(256),
+    }).safeParse(request.body)
+
+    if (!parsed.success) {
+      response.status(400).json({ error: 'Valid Razorpay order ID, payment ID, and signature are required.' })
+      return
+    }
+
+    const config = getRazorpayConfig()
+    if (!config.configured) {
+      response.status(503).json({ error: 'Razorpay gateway keys are not configured.' })
+      return
+    }
+
+    const signaturePayload = `${parsed.data.razorpay_order_id}|${parsed.data.razorpay_payment_id}`
+    if (!verifyHmacSha256Signature(signaturePayload, config.keySecret, parsed.data.razorpay_signature)) {
+      response.status(401).json({ error: 'Invalid Razorpay payment signature.' })
+      return
+    }
+
+    const existingOrder = await prisma.payment.findUnique({
+      where: { providerOrderId: parsed.data.razorpay_order_id },
+    })
+    if (!existingOrder || existingOrder.userId !== authUser.id) {
+      response.status(404).json({ error: 'Payment order not found.' })
+      return
+    }
+
+    const confirmed = await confirmCapturedPayment(prisma, {
+      paymentId: existingOrder.id,
+      providerPaymentId: parsed.data.razorpay_payment_id,
+    })
+    if (confirmed && !confirmed.alreadyCaptured) {
+      await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
+    }
+
+    response.json({
+      status: 'CAPTURED',
+      payment: confirmed?.payment ?? existingOrder,
+      appointment: confirmed?.appointment ?? null,
+      verifiedServerSide: true,
     })
   })
 

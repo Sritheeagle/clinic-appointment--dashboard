@@ -3528,16 +3528,42 @@ button {
   background: #14532d;
 }
 
-.upi-qr-box {
+.upi-qr-card {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
   margin-top: 6px;
   padding: 10px;
   border-radius: 8px;
-  border: 1px dashed #94a3b8;
+  border: 1px solid #cbd5e1;
   background: #ffffff;
+}
+
+.upi-qr-visual {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.upi-qr-visual img {
+  display: block;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+}
+
+.upi-qr-save {
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.upi-qr-details {
+  display: grid;
+  gap: 6px;
+  flex: 1;
+  min-width: 210px;
 }
 
 .utr-submit-row {

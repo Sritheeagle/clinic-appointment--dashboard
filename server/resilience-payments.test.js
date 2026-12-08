@@ -647,9 +647,8 @@ test('verifyPaymentsSchemaAndForeignKeys confirms required columns and foreign k
   assert.ok(failReport.errors.some((e) => e.includes('clinic_payments.user_id -> clinic_users.id')))
 })
 
-test('Patient can submit PhonePe/Paytm UTR reference, duplicates are rejected, and Admin verify preserves UTR receipt', async () => {
+test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejects short/duplicate UTR, and Razorpay verify checks HMAC', async () => {
   const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1ddd'
-  const adminId = 'aaaaaaaa-1111-4111-8111-111111111112'
   const appointmentId = 'eeeeeeee-1111-4111-8111-111111111111'
   const otherPaymentId = 'ffffffff-2222-4222-8222-222222222222'
   const payments = [
@@ -675,7 +674,7 @@ test('Patient can submit PhonePe/Paytm UTR reference, duplicates are rejected, a
       userId: '98cbf21d-856c-4c48-b65c-3fcf4bca1eee',
       transactionId: '412345000001',
       provider: 'DEMO_UPI',
-      paymentMethod: 'UPI_UTR',
+      paymentMethod: 'UPI',
       idempotencyKey: 'oppay_other',
       providerOrderId: 'order_demo_other',
       providerPaymentId: '412345000001',
@@ -716,6 +715,7 @@ test('Patient can submit PhonePe/Paytm UTR reference, duplicates are rejected, a
     payment: {
       findUnique: async ({ where }) => payments.find((p) => (
         (where.id && p.id === where.id)
+        || (where.providerOrderId && p.providerOrderId === where.providerOrderId)
         || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)
       )) ?? null,
       findFirst: async ({ where }) => payments.find((p) => (
@@ -742,39 +742,106 @@ test('Patient can submit PhonePe/Paytm UTR reference, duplicates are rejected, a
   }
 
   const patientToken = jwt.sign({ role: 'PATIENT' }, process.env.JWT_SECRET, { subject: patientId, issuer: 'clinic-api', audience: 'clinic-web' })
-  const adminToken = jwt.sign({ role: 'ADMIN' }, process.env.JWT_SECRET, { subject: adminId, issuer: 'clinic-api', audience: 'clinic-web' })
+  const prevEnv = {
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  process.env.META_ACCESS_TOKEN = 'test-token'
+  process.env.META_PHONE_NUMBER_ID = '1515757541601430'
+  process.env.META_GRAPH_API_VERSION = 'v27.0'
+  process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+  process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+  process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
 
-  await withApp(prisma, async (baseUrl) => {
-    const dupRes = await fetch(`${baseUrl}/api/payments/${payments[0].id}/submit-utr`, {
-      method: 'POST',
-      headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ utr: '412345000001' }),
-    })
-    assert.equal(dupRes.status, 409)
+  try {
+    await withApp(prisma, async (baseUrl) => {
+      // Short invalid UTR rejected
+      const shortRes = await fetch(`${baseUrl}/api/payments/confirm-upi`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentId: payments[0].id, utr: '12345' }),
+      })
+      assert.equal(shortRes.status, 400)
 
-    const submitRes = await fetch(`${baseUrl}/api/payments/${payments[0].id}/submit-utr`, {
-      method: 'POST',
-      headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ utr: '498765432109' }),
-    })
-    assert.equal(submitRes.status, 200)
-    const submitJson = await submitRes.json()
-    assert.equal(submitJson.status, 'PENDING_VERIFICATION')
-    assert.equal(submitJson.payment.transactionId, '498765432109')
-    assert.equal(submitJson.payment.paymentMethod, 'UPI_UTR')
-    assert.equal(appointmentRecord.status, 'PENDING')
+      // Duplicate UTR rejected
+      const dupRes = await fetch(`${baseUrl}/api/payments/confirm-upi`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentId: payments[0].id, utr: '412345000001' }),
+      })
+      assert.equal(dupRes.status, 409)
 
-    const verifyRes = await fetch(`${baseUrl}/api/payments/appointment/${appointmentId}/verify`, {
-      method: 'POST',
-      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      // Valid 12-digit UTR captures payment and auto-confirms OP without Admin intervention
+      const confirmRes = await fetch(`${baseUrl}/api/payments/confirm-upi`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentId: payments[0].id, appointmentId, utr: '498765432109' }),
+      })
+      assert.equal(confirmRes.status, 200)
+      const confirmJson = await confirmRes.json()
+      assert.equal(confirmJson.status, 'CAPTURED')
+      assert.equal(confirmJson.verifiedAutomatic, true)
+      assert.equal(confirmJson.payment.transactionId, '498765432109')
+      assert.equal(confirmJson.payment.providerPaymentId, '498765432109')
+      assert.equal(confirmJson.payment.paymentMethod, 'UPI')
+      assert.equal(appointmentRecord.status, 'CONFIRMED')
+      assert.equal(appointmentRecord.paymentStatus, 'CAPTURED')
+      assert.equal(outbox.length, 1)
+
+      // Razorpay Checkout HMAC verify endpoint checks signature when keys are configured
+      process.env.RAZORPAY_KEY_ID = 'rzp_test_key'
+      process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret_verify'
+      payments.push({
+        id: 'ffffffff-3333-4333-8333-333333333334',
+        appointmentId,
+        userId: patientId,
+        provider: 'RAZORPAY',
+        idempotencyKey: 'oppay_rzp_checkout',
+        providerOrderId: 'order_rzp_999',
+        providerPaymentId: null,
+        amountPaise: 200,
+        currency: 'INR',
+        status: 'PENDING',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+
+      const badSigRes = await fetch(`${baseUrl}/api/payments/verify`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: 'order_rzp_999',
+          razorpay_payment_id: 'pay_rzp_sig_1',
+          razorpay_signature: '0123456789abcdef0123456789abcdef',
+        }),
+      })
+      assert.equal(badSigRes.status, 401)
+
+      const goodSig = createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .update('order_rzp_999|pay_rzp_sig_1')
+        .digest('hex')
+      const goodSigRes = await fetch(`${baseUrl}/api/payments/verify`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: 'order_rzp_999',
+          razorpay_payment_id: 'pay_rzp_sig_1',
+          razorpay_signature: goodSig,
+        }),
+      })
+      assert.equal(goodSigRes.status, 200)
+      assert.equal((await goodSigRes.json()).status, 'CAPTURED')
+      delete process.env.RAZORPAY_KEY_ID
+      delete process.env.RAZORPAY_KEY_SECRET
     })
-    assert.equal(verifyRes.status, 200)
-    const verifyJson = await verifyRes.json()
-    assert.equal(verifyJson.status, 'CAPTURED')
-    assert.equal(verifyJson.payment.providerPaymentId, '498765432109')
-    assert.equal(verifyJson.payment.transactionId, '498765432109')
-    assert.equal(appointmentRecord.status, 'CONFIRMED')
-    assert.equal(appointmentRecord.paymentStatus, 'CAPTURED')
-  })
+  } finally {
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
 })

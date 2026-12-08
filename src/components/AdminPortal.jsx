@@ -532,24 +532,22 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   }
 
   function renderPaymentBadge(appointment) {
+    const auditRef = appointment.latestPayment?.transactionId || appointment.latestPayment?.providerPaymentId
     if (appointment.paymentStatus === 'CAPTURED') {
-      return <span className="status-badge status-confirmed">Fee Paid</span>
+      return (
+        <>
+          <span className="status-badge status-confirmed">Fee Paid</span>
+          {auditRef && <span className="family-badge">UTR: {auditRef}</span>}
+        </>
+      )
     }
-    const submittedUtr = appointment.latestPayment?.paymentMethod === 'UPI_UTR'
-      ? appointment.latestPayment?.transactionId
-      : null
     if (appointment.paymentStatus === 'FAILED') {
       return <span className="status-badge status-cancelled">Payment Failed</span>
     }
     if (appointment.paymentStatus === 'PENDING') {
-      return (
-        <>
-          <span className="status-badge status-pending">Payment Pending</span>
-          {submittedUtr && <span className="status-badge status-pending">UTR: {submittedUtr}</span>}
-        </>
-      )
+      return <span className="status-badge status-pending">Payment Pending</span>
     }
-    return submittedUtr ? <span className="status-badge status-pending">UTR: {submittedUtr}</span> : null
+    return null
   }
 
   function renderVerifyPaymentAction(appointment) {
