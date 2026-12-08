@@ -208,6 +208,7 @@ export async function api(path, options = {}) {
         && !path.startsWith('/api/auth/login')
         && !path.startsWith('/api/auth/register')
         && !path.startsWith('/api/auth/me')
+        && !path.startsWith('/api/payments/public/')
       ) {
         onUnauthorizedHandler()
       }
