@@ -89,7 +89,7 @@ export default function UpiQrCheckoutCard({
   copied = false,
   onCopyUpi,
 }) {
-  const [qrMode, setQrMode] = useState('preset')
+  const [qrMode, setQrMode] = useState('open')
   const appLinks = buildCleanUpiQrTargets({
     payRecord,
     upiId,
@@ -104,17 +104,9 @@ export default function UpiQrCheckoutCard({
         <UpiQrImage upiUrl={activeQrUrl} tokenNumber={tokenNumber} />
         <div className="upi-qr-details">
           <span className="payment-link-note">
-            <strong>Scan QR in PhonePe / GPay / Paytm</strong> to pay <strong>{feeRupeeLabel}</strong> ({feeTypeLabel}) — avoids UPI intent security blocks.
+            <strong>Scan QR in PhonePe / GPay / Paytm</strong> and pay <strong>{feeRupeeLabel}</strong> ({feeTypeLabel}) — Static P2P QR avoids NPCI security &amp; risk policy blocks.
           </span>
           <div className="upi-qr-mode-row" style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-            <button
-              type="button"
-              className={`specialty-choice${qrMode === 'preset' ? ' selected' : ''}`}
-              aria-pressed={qrMode === 'preset'}
-              onClick={() => setQrMode('preset')}
-            >
-              Preset {feeRupeeLabel} QR
-            </button>
             <button
               type="button"
               className={`specialty-choice${qrMode === 'open' ? ' selected' : ''}`}
@@ -122,6 +114,14 @@ export default function UpiQrCheckoutCard({
               onClick={() => setQrMode('open')}
             >
               Simple Open-Amount QR (enter {feeRupeeLabel} manually)
+            </button>
+            <button
+              type="button"
+              className={`specialty-choice${qrMode === 'preset' ? ' selected' : ''}`}
+              aria-pressed={qrMode === 'preset'}
+              onClick={() => setQrMode('preset')}
+            >
+              Preset {feeRupeeLabel} QR
             </button>
           </div>
           <span className="payment-link-note">
@@ -138,7 +138,7 @@ export default function UpiQrCheckoutCard({
             </button>
           </span>
           <span className="payment-link-note" style={{ fontSize: '12px', color: '#475569' }}>
-            Note: PhonePe blocks paying to your own UPI ID (`{appLinks.effectiveVpa}`). If scanning from the receiver&apos;s own phone, pay from another bank/UPI app or use <strong>Simple Open-Amount QR</strong> above.
+            Note: Personal UPI IDs block self-transfers (`{appLinks.effectiveVpa}`). Pay <strong>{feeRupeeLabel}</strong> from another UPI account via Static QR or To UPI ID, then enter your 12-digit UTR below.
           </span>
           {appLinks.hostedCheckoutUrl && (
             <div className="upi-app-row">
