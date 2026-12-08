@@ -4,6 +4,7 @@ import {
   type PrismaClient,
 } from './generated/prisma/client.js'
 import { enqueueBookingConfirmation } from './queue.js'
+import { sanitizePlainText } from './security.js'
 import { appointmentDateValue, generateAvailableSlots } from './slots.js'
 import { getClinicWeekday } from './time.js'
 
@@ -117,6 +118,11 @@ export async function createConfirmedAppointment(
       orderBy: { tokenNumber: 'desc' },
       select: { tokenNumber: true },
     })
+    const cleanGender = patientGender ? sanitizePlainText(patientGender, 30) : null
+    const cleanMobile = patientMobile ? sanitizePlainText(patientMobile, 20) : null
+    const cleanIssue = healthIssue ? sanitizePlainText(healthIssue, 1000) : null
+    const cleanVitals = vitals ? sanitizePlainText(vitals, 1000) : null
+
     const appointment = await transaction.appointment.create({
       data: {
         patientId,
@@ -129,11 +135,11 @@ export async function createConfirmedAppointment(
         isEmergency,
         tokenNumber: (previousAppointment?.tokenNumber ?? 0) + 1,
         dependantId,
-        patientGender,
+        patientGender: cleanGender,
         patientAge,
-        patientMobile,
-        healthIssue,
-        vitals,
+        patientMobile: cleanMobile,
+        healthIssue: cleanIssue,
+        vitals: cleanVitals,
       },
       select: {
         id: true,

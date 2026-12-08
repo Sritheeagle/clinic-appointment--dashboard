@@ -11,6 +11,8 @@ import {
   sendWhatsAppInteractiveList,
   sendWhatsAppTextMessage,
 } from './notifications/meta-whatsapp.js'
+import { formatAmountInr, initiateAppointmentPayment } from './payments.js'
+import { sanitizePlainText } from './security.js'
 import { isSlotConflict, listAvailableSlots } from './slots.js'
 import { formatClinicTime, getClinicDateKey } from './time.js'
 
@@ -1198,10 +1200,11 @@ async function finalizeWhatsAppBooking(
 
   try {
     let patient = existingByMobile
+    const paymentRequired = process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM === 'true' && !isEmergency
     const isVerifiedSenderMatch = isEmergency || Boolean(dependantId) || patientMobile === senderPhone || Boolean(existingByMobile)
-    const bookingStatus = isVerifiedSenderMatch
-      ? AppointmentStatus.CONFIRMED
-      : AppointmentStatus.PENDING
+    const bookingStatus = paymentRequired
+      ? AppointmentStatus.PENDING
+      : (isVerifiedSenderMatch ? AppointmentStatus.CONFIRMED : AppointmentStatus.PENDING)
 
     if (!patient) {
       const digits = patientMobile.replace(/\D/g, '')
@@ -1270,9 +1273,23 @@ async function finalizeWhatsAppBooking(
     })
 
     if (bookingStatus === AppointmentStatus.PENDING) {
+      let paymentLinkNote = `Clinic verification is in progress for ${patientMobile}.`
+      let paymentLinkUrl: string | null = null
+      if (paymentRequired) {
+        const payInit = await initiateAppointmentPayment(prisma, {
+          appointmentId: result.appointment.id,
+          userId: patient.id,
+          sendWhatsAppLink: false,
+        }).catch(() => null)
+        if (payInit && 'payment' in payInit && payInit.payment?.paymentLinkUrl) {
+          paymentLinkUrl = payInit.payment.paymentLinkUrl
+          paymentLinkNote = `Pay INR ${formatAmountInr(payInit.payment.amountPaise)} via UPI to confirm your slot immediately:\n${paymentLinkUrl}`
+        }
+      }
+
       await notifyWhatsAppReply(
         senderPhone,
-        `Status: PENDING VERIFICATION\nYour booking for ${patientName}${ageLabel} with Dr. ${doctorDisplayName} on ${appointmentDate} at ${format12HourTime(confirmedTime)} is saved (Ref Token #${result.appointment.tokenNumber}). Clinic verification is in progress for ${patientMobile}.`,
+        `Status: PENDING ${paymentRequired ? 'PAYMENT' : 'VERIFICATION'}\nYour booking for ${sanitizePlainText(patientName, 80)}${ageLabel} with Dr. ${doctorDisplayName} on ${appointmentDate} at ${format12HourTime(confirmedTime)} is held (Ref Token #${result.appointment.tokenNumber}).\n${paymentLinkNote}`,
       )
 
       return {
@@ -1281,6 +1298,7 @@ async function finalizeWhatsAppBooking(
         appointmentId: result.appointment.id,
         tokenNumber: result.appointment.tokenNumber,
         notificationQueued: result.notificationQueued,
+        ...(paymentLinkUrl ? { paymentLinkUrl } : {}),
       }
     }
 

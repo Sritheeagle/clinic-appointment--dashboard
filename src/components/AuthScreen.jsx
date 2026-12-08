@@ -293,7 +293,7 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
             </label>
             {mode === 'login' && (portal === 'doctor' || portal === 'admin') && (
               <div className="forgot-link-row">
-                <button type="button" className="text-action-button" onClick={openForgotPassword}>
+                <button type="button" className="portal-secondary-button" onClick={openForgotPassword}>
                   Forgot password? Notify admin
                 </button>
               </div>
@@ -317,33 +317,31 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
         )}
 
         <div className="auth-footer-links">
-          <p className="auth-switch">
-            {mode === 'login' ? 'New patient?' : 'Already registered?'}
-            {' '}
+          <div className="auth-switch-row">
+            <span>{mode === 'login' ? 'New patient?' : 'Already registered?'}</span>
             <button
               type="button"
+              className="portal-secondary-button"
               onClick={() => {
                 setError('')
                 setRecoverySuccess('')
                 setMode(mode === 'login' ? 'register' : 'login')
               }}
             >
-              {mode === 'login' ? 'Create an account' : 'Sign in'}
+              {mode === 'login' ? 'Create an account' : 'Back to sign in'}
             </button>
-          </p>
+          </div>
           {portal !== 'doctor' && (
-            <p className="auth-switch">
-              Are you a doctor?{' '}
-              <a
-                href="/doctor/login"
-                onClick={(event) => {
-                  event.preventDefault()
-                  selectPortal('doctor')
-                }}
+            <div className="auth-switch-row">
+              <span>Medical practitioner?</span>
+              <button
+                type="button"
+                className="portal-secondary-button"
+                onClick={() => selectPortal('doctor')}
               >
                 Doctor Login
-              </a>
-            </p>
+              </button>
+            </div>
           )}
         </div>
       </section>

@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react'
+import { flushOfflineQueue, getOfflineQueueCount, subscribeOfflineQueue } from '../api.js'
+
 function Icon({ name }) {
   const paths = {
     grid: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /></>,
@@ -26,21 +29,25 @@ function Icon({ name }) {
 function getNavigationForRole(role) {
   if (role === 'PATIENT') {
     return {
+      sectionLabel: 'PATIENT CARE',
+      settingsLabel: 'Preferences',
       homePath: '/appointments',
       settingsPath: '/appointments/settings',
       items: [
-        { label: 'Dashboard', icon: 'grid', path: '/appointments', matchPaths: ['/appointments', '/dashboard'] },
-        { label: 'Appointments', icon: 'calendar', path: '/appointments/history', matchPaths: ['/appointments/history'] },
+        { label: 'Overview & booking', icon: 'grid', path: '/appointments', matchPaths: ['/appointments', '/dashboard'] },
+        { label: 'Visit history', icon: 'calendar', path: '/appointments/history', matchPaths: ['/appointments/history'] },
       ],
     }
   }
 
   if (role === 'ADMIN') {
     return {
+      sectionLabel: 'OPERATIONS',
+      settingsLabel: 'Admin Settings',
       homePath: '/admin/dashboard',
       settingsPath: '/admin/settings',
       items: [
-        { label: 'Dashboard', icon: 'grid', path: '/admin/dashboard', matchPaths: ['/admin/dashboard'] },
+        { label: 'Overview', icon: 'grid', path: '/admin/dashboard', matchPaths: ['/admin/dashboard'] },
         { label: 'Live queue', icon: 'calendar', path: '/admin/queue', matchPaths: ['/admin/queue'] },
         { label: 'Team & schedules', icon: 'people', path: '/admin/team', matchPaths: ['/admin/team'] },
       ],
@@ -49,6 +56,8 @@ function getNavigationForRole(role) {
 
   if (role === 'DOCTOR') {
     return {
+      sectionLabel: 'CLINICAL WORKSPACE',
+      settingsLabel: 'Doctor Settings',
       homePath: '/doctor/dashboard',
       settingsPath: '/doctor/settings',
       items: [
@@ -59,6 +68,8 @@ function getNavigationForRole(role) {
   }
 
   return {
+    sectionLabel: 'CLINIC DESK',
+    settingsLabel: 'Settings',
     homePath: '/appointments',
     settingsPath: '/settings',
     items: [
@@ -69,6 +80,48 @@ function getNavigationForRole(role) {
 }
 
 function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
+  const [queuedCount, setQueuedCount] = useState(() => getOfflineQueueCount())
+  const [syncNotice, setSyncNotice] = useState('')
+  const [syncing, setSyncing] = useState(false)
+
+  useEffect(() => {
+    const unsubscribeQueue = subscribeOfflineQueue(setQueuedCount)
+    const onOnline = () => {
+      setIsOnline(true)
+    }
+    const onOffline = () => {
+      setIsOnline(false)
+      setSyncNotice('')
+    }
+    const onSynced = (event) => {
+      const synced = event?.detail?.synced ?? 0
+      if (synced > 0) {
+        setSyncNotice(`Synced ${synced} offline action${synced === 1 ? '' : 's'} with clinic server.`)
+      }
+    }
+
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('carepoint:synced', onSynced)
+
+    return () => {
+      unsubscribeQueue()
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('carepoint:synced', onSynced)
+    }
+  }, [])
+
+  async function manualSync() {
+    setSyncing(true)
+    try {
+      await flushOfflineQueue()
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   const fullName = `${user.firstName} ${user.lastName}`
   const initials = `${user.firstName[0]}${user.lastName[0]}`.toUpperCase()
   const roleLabel = {
@@ -77,14 +130,14 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
     STAFF: 'Clinic staff',
     ADMIN: 'Clinic administrator',
   }[user.role]
-  const { homePath, settingsPath, items } = getNavigationForRole(user.role)
+  const { sectionLabel, settingsLabel, homePath, settingsPath, items } = getNavigationForRole(user.role)
   const settingsActive = currentPath === settingsPath
   const navigation = items.map((item, index) => ({
     ...item,
     active: item.matchPaths.includes(currentPath) || (!settingsActive && !items.some((entry) => entry.matchPaths.includes(currentPath)) && index === 0),
   }))
   const activeNavLabel = settingsActive
-    ? 'Settings'
+    ? settingsLabel
     : (navigation.find((item) => item.active)?.label ?? 'Dashboard')
 
   function navigateTo(event, path) {
@@ -108,7 +161,7 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
           <span>carepoint<span className="brand-period">.</span></span>
         </a>
 
-        <div className="sidebar-label">WORKSPACE</div>
+        <div className="sidebar-label">{sectionLabel}</div>
         <nav className="primary-nav" aria-label="Main navigation">
           {navigation.map((item) => (
             <a
@@ -126,15 +179,16 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
         </nav>
 
         <div className="sidebar-bottom">
+          <div className="sidebar-label sidebar-config-label">CONFIGURATION</div>
           <a
             className={`nav-link${settingsActive ? ' active' : ''}`}
             href={settingsPath}
-            aria-label="Settings"
+            aria-label={settingsLabel}
             aria-current={settingsActive ? 'page' : undefined}
             onClick={(event) => navigateTo(event, settingsPath)}
           >
             <Icon name="settings" />
-            <span>Settings</span>
+            <span>{settingsLabel}</span>
           </a>
           <div className="sidebar-profile">
             <div className="profile-avatar">{initials}</div>
@@ -148,8 +202,15 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb"><span>Workspace</span><Icon name="chevron" /><strong>{activeNavLabel}</strong></div>
+          <div className="breadcrumb">
+            <span>{sectionLabel}</span>
+            <Icon name="chevron" />
+            <strong>{activeNavLabel}</strong>
+          </div>
           <div className="topbar-actions">
+            {!isOnline && (
+              <span className="status-badge status-pending" role="status">Offline cache active</span>
+            )}
             <div className="topbar-user">
               <div className="profile-avatar">{initials}</div>
               <span>{fullName}</span>
@@ -157,6 +218,29 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
             <button type="button" className="topbar-signout" onClick={onLogout}>Sign out</button>
           </div>
         </header>
+        {(!isOnline || queuedCount > 0 || syncNotice) && (
+          <div className={`offline-sync-banner${!isOnline ? ' is-offline' : ''}`} role="status">
+            <span>
+              {!isOnline
+                ? `Network offline — viewing cached clinic data.${queuedCount > 0 ? ` ${queuedCount} pending action${queuedCount === 1 ? '' : 's'} queued for automatic sync.` : ''}`
+                : queuedCount > 0
+                  ? `${queuedCount} offline action${queuedCount === 1 ? '' : 's'} ready to sync.`
+                  : syncNotice}
+            </span>
+            <div className="offline-sync-actions">
+              {isOnline && queuedCount > 0 && (
+                <button type="button" className="portal-primary-button" disabled={syncing} onClick={manualSync}>
+                  {syncing ? 'Syncing…' : 'Sync now'}
+                </button>
+              )}
+              {syncNotice && isOnline && queuedCount === 0 && (
+                <button type="button" className="portal-secondary-button" onClick={() => setSyncNotice('')}>
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <div className="page-content">{children}</div>
       </main>
     </div>

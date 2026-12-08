@@ -90,6 +90,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [showAddDependant, setShowAddDependant] = useState(false)
   const [depForm, setDepForm] = useState({ fullName: '', relationship: 'Son', gender: 'Male', age: '' })
   const [depBusy, setDepBusy] = useState(false)
+  const [paymentsByAppointmentId, setPaymentsByAppointmentId] = useState({})
+  const [paymentBusyId, setPaymentBusyId] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [now, setNow] = useState(() => Date.now())
@@ -102,6 +104,17 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     setTimeZone(data.timeZone)
     lastAppointmentsRefreshRef.current = Date.now()
   }, [])
+
+  useEffect(() => {
+    const onSynced = () => {
+      void refreshAppointments()
+      api('/api/dependants')
+        .then((data) => setDependants(data.dependants ?? []))
+        .catch(() => undefined)
+    }
+    window.addEventListener('carepoint:synced', onSynced)
+    return () => window.removeEventListener('carepoint:synced', onSynced)
+  }, [refreshAppointments])
 
   const resetPendingSlotState = useCallback(() => {
     setSelectedSlot(null)
@@ -325,9 +338,13 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       }
       const data = await api('/api/dependants', {
         method: 'POST',
+        queueIfOffline: true,
+        offlineLabel: `Save family member (${payload.fullName})`,
         body: JSON.stringify(payload),
       })
-      if (data.dependant) {
+      if (data.queuedOffline) {
+        setNotice(`Offline mode: Saved "${payload.fullName}" locally — it will sync automatically when network returns.`)
+      } else if (data.dependant) {
         setDependants((current) => [...current, data.dependant])
         setSelectedDependantId(data.dependant.id)
         setNotice(`Added family member ${data.dependant.fullName} (${data.dependant.relationship}).`)
@@ -356,8 +373,21 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       const endpoint = isRescheduling
         ? `/api/appointments/${rescheduleTarget.id}/reschedule`
         : '/api/appointments'
+      const idempotencyKey = `webpay_${appointment.id}_${Date.now()}`
+      setPaymentsByAppointmentId((current) => ({
+        ...current,
+        [appointment.id]: {
+          ...(current[appointment.id] || {}),
+          status: 'PENDING',
+          optimistic: true,
+          idempotencyKey,
+        },
+      }))
+
       const result = await api(endpoint, {
         method: 'POST',
+        queueIfOffline: true,
+        offlineLabel: isRescheduling ? 'Reschedule OP visit' : `Book OP slot (${selectedSlot.doctorName})`,
         body: JSON.stringify({
           specialtyId: bookingSpecialtyId,
           doctorId: selectedSlot.doctorId,
@@ -366,6 +396,10 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           ...(!isRescheduling && selectedDependantId ? { dependantId: selectedDependantId } : {}),
         }),
       })
+      if (result.queuedOffline) {
+        setNotice('Connection dropped — your OP booking is queued locally and will submit automatically once online.')
+        return
+      }
       const confirmedAppointment = result.appointment
       const tokenLabel = confirmedAppointment?.tokenNumber ? ` Token #${confirmedAppointment.tokenNumber}.` : ''
       const forWhom = selectedDependant ? ` Patient: ${selectedDependant.fullName} (${selectedDependant.relationship}).` : ''
@@ -410,6 +444,92 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       setError(requestError.message)
     } finally {
       setCancellingId('')
+    }
+  }
+
+  async function initiatePayment(appointment, retry = false) {
+    setPaymentBusyId(appointment.id)
+    setError('')
+    setNotice('')
+    const previous = paymentsByAppointmentId[appointment.id]
+    const idempotencyKey = (!retry && previous?.idempotencyKey)
+      ? previous.idempotencyKey
+      : `oppay_${appointment.id}_${retry ? Date.now() : 'v1'}`
+
+    // Optimistic UI pending state before network round-trip completes
+    setPaymentsByAppointmentId((current) => ({
+      ...current,
+      [appointment.id]: {
+        ...(current[appointment.id] || {}),
+        status: 'PENDING',
+        idempotencyKey,
+        optimistic: true,
+      },
+    }))
+
+    try {
+      const data = await api('/api/payments/initiate', {
+        method: 'POST',
+        queueIfOffline: true,
+        offlineLabel: `Initiate UPI payment (Token #${appointment.tokenNumber})`,
+        body: JSON.stringify({ appointmentId: appointment.id, idempotencyKey }),
+      })
+
+      if (data.queuedOffline) {
+        setNotice(`Offline mode: Payment request for Token #${appointment.tokenNumber} queued locally. Your OP slot remains safe.`)
+        return
+      }
+
+      if (data.payment) {
+        setPaymentsByAppointmentId((current) => ({
+          ...current,
+          [appointment.id]: data.payment,
+        }))
+        setNotice(`UPI payment link ready for Token #${appointment.tokenNumber}. Complete UPI payment and click Verify Status.`)
+      }
+    } catch (requestError) {
+      setPaymentsByAppointmentId((current) => ({
+        ...current,
+        [appointment.id]: {
+          ...(current[appointment.id] || {}),
+          status: 'FAILED',
+          failureReason: requestError.message,
+          idempotencyKey,
+        },
+      }))
+      setError(`${requestError.message} Your OP slot is still reserved — you can safely retry.`)
+    } finally {
+      setPaymentBusyId('')
+    }
+  }
+
+  async function verifyPaymentStatus(appointment, paymentRecord) {
+    if (!paymentRecord?.id) return
+    setPaymentBusyId(appointment.id)
+    setError('')
+    setNotice('')
+    try {
+      const data = await api(`/api/payments/${paymentRecord.id}/reconcile`, {
+        method: 'POST',
+      })
+      if (data.payment) {
+        setPaymentsByAppointmentId((current) => ({
+          ...current,
+          [appointment.id]: data.payment,
+        }))
+      }
+      if (data.status === 'CAPTURED') {
+        setNotice(`Payment verified for Token #${appointment.tokenNumber}! Your OP booking is CONFIRMED.`)
+        await refreshAppointments()
+      } else if (data.status === 'FAILED') {
+        setError(data.payment?.failureReason || 'Payment failed or expired. Retry without losing your slot.')
+      } else {
+        setNotice(data.message || 'Payment still pending at UPI provider. Your OP slot remains held.')
+      }
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setPaymentBusyId('')
     }
   }
 
@@ -698,24 +818,87 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               <div className="token-progress-fill" style={{ width: `${progressPercent}%` }} />
             </div>
             {['PENDING', 'CONFIRMED'].includes(activeTokenAppointment.status) && (
-              <div className="booking-confirm-actions">
-                <button
-                  type="button"
-                  className="portal-secondary-button touch-target"
-                  disabled={cancellingId === activeTokenAppointment.id}
-                  onClick={() => startReschedule(activeTokenAppointment)}
-                >
-                  Reschedule
-                </button>
-                <button
-                  type="button"
-                  className="portal-danger-button touch-target"
-                  disabled={cancellingId === activeTokenAppointment.id}
-                  onClick={() => cancelAppointment(activeTokenAppointment)}
-                >
-                  {cancellingId === activeTokenAppointment.id ? 'Cancelling…' : 'Cancel'}
-                </button>
-              </div>
+              <>
+                {(() => {
+                  const payRecord = paymentsByAppointmentId[activeTokenAppointment.id]
+                  const isPaid = activeTokenAppointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
+                  const payBusy = paymentBusyId === activeTokenAppointment.id
+                  return (
+                    <div className="payment-inline-box">
+                      <div className="payment-inline-copy">
+                        <strong>
+                          Consultation payment{' '}
+                          <span className={`status-badge ${isPaid ? 'status-confirmed' : payRecord?.status === 'FAILED' ? 'status-cancelled' : 'status-pending'}`}>
+                            {isPaid ? 'CAPTURED' : (payRecord?.status || activeTokenAppointment.paymentStatus || 'OPTIONAL / PAY AT CLINIC')}
+                          </span>
+                        </strong>
+                        {payRecord?.paymentLinkUrl && !isPaid && (
+                          <span className="payment-link-note">
+                            UPI Reference ready —{' '}
+                            <a href={payRecord.paymentLinkUrl} target="_blank" rel="noreferrer">
+                              Open UPI / Payment Link
+                            </a>
+                          </span>
+                        )}
+                        {payRecord?.failureReason && (
+                          <small className="field-error">{payRecord.failureReason}</small>
+                        )}
+                      </div>
+                      {!isPaid && (
+                        <div className="payment-inline-actions">
+                          {payRecord?.id ? (
+                            <>
+                              <button
+                                type="button"
+                                className="portal-primary-button"
+                                disabled={payBusy}
+                                onClick={() => verifyPaymentStatus(activeTokenAppointment, payRecord)}
+                              >
+                                {payBusy ? 'Verifying…' : 'Verify Payment Status'}
+                              </button>
+                              <button
+                                type="button"
+                                className="portal-secondary-button"
+                                disabled={payBusy}
+                                onClick={() => initiatePayment(activeTokenAppointment, true)}
+                              >
+                                Retry Payment
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="portal-primary-button"
+                              disabled={payBusy}
+                              onClick={() => initiatePayment(activeTokenAppointment)}
+                            >
+                              {payBusy ? 'Preparing UPI…' : 'Pay OP Fee (UPI)'}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
+                <div className="booking-confirm-actions">
+                  <button
+                    type="button"
+                    className="portal-secondary-button touch-target"
+                    disabled={cancellingId === activeTokenAppointment.id}
+                    onClick={() => startReschedule(activeTokenAppointment)}
+                  >
+                    Reschedule
+                  </button>
+                  <button
+                    type="button"
+                    className="portal-danger-button touch-target"
+                    disabled={cancellingId === activeTokenAppointment.id}
+                    onClick={() => cancelAppointment(activeTokenAppointment)}
+                  >
+                    {cancellingId === activeTokenAppointment.id ? 'Cancelling…' : 'Cancel'}
+                  </button>
+                </div>
+              </>
             )}
           </>
         ) : (

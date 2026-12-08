@@ -1,0 +1,681 @@
+import https from 'node:https'
+import { randomUUID } from 'node:crypto'
+import {
+  AppointmentStatus,
+  PaymentStatus,
+  type PrismaClient,
+} from './generated/prisma/client.js'
+import { Router, type Request, type Response } from 'express'
+import { z } from 'zod'
+import { authenticate, requireAuthUser } from './auth.js'
+import { getMetaConfiguration, sendWhatsAppTextMessage } from './notifications/meta-whatsapp.js'
+import { enqueueBookingConfirmation } from './queue.js'
+import { paymentCircuitBreaker, withExponentialBackoff } from './resilience.js'
+import { createRateLimiters, sanitizePlainText, verifyHmacSha256Signature } from './security.js'
+import { formatClinicTime, getClinicDateKey } from './time.js'
+
+const defaultFeePaise = 50_000
+const tls13Agent = new https.Agent({ minVersion: 'TLSv1.3', keepAlive: true })
+
+export function getRazorpayConfig(environment = process.env) {
+  const keyId = environment.RAZORPAY_KEY_ID?.trim() ?? ''
+  const keySecret = environment.RAZORPAY_KEY_SECRET?.trim() ?? ''
+  const webhookSecret = environment.RAZORPAY_WEBHOOK_SECRET?.trim() || keySecret
+  const feePaiseRaw = Number(environment.CLINIC_CONSULTATION_FEE_PAISE ?? defaultFeePaise)
+  const feePaise = Number.isInteger(feePaiseRaw) && feePaiseRaw > 0 ? feePaiseRaw : defaultFeePaise
+
+  return {
+    configured: Boolean(keyId && keySecret),
+    keyId,
+    keySecret,
+    webhookSecret,
+    feePaise,
+  }
+}
+
+export function formatAmountInr(amountPaise: number) {
+  return (amountPaise / 100).toFixed(2)
+}
+
+export function buildUpiIntentLink({
+  amountPaise,
+  reference,
+  patientName,
+  tokenNumber,
+}: {
+  amountPaise: number
+  reference: string
+  patientName: string
+  tokenNumber: number
+}) {
+  const vpa = process.env.CLINIC_UPI_VPA?.trim() || 'carepointclinic@upi'
+  const payeeName = process.env.CLINIC_NAME?.trim() || 'Carepoint Clinic'
+  const params = new URLSearchParams({
+    pa: vpa,
+    pn: payeeName,
+    tr: reference.slice(0, 35),
+    am: formatAmountInr(amountPaise),
+    cu: 'INR',
+    tn: `OP Token #${tokenNumber} - ${sanitizePlainText(patientName, 40)}`,
+  })
+  return `upi://pay?${params.toString()}`
+}
+
+async function razorpayTls13Request<T>(
+  config: { keyId: string; keySecret: string },
+  method: 'GET' | 'POST',
+  path: string,
+  payload?: Record<string, unknown>,
+): Promise<T> {
+  return paymentCircuitBreaker.execute(() => withExponentialBackoff(() => new Promise<T>((resolve, reject) => {
+    const body = payload ? JSON.stringify(payload) : undefined
+    const auth = Buffer.from(`${config.keyId}:${config.keySecret}`).toString('base64')
+    const req = https.request(
+      {
+        hostname: 'api.razorpay.com',
+        port: 443,
+        path,
+        method,
+        agent: tls13Agent,
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/json',
+          ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}),
+        },
+        timeout: 10_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          const status = res.statusCode ?? 500
+          if (status >= 200 && status < 300) {
+            try {
+              resolve(JSON.parse(text) as T)
+            } catch {
+              reject(new Error('Invalid JSON response from Razorpay API.'))
+            }
+          } else {
+            reject(new Error(`Razorpay API failed with HTTP ${status}: ${text.slice(0, 240)}`))
+          }
+        })
+      },
+    )
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Razorpay TLS 1.3 request timed out.'))
+    })
+    req.on('error', reject)
+
+    if (body) req.write(body)
+    req.end()
+  }), { maxRetries: 2, baseDelayMs: 200 }))
+}
+
+export async function initiateAppointmentPayment(
+  prisma: PrismaClient,
+  {
+    appointmentId,
+    userId,
+    idempotencyKey,
+    amountPaise,
+    sendWhatsAppLink = true,
+  }: {
+    appointmentId: string
+    userId: string
+    idempotencyKey?: string
+    amountPaise?: number
+    sendWhatsAppLink?: boolean
+  },
+) {
+  const effectiveKey = sanitizePlainText(idempotencyKey || `oppay_${appointmentId}`, 120)
+
+  if (typeof prisma.payment?.findUnique === 'function') {
+    const existingByKey = await prisma.payment.findUnique({ where: { idempotencyKey: effectiveKey } })
+    if (existingByKey) {
+      return { payment: existingByKey, reused: true }
+    }
+  }
+
+  const appointment = await prisma.appointment.findUnique({
+    where: { id: appointmentId },
+    select: {
+      id: true,
+      patientId: true,
+      status: true,
+      tokenNumber: true,
+      consultationFeePaise: true,
+      paymentStatus: true,
+      patientMobile: true,
+      patient: { select: { firstName: true, lastName: true, phone: true, email: true } },
+      dependant: { select: { fullName: true } },
+      doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
+    },
+  })
+
+  if (!appointment) {
+    return { error: 'Appointment not found.' as const, statusCode: 404 as const }
+  }
+
+  if (appointment.patientId !== userId) {
+    return { error: 'You cannot initiate payment for another patient appointment.' as const, statusCode: 403 as const }
+  }
+
+  if (appointment.status === AppointmentStatus.CANCELLED || appointment.status === AppointmentStatus.NO_SHOW) {
+    return { error: 'Payment cannot be initiated for cancelled appointments.' as const, statusCode: 400 as const }
+  }
+
+  if (typeof prisma.payment?.findFirst === 'function') {
+    const activePayment = await prisma.payment.findFirst({
+      where: {
+        appointmentId,
+        status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PENDING] },
+      },
+      orderBy: { createdAt: 'desc' },
+    })
+
+    if (activePayment) {
+      return { payment: activePayment, reused: true }
+    }
+  }
+
+  const config = getRazorpayConfig()
+  const chargePaise = amountPaise ?? (appointment.consultationFeePaise > 0 ? appointment.consultationFeePaise : config.feePaise)
+  const patientName = appointment.dependant?.fullName || `${appointment.patient.firstName} ${appointment.patient.lastName}`.trim()
+  const customerPhone = appointment.patientMobile || appointment.patient.phone || undefined
+  const upiIntentUrl = buildUpiIntentLink({
+    amountPaise: chargePaise,
+    reference: effectiveKey,
+    patientName,
+    tokenNumber: appointment.tokenNumber,
+  })
+
+  let provider = 'DEMO_UPI'
+  let providerOrderId = `order_demo_${randomUUID().slice(0, 12)}`
+  let paymentLinkUrl = upiIntentUrl
+
+  if (config.configured) {
+    provider = 'RAZORPAY'
+    const razorpayResponse = await razorpayTls13Request<{
+      id: string
+      short_url?: string
+    }>(config, 'POST', '/v1/payment_links', {
+      amount: chargePaise,
+      currency: 'INR',
+      reference_id: appointmentId,
+      description: `Carepoint OP Token #${appointment.tokenNumber}`,
+      customer: {
+        name: patientName,
+        ...(customerPhone ? { contact: customerPhone } : {}),
+        ...(appointment.patient.email && !appointment.patient.email.endsWith('.local')
+          ? { email: appointment.patient.email }
+          : {}),
+      },
+      upi_link: true,
+      notes: {
+        appointmentId,
+        idempotencyKey: effectiveKey,
+      },
+    })
+    providerOrderId = razorpayResponse.id
+    paymentLinkUrl = razorpayResponse.short_url || upiIntentUrl
+  }
+
+  const payment = await prisma.$transaction(async (tx) => {
+    const created = await tx.payment.create({
+      data: {
+        appointmentId,
+        userId,
+        provider,
+        idempotencyKey: effectiveKey,
+        providerOrderId,
+        amountPaise: chargePaise,
+        currency: 'INR',
+        paymentLinkUrl,
+        upiIntentUrl,
+        status: PaymentStatus.PENDING,
+      },
+    })
+
+    await tx.appointment.update({
+      where: { id: appointmentId },
+      data: {
+        consultationFeePaise: chargePaise,
+        paymentStatus: PaymentStatus.PENDING,
+      },
+    })
+
+    return created
+  })
+
+  if (sendWhatsAppLink && customerPhone) {
+    const meta = getMetaConfiguration()
+    if (meta) {
+      await sendWhatsAppTextMessage(
+        meta,
+        customerPhone,
+        `Complete your Carepoint OP payment (INR ${formatAmountInr(chargePaise)}) for Token #${appointment.tokenNumber}:\n${paymentLinkUrl}\nYour booking confirms automatically as soon as payment succeeds.`,
+      ).catch(() => undefined)
+    }
+  }
+
+  return { payment, reused: false }
+}
+
+export async function confirmCapturedPayment(
+  prisma: PrismaClient,
+  {
+    paymentId,
+    providerOrderId,
+    providerPaymentId,
+    appointmentId,
+  }: {
+    paymentId?: string
+    providerOrderId?: string
+    providerPaymentId?: string
+    appointmentId?: string
+  },
+) {
+  if (providerPaymentId && typeof prisma.payment?.findUnique === 'function') {
+    const alreadyCaptured = await prisma.payment.findUnique({
+      where: { providerPaymentId },
+    })
+    if (alreadyCaptured?.status === PaymentStatus.CAPTURED) {
+      return { alreadyCaptured: true, payment: alreadyCaptured }
+    }
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const existing = paymentId
+      ? await tx.payment.findUnique({ where: { id: paymentId } })
+      : providerOrderId
+        ? await tx.payment.findUnique({ where: { providerOrderId } })
+        : appointmentId
+          ? await tx.payment.findFirst({ where: { appointmentId }, orderBy: { createdAt: 'desc' } })
+          : null
+
+    if (!existing) {
+      return null
+    }
+
+    if (existing.status === PaymentStatus.CAPTURED) {
+      return { alreadyCaptured: true, payment: existing }
+    }
+
+    const updatedPayment = await tx.payment.update({
+      where: { id: existing.id },
+      data: {
+        status: PaymentStatus.CAPTURED,
+        ...(providerPaymentId ? { providerPaymentId } : {}),
+        lastReconciledAt: new Date(),
+        failureReason: null,
+      },
+    })
+
+    const existingAppointment = await tx.appointment.findUnique({
+      where: { id: existing.appointmentId },
+      select: { id: true, status: true },
+    })
+
+    if (!existingAppointment) {
+      return { alreadyCaptured: false, payment: updatedPayment, appointment: null }
+    }
+
+    const promotedAppointment = await tx.appointment.update({
+      where: { id: existing.appointmentId },
+      data: {
+        paymentStatus: PaymentStatus.CAPTURED,
+        ...(existingAppointment.status === AppointmentStatus.PENDING
+          ? { status: AppointmentStatus.CONFIRMED }
+          : {}),
+      },
+      include: {
+        patient: { select: { firstName: true, phone: true, whatsappConsent: true } },
+        doctor: { include: { user: { select: { firstName: true, lastName: true } } } },
+        specialty: { select: { name: true } },
+      },
+    })
+
+    if (promotedAppointment.status === AppointmentStatus.CONFIRMED) {
+      await enqueueBookingConfirmation(tx, promotedAppointment)
+    }
+
+    return {
+      alreadyCaptured: false,
+      payment: updatedPayment,
+      appointment: promotedAppointment,
+    }
+  })
+}
+
+export async function markPaymentFailed(
+  prisma: PrismaClient,
+  {
+    paymentId,
+    providerOrderId,
+    reason,
+  }: {
+    paymentId?: string
+    providerOrderId?: string
+    reason: string
+  },
+) {
+  const existing = paymentId
+    ? await prisma.payment.findUnique({ where: { id: paymentId } })
+    : providerOrderId
+      ? await prisma.payment.findUnique({ where: { providerOrderId } })
+      : null
+
+  if (!existing || existing.status === PaymentStatus.CAPTURED) {
+    return existing
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const failed = await tx.payment.update({
+      where: { id: existing.id },
+      data: {
+        status: PaymentStatus.FAILED,
+        failureReason: sanitizePlainText(reason, 280),
+        lastReconciledAt: new Date(),
+      },
+    })
+
+    // Keep appointment in PENDING state so patient never loses their chosen OP slot and can retry payment
+    await tx.appointment.update({
+      where: { id: existing.appointmentId },
+      data: {
+        paymentStatus: PaymentStatus.FAILED,
+      },
+    })
+
+    return failed
+  })
+}
+
+export async function reconcilePendingPayments(prisma: PrismaClient) {
+  if (typeof prisma.payment?.findMany !== 'function') {
+    return { checked: 0, captured: 0, failed: 0 }
+  }
+
+  const config = getRazorpayConfig()
+  if (!config.configured) {
+    return { checked: 0, captured: 0, failed: 0 }
+  }
+
+  const cutoff = new Date(Date.now() - 60_000)
+  const pendingList = await prisma.payment.findMany({
+    where: {
+      status: PaymentStatus.PENDING,
+      provider: 'RAZORPAY',
+      providerOrderId: { not: null },
+      createdAt: { lt: cutoff },
+    },
+    take: 20,
+    orderBy: { createdAt: 'asc' },
+  })
+
+  let captured = 0
+  let failed = 0
+
+  for (const payment of pendingList) {
+    if (!payment.providerOrderId) continue
+    try {
+      const gatewayState = await razorpayTls13Request<{
+        status?: string
+        payments?: Array<{ payment_id?: string; status?: string }>
+      }>(config, 'GET', `/v1/payment_links/${payment.providerOrderId}`)
+
+      if (gatewayState.status === 'paid') {
+        const providerPaymentId = gatewayState.payments?.[0]?.payment_id || `pay_${payment.providerOrderId}`
+        const result = await confirmCapturedPayment(prisma, {
+          paymentId: payment.id,
+          providerPaymentId,
+        })
+        if (result && !result.alreadyCaptured) {
+          captured += 1
+          await sendPaymentConfirmedWhatsApp(result.appointment)
+        }
+      } else if (gatewayState.status === 'cancelled' || gatewayState.status === 'expired') {
+        await markPaymentFailed(prisma, {
+          paymentId: payment.id,
+          reason: `Payment link ${gatewayState.status} before capture. You can retry without losing your slot.`,
+        })
+        failed += 1
+      } else {
+        await prisma.payment.update({
+          where: { id: payment.id },
+          data: { lastReconciledAt: new Date() },
+        })
+      }
+    } catch {
+      // Circuit breaker or transient network issue: leave PENDING for next scheduled pass
+    }
+  }
+
+  return { checked: pendingList.length, captured, failed }
+}
+
+async function sendPaymentConfirmedWhatsApp(
+  appointment: {
+    tokenNumber: number
+    startTime: Date
+    appointmentDate: Date
+    patientMobile?: string | null
+    patient: { firstName: string; phone: string | null }
+    doctor: { user: { firstName: string; lastName: string } }
+    specialty: { name: string }
+  } | null | undefined,
+) {
+  if (!appointment) return
+  const recipient = appointment.patientMobile || appointment.patient.phone
+  const meta = getMetaConfiguration()
+  if (!recipient || !meta) return
+
+  const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
+  const dateStr = getClinicDateKey(appointment.appointmentDate, 'UTC')
+  const timeStr = formatClinicTime(appointment.startTime, timeZone)
+  await sendWhatsAppTextMessage(
+    meta,
+    recipient,
+    `Payment received! Your Carepoint OP appointment with Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name}) on ${dateStr} at ${timeStr} is now CONFIRMED.\nOP Token Number: #${appointment.tokenNumber}`,
+  ).catch(() => undefined)
+}
+
+export function createPaymentRouter(prisma: PrismaClient) {
+  const router = Router()
+  const { paymentLimiter } = createRateLimiters()
+
+  router.get('/appointment/:appointmentId', authenticate, async (request: Request, response: Response) => {
+    const authUser = requireAuthUser(request)
+
+    const parsedId = z.string().uuid().safeParse(request.params.appointmentId)
+    if (!parsedId.success) {
+      response.status(400).json({ error: 'Invalid appointment id.' })
+      return
+    }
+
+    const payments = typeof prisma.payment?.findMany === 'function'
+      ? await prisma.payment.findMany({
+        where: { appointmentId: parsedId.data, userId: authUser.id },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+      })
+      : []
+
+    response.json({ payments })
+  })
+
+  router.post('/initiate', authenticate, paymentLimiter, async (request: Request, response: Response) => {
+    const authUser = requireAuthUser(request)
+
+    const parsed = z.object({
+      appointmentId: z.string().uuid(),
+      idempotencyKey: z.string().trim().min(4).max(120).optional(),
+    }).safeParse(request.body)
+
+    if (!parsed.success) {
+      response.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid payment request.' })
+      return
+    }
+
+    const result = await initiateAppointmentPayment(prisma, {
+      appointmentId: parsed.data.appointmentId,
+      userId: authUser.id,
+      idempotencyKey: parsed.data.idempotencyKey,
+    })
+
+    if ('error' in result) {
+      response.status(result.statusCode ?? 400).json({ error: result.error })
+      return
+    }
+
+    response.status(result.reused ? 200 : 201).json({
+      payment: result.payment,
+      reused: result.reused,
+    })
+  })
+
+  router.post('/:id/reconcile', authenticate, paymentLimiter, async (request: Request, response: Response) => {
+    const authUser = requireAuthUser(request)
+
+    const parsedId = z.string().uuid().safeParse(request.params.id)
+    if (!parsedId.success) {
+      response.status(400).json({ error: 'Invalid payment id.' })
+      return
+    }
+
+    const payment = await prisma.payment.findUnique({ where: { id: parsedId.data } })
+    if (!payment || payment.userId !== authUser.id) {
+      response.status(404).json({ error: 'Payment record not found.' })
+      return
+    }
+
+    if (payment.status === PaymentStatus.CAPTURED) {
+      response.json({ status: 'CAPTURED', payment, verifiedServerSide: true })
+      return
+    }
+
+    const config = getRazorpayConfig()
+    if (!config.configured || payment.provider !== 'RAZORPAY' || !payment.providerOrderId) {
+      // Never trust client claim alone; require configured server gateway to verify external capture
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: { lastReconciledAt: new Date() },
+      })
+      response.json({
+        status: payment.status,
+        payment,
+        verifiedServerSide: false,
+        message: 'Waiting for gateway webhook confirmation. Your OP slot remains held.',
+      })
+      return
+    }
+
+    try {
+      const gatewayState = await razorpayTls13Request<{
+        status?: string
+        payments?: Array<{ payment_id?: string }>
+      }>(config, 'GET', `/v1/payment_links/${payment.providerOrderId}`)
+
+      if (gatewayState.status === 'paid') {
+        const providerPaymentId = gatewayState.payments?.[0]?.payment_id || `pay_${payment.providerOrderId}`
+        const confirmed = await confirmCapturedPayment(prisma, {
+          paymentId: payment.id,
+          providerPaymentId,
+        })
+        await sendPaymentConfirmedWhatsApp(confirmed?.appointment)
+        response.json({
+          status: 'CAPTURED',
+          payment: confirmed?.payment ?? payment,
+          verifiedServerSide: true,
+        })
+        return
+      }
+
+      if (gatewayState.status === 'cancelled' || gatewayState.status === 'expired') {
+        const failed = await markPaymentFailed(prisma, {
+          paymentId: payment.id,
+          reason: `Payment ${gatewayState.status}. Retry without losing your slot.`,
+        })
+        response.json({
+          status: 'FAILED',
+          payment: failed,
+          verifiedServerSide: true,
+        })
+        return
+      }
+
+      response.json({
+        status: 'PENDING',
+        payment,
+        verifiedServerSide: true,
+        message: 'Payment is still pending with UPI provider. Your OP slot remains safely held.',
+      })
+    } catch {
+      response.status(503).json({
+        error: 'Payment gateway is temporarily unreachable; your slot is safe and server reconciliation will retry automatically.',
+      })
+    }
+  })
+
+  return router
+}
+
+export function createPaymentWebhookRouter(prisma: PrismaClient) {
+  const router = Router()
+
+  router.post('/', async (request: Request & { rawBody?: Buffer }, response: Response) => {
+    const config = getRazorpayConfig()
+    const signature = request.get('x-razorpay-signature')
+    const rawBody = request.rawBody ?? Buffer.from(JSON.stringify(request.body ?? {}))
+
+    if (config.webhookSecret) {
+      if (!verifyHmacSha256Signature(rawBody, config.webhookSecret, signature)) {
+        response.status(401).json({ error: 'Invalid payment webhook signature.' })
+        return
+      }
+    }
+
+    const body = (request.body ?? {}) as {
+      event?: string
+      payload?: {
+        payment?: { entity?: { id?: string; order_id?: string; error_description?: string; notes?: { appointmentId?: string } } }
+        payment_link?: { entity?: { id?: string; reference_id?: string } }
+      }
+    }
+
+    const eventName = body.event ?? ''
+    const paymentEntity = body.payload?.payment?.entity
+    const linkEntity = body.payload?.payment_link?.entity
+    const providerOrderId = linkEntity?.id || paymentEntity?.order_id
+    const providerPaymentId = paymentEntity?.id
+    const appointmentId = linkEntity?.reference_id || paymentEntity?.notes?.appointmentId
+
+    if (eventName === 'payment.captured' || eventName === 'payment_link.paid' || eventName === 'order.paid') {
+      const confirmed = await confirmCapturedPayment(prisma, {
+        providerOrderId,
+        providerPaymentId,
+        appointmentId,
+      })
+      if (confirmed && !confirmed.alreadyCaptured) {
+        await sendPaymentConfirmedWhatsApp(confirmed.appointment)
+      }
+      response.json({ status: confirmed?.alreadyCaptured ? 'idempotent_duplicate' : 'confirmed' })
+      return
+    }
+
+    if (eventName === 'payment.failed') {
+      await markPaymentFailed(prisma, {
+        providerOrderId,
+        reason: paymentEntity?.error_description || 'UPI payment declined or timed out.',
+      })
+      response.json({ status: 'recorded_failure' })
+      return
+    }
+
+    response.json({ status: 'ignored' })
+  })
+
+  return router
+}

@@ -1,6 +1,6 @@
 import cookieParser from 'cookie-parser'
 import compression from 'compression'
-import express, { type ErrorRequestHandler } from 'express'
+import express, { type ErrorRequestHandler, type Request } from 'express'
 import helmet from 'helmet'
 import { resolve } from 'node:path'
 import { Prisma, type PrismaClient } from './generated/prisma/client.js'
@@ -8,14 +8,22 @@ import { createAdminRouter } from './admin-routes.js'
 import { createAppointmentRouter } from './appointment-routes.js'
 import { createAuthRouter } from './auth.js'
 import { prisma } from './db.js'
+import { createPaymentRouter, createPaymentWebhookRouter } from './payments.js'
+import { getResilienceStatus } from './resilience.js'
+import { createRateLimiters, requireMetaWebhookSignature } from './security.js'
 import { createWebhookRouter } from './webhooks.js'
 
 export function createApp(database: PrismaClient = prisma) {
   const app = express()
+  const { apiLimiter, webhookLimiter } = createRateLimiters()
+  const captureRawBody = (request: Request & { rawBody?: Buffer }, _response: unknown, buffer: Buffer) => {
+    request.rawBody = buffer
+  }
 
   app.disable('x-powered-by')
   app.use(helmet())
   app.use(compression())
+  app.use('/api/webhooks', webhookLimiter, express.json({ limit: '100kb', type: 'application/json', verify: captureRawBody }))
   app.use(express.json({ limit: '20kb', type: 'application/json' }))
   app.use(cookieParser())
   app.use('/api', (_request, response, next) => {
@@ -25,13 +33,15 @@ export function createApp(database: PrismaClient = prisma) {
 
   app.get('/api/healthz', async (_request, response) => {
     await database.$queryRaw`SELECT 1`
-    response.json({ status: 'ok' })
+    response.json({ status: 'ok', resilience: getResilienceStatus() })
   })
 
-  app.use('/api/webhooks', express.json({ limit: '100kb', type: 'application/json' }), createWebhookRouter(database))
+  app.use('/api/webhooks/razorpay', createPaymentWebhookRouter(database))
+  app.use('/api/webhooks', requireMetaWebhookSignature, createWebhookRouter(database))
   app.use('/api/auth', createAuthRouter(database))
-  app.use('/api/admin', createAdminRouter(database))
-  app.use('/api', createAppointmentRouter(database))
+  app.use('/api/admin', apiLimiter, createAdminRouter(database))
+  app.use('/api/payments', apiLimiter, createPaymentRouter(database))
+  app.use('/api', apiLimiter, createAppointmentRouter(database))
   app.use('/api', (_request, response) => {
     response.status(404).json({ error: 'API route not found.' })
   })

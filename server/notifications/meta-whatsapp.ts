@@ -1,5 +1,6 @@
 import { NotificationType } from '../generated/prisma/client.js'
 import { z } from 'zod'
+import { metaCircuitBreaker, withExponentialBackoff } from '../resilience.js'
 
 export type WhatsAppPayload = {
   to: string
@@ -74,6 +75,7 @@ export function getMetaConfiguration(environment = process.env): MetaConfigurati
       [NotificationType.BOOKING_CONFIRMATION]: values[3],
       [NotificationType.QUEUE_READY]: values[4],
       [NotificationType.DELAY_ALERT]: values[5],
+      [NotificationType.APPOINTMENT_REMINDER]: environment.META_TEMPLATE_REMINDER?.trim() || values[3],
     },
   }
 }
@@ -105,6 +107,8 @@ export function formatWhatsAppNotificationFallbackText(type: NotificationType, p
       return `Hi ${payload.firstName}, your Carepoint OP Token #${payload.tokenNumber} with ${payload.doctorName} is ready next.`
     case NotificationType.DELAY_ALERT:
       return `Hi ${payload.firstName}, your Carepoint OP Token #${payload.tokenNumber} with ${payload.doctorName} has an estimated wait of ${payload.estimatedWaitMinutes ?? 0} min.`
+    case NotificationType.APPOINTMENT_REMINDER:
+      return `Reminder: Hi ${payload.firstName}, your Carepoint OP visit with ${payload.doctorName} (${payload.specialty}) is scheduled in about 2 hours at ${format12HourWhatsAppTime(payload.appointmentTime)}. OP Token: #${payload.tokenNumber}.`
   }
 }
 
@@ -125,6 +129,13 @@ export function templateParameters(type: NotificationType, payload: WhatsAppPayl
         String(payload.tokenNumber),
         String(payload.estimatedWaitMinutes ?? 0),
       ]
+    case NotificationType.APPOINTMENT_REMINDER:
+      return [
+        payload.firstName,
+        payload.appointmentDate,
+        payload.appointmentTime,
+        String(payload.tokenNumber),
+      ]
   }
 }
 
@@ -133,26 +144,28 @@ async function postWhatsAppMessage(
   payload: Record<string, unknown>,
   errorLabel: string,
 ) {
-  const response = await fetch(
-    `https://graph.facebook.com/${configuration.graphApiVersion}/${configuration.phoneNumberId}/messages`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${configuration.accessToken}`,
-        'Content-Type': 'application/json',
+  await metaCircuitBreaker.execute(() => withExponentialBackoff(async () => {
+    const response = await fetch(
+      `https://graph.facebook.com/${configuration.graphApiVersion}/${configuration.phoneNumberId}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${configuration.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          ...payload,
+        }),
       },
-      signal: AbortSignal.timeout(10_000),
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        ...payload,
-      }),
-    },
-  )
+    )
 
-  if (!response.ok) {
-    const errorBody = typeof response.text === 'function' ? await response.text().catch(() => '') : ''
-    throw new Error(`${errorLabel} with HTTP ${response.status}${errorBody ? `: ${errorBody.slice(0, 300)}` : '.'}`)
-  }
+    if (!response.ok) {
+      const errorBody = typeof response.text === 'function' ? await response.text().catch(() => '') : ''
+      throw new Error(`${errorLabel} with HTTP ${response.status}${errorBody ? `: ${errorBody.slice(0, 300)}` : '.'}`)
+    }
+  }, { maxRetries: 2, baseDelayMs: 200 }))
 }
 
 export async function sendWhatsAppTemplate(

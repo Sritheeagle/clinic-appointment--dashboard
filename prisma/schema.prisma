@@ -28,6 +28,15 @@ enum NotificationType {
   BOOKING_CONFIRMATION
   QUEUE_READY
   DELAY_ALERT
+  APPOINTMENT_REMINDER
+}
+
+enum PaymentStatus {
+  CREATED
+  PENDING
+  CAPTURED
+  FAILED
+  EXPIRED
 }
 
 enum NotificationStatus {
@@ -57,6 +66,7 @@ model User {
   doctorProfile         DoctorProfile?
   appointments          Appointment[]          @relation("PatientAppointments")
   dependants            Dependant[]
+  payments              Payment[]
   medicalHistory        MedicalHistory[]
   passwordResetRequests PasswordResetRequest[]
   helpDeskTickets       HelpDeskTicket[]
@@ -145,6 +155,9 @@ model Appointment {
   vitals             String?           @db.Text
   estimatedStartTime DateTime?         @map("estimated_start_time") @db.Timestamptz(3)
   delayNotifiedAt    DateTime?         @map("delay_notified_at") @db.Timestamptz(3)
+  reminderSentAt     DateTime?         @map("reminder_sent_at") @db.Timestamptz(3)
+  consultationFeePaise Int             @default(0) @map("consultation_fee_paise")
+  paymentStatus      PaymentStatus?    @map("payment_status")
   createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt          DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -153,6 +166,7 @@ model Appointment {
   doctor        DoctorProfile        @relation(fields: [doctorId], references: [id], onDelete: Restrict)
   specialty     Specialty            @relation(fields: [specialtyId], references: [id], onDelete: Restrict)
   notifications NotificationOutbox[]
+  payments      Payment[]
   medicalHistory MedicalHistory?
 
   @@unique([doctorId, appointmentDate, tokenNumber])
@@ -265,4 +279,30 @@ model PasswordResetRequest {
   @@index([status, createdAt])
   @@index([userId, status])
   @@map("clinic_password_reset_requests")
+}
+
+model Payment {
+  id                String        @id @default(uuid()) @db.Uuid
+  appointmentId     String        @map("appointment_id") @db.Uuid
+  userId            String        @map("user_id") @db.Uuid
+  provider          String        @default("RAZORPAY") @db.VarChar(30)
+  idempotencyKey    String        @unique @map("idempotency_key") @db.VarChar(128)
+  providerOrderId   String?       @unique @map("provider_order_id") @db.VarChar(128)
+  providerPaymentId String?       @unique @map("provider_payment_id") @db.VarChar(128)
+  amountPaise       Int           @map("amount_paise")
+  currency          String        @default("INR") @db.VarChar(8)
+  paymentLinkUrl    String?       @map("payment_link_url") @db.VarChar(500)
+  upiIntentUrl      String?       @map("upi_intent_url") @db.VarChar(500)
+  status            PaymentStatus @default(PENDING)
+  failureReason     String?       @map("failure_reason") @db.VarChar(300)
+  lastReconciledAt  DateTime?     @map("last_reconciled_at") @db.Timestamptz(3)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([appointmentId, status])
+  @@map("clinic_payments")
 }

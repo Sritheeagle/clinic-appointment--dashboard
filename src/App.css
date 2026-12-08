@@ -3086,3 +3086,409 @@ button {
   border: 1px solid #d1e9ff;
   font-size: 12px;
 }
+
+/* ==========================================================================
+   Clinical Utility & Enterprise Polish — Strict 8px Spatial Grid Design System
+   ========================================================================== */
+:root {
+  --space-1: 8px;
+  --space-2: 16px;
+  --space-3: 24px;
+  --space-4: 32px;
+  --surface-canvas: #f3f6f4;
+  --surface-card: #ffffff;
+  --surface-subtle: #f7faf8;
+  --border-hairline: #dce4df;
+  --border-strong: #c2d0c7;
+  --text-primary: #14261d;
+  --text-secondary: #3f5549;
+  --text-muted: #556b5e;
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-pill: 999px;
+}
+
+.app-shell {
+  background: var(--surface-canvas);
+  color: var(--text-primary);
+}
+
+.sidebar {
+  padding: var(--space-3) var(--space-2) var(--space-2);
+  border-right: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+}
+
+.sidebar-label {
+  margin: var(--space-3) var(--space-1) var(--space-1);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.sidebar-config-label {
+  margin-top: var(--space-2);
+}
+
+.primary-nav {
+  gap: 4px;
+}
+
+.nav-link {
+  min-height: 40px;
+  padding: 0 var(--space-2);
+  gap: var(--space-1);
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sidebar-bottom > .nav-link {
+  margin-bottom: var(--space-2);
+}
+
+.sidebar-profile {
+  padding: var(--space-2) var(--space-1) 0;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.topbar {
+  height: 64px;
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+}
+
+.page-content {
+  padding: var(--space-3);
+  max-width: 1280px;
+}
+
+.portal-page {
+  gap: var(--space-2);
+  color: var(--text-primary);
+}
+
+.portal-heading {
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-card);
+  background: var(--surface-card);
+}
+
+.portal-heading .eyebrow {
+  margin: 0 0 4px;
+  color: #166534;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.portal-heading h1 {
+  color: var(--text-primary);
+  font-size: clamp(22px, 2.4vw, 28px);
+  line-height: 1.25;
+}
+
+.portal-heading > div > p:last-child {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.portal-card {
+  padding: var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-card);
+  background: var(--surface-card);
+  box-shadow: 0 1px 2px rgba(16, 42, 30, 0.04);
+}
+
+.portal-section-heading {
+  margin-bottom: var(--space-2);
+  gap: var(--space-2);
+}
+
+.portal-section-heading h2 {
+  color: var(--text-primary);
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.portal-section-heading p {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.admin-metrics,
+.doctor-kpis,
+.admin-grid,
+.doctor-status-grid,
+.doctor-slot-grid {
+  gap: var(--space-2);
+}
+
+.metric-card {
+  padding: var(--space-2);
+  gap: var(--space-1);
+  background: var(--surface-card);
+}
+
+.metric-card-primary {
+  background: linear-gradient(180deg, #f3faf6 0%, #ffffff 100%);
+  border-color: #bfe2cd;
+}
+
+.metric-card span {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.metric-card strong {
+  color: var(--text-primary);
+  font-size: 28px;
+  line-height: 1.1;
+}
+
+.metric-card small {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.doctor-status-card,
+.doctor-slot-card {
+  padding: var(--space-2);
+  gap: var(--space-2);
+  border-radius: var(--radius-card);
+  border-color: var(--border-hairline);
+  background: var(--surface-subtle);
+}
+
+.patient-appointment,
+.queue-row,
+.admin-list-row {
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  border-top: 1px solid #edf1ee;
+}
+
+.portal-primary-button,
+.portal-secondary-button,
+.portal-danger-button,
+.topbar-signout {
+  min-height: 40px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  font-weight: 650;
+  transition: background 120ms ease, border-color 120ms ease, transform 80ms ease, box-shadow 120ms ease;
+}
+
+.portal-primary-button:active:not(:disabled),
+.portal-secondary-button:active:not(:disabled),
+.portal-danger-button:active:not(:disabled),
+.topbar-signout:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.portal-primary-button:focus-visible,
+.portal-secondary-button:focus-visible,
+.portal-danger-button:focus-visible,
+.topbar-signout:focus-visible {
+  outline: 3px solid #166534;
+  outline-offset: 2px;
+}
+
+.portal-secondary-button {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+.portal-secondary-button:hover:not(:disabled) {
+  border-color: #88a795;
+  background: #eaf2ed;
+}
+
+.portal-danger-button {
+  color: #991b1b;
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.portal-danger-button:hover:not(:disabled) {
+  border-color: #ef4444;
+  background: #fee2e2;
+}
+
+.portal-primary-button:disabled,
+.portal-secondary-button:disabled,
+.portal-danger-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Standardized Semantic WCAG AA Status Badges */
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.status-confirmed,
+.status-captured {
+  color: #065f46;
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.status-pending {
+  color: #92400e;
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+.status-in_queue,
+.status-in_consultation {
+  color: #075985;
+  background: #f0f9ff;
+  border-color: #7dd3fc;
+}
+
+.status-completed {
+  color: #115e59;
+  background: #f0fdfa;
+  border-color: #5eead4;
+}
+
+.status-cancelled,
+.status-no_show,
+.status-failed,
+.status-rejected {
+  color: #991b1b;
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+.status-emergency {
+  color: #7f1d1d;
+  background: #fee2e2;
+  border-color: #ef4444;
+}
+
+/* Auth footer & payment & offline bars */
+.auth-footer-links {
+  display: grid;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.auth-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.offline-sync-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.offline-sync-banner.is-offline {
+  border-bottom-color: #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.offline-sync-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.payment-inline-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+}
+
+.payment-inline-copy {
+  display: grid;
+  gap: 4px;
+}
+
+.payment-link-note {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.payment-link-note a {
+  color: #065f46;
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+.payment-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    padding: 0 var(--space-2);
+  }
+
+  .page-content {
+    padding: var(--space-2);
+  }
+
+  .portal-heading,
+  .portal-card {
+    padding: var(--space-2);
+  }
+
+  .offline-sync-banner {
+    padding: var(--space-1) var(--space-2);
+  }
+
+  .payment-inline-box {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .payment-inline-actions > button {
+    width: 100%;
+  }
+}

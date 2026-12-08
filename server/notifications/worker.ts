@@ -1,11 +1,14 @@
-import { NotificationStatus, NotificationType, Prisma } from '../generated/prisma/client.js'
+import { AppointmentStatus, NotificationStatus, NotificationType, Prisma, type PrismaClient } from '../generated/prisma/client.js'
 import { prisma } from '../db.js'
+import { reconcilePendingPayments } from '../payments.js'
+import { formatClinicTime, getClinicDateKey } from '../time.js'
 import {
   formatWhatsAppNotificationFallbackText,
   getMetaConfiguration,
   parseWhatsAppPayload,
   sendWhatsAppTemplate,
   sendWhatsAppTextMessage,
+  type MetaConfiguration,
 } from './meta-whatsapp.js'
 
 type ClaimedNotification = {
@@ -17,6 +20,116 @@ type ClaimedNotification = {
 
 const maxAttempts = 5
 const processingLeaseMs = 5 * 60_000
+const defaultWorkerConcurrency = 3
+const reminderLookaheadMs = 2 * 60 * 60_000
+const periodicScanIntervalMs = 60_000
+
+function getWorkerConcurrency() {
+  const configured = Number(process.env.NOTIFICATION_WORKER_CONCURRENCY ?? defaultWorkerConcurrency)
+  return Number.isInteger(configured) && configured >= 1 && configured <= 10
+    ? configured
+    : defaultWorkerConcurrency
+}
+
+export async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  handler: (item: T) => Promise<void>,
+) {
+  let nextIndex = 0
+  const workerCount = Math.min(concurrency, items.length)
+  if (workerCount === 0) return
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex
+        nextIndex += 1
+        await handler(items[currentIndex])
+      }
+    }),
+  )
+}
+
+export async function scanUpcomingAppointmentReminders(
+  database: PrismaClient = prisma,
+  now = new Date(),
+  timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC',
+) {
+  if (typeof database.appointment?.findMany !== 'function') {
+    return { scanned: 0, queued: 0 }
+  }
+
+  const windowEnd = new Date(now.getTime() + reminderLookaheadMs)
+  const upcoming = await database.appointment.findMany({
+    where: {
+      status: { in: [AppointmentStatus.CONFIRMED, AppointmentStatus.IN_QUEUE] },
+      reminderSentAt: null,
+      startTime: { gt: now, lte: windowEnd },
+    },
+    take: 50,
+    select: {
+      id: true,
+      appointmentDate: true,
+      startTime: true,
+      tokenNumber: true,
+      patientMobile: true,
+      patient: { select: { firstName: true, phone: true, whatsappConsent: true } },
+      dependant: { select: { fullName: true } },
+      doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
+      specialty: { select: { name: true } },
+    },
+  })
+
+  if (upcoming.length === 0) {
+    return { scanned: 0, queued: 0 }
+  }
+
+  let queued = 0
+  const outboxRows: Prisma.NotificationOutboxCreateManyInput[] = []
+  const markIds: string[] = []
+
+  for (const appointment of upcoming) {
+    const recipient = appointment.patientMobile || (appointment.patient.whatsappConsent ? appointment.patient.phone : null)
+    markIds.push(appointment.id)
+    if (!recipient) continue
+
+    const firstName = appointment.dependant?.fullName || appointment.patient.firstName
+    outboxRows.push({
+      appointmentId: appointment.id,
+      type: NotificationType.APPOINTMENT_REMINDER,
+      dedupeKey: `reminder:${appointment.id}`,
+      payload: {
+        to: recipient,
+        firstName,
+        doctorName: `Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName}`,
+        specialty: appointment.specialty.name,
+        appointmentDate: getClinicDateKey(appointment.appointmentDate, 'UTC'),
+        appointmentTime: formatClinicTime(appointment.startTime, timeZone),
+        tokenNumber: appointment.tokenNumber,
+      },
+    })
+  }
+
+  await database.$transaction(async (tx) => {
+    if (outboxRows.length > 0 && typeof tx.notificationOutbox?.createMany === 'function') {
+      const created = await tx.notificationOutbox.createMany({
+        data: outboxRows,
+        skipDuplicates: true,
+      })
+      queued = created.count
+    }
+
+    if (typeof tx.appointment?.updateMany === 'function') {
+      await tx.appointment.updateMany({
+        where: { id: { in: markIds } },
+        data: { reminderSentAt: now },
+      })
+    }
+  })
+
+  return { scanned: upcoming.length, queued }
+}
 
 async function claimNotifications(): Promise<ClaimedNotification[]> {
   return prisma.$transaction(async (transaction) => {
@@ -38,7 +151,7 @@ async function claimNotifications(): Promise<ClaimedNotification[]> {
       )
       ORDER BY next_attempt_at, created_at
       FOR UPDATE SKIP LOCKED
-      LIMIT 10
+      LIMIT 15
     `)
 
     if (ready.length === 0) {
@@ -63,88 +176,117 @@ async function claimNotifications(): Promise<ClaimedNotification[]> {
   })
 }
 
-export function startNotificationWorker() {
-  const configuration = getMetaConfigurationForWorker()
+async function deliverSingleNotification(
+  configuration: MetaConfiguration,
+  notification: ClaimedNotification,
+) {
+  try {
+    const payload = parseWhatsAppPayload(notification.payload)
 
-  if (!configuration) {
-    return () => undefined
-  }
-
-  let running = false
-  const timer = setInterval(async () => {
-    if (running) {
+    if (notification.attempts > maxAttempts) {
+      await prisma.notificationOutbox.update({
+        where: { id: notification.id },
+        data: {
+          status: NotificationStatus.FAILED,
+          lockedAt: null,
+          lastError: 'WhatsApp notification exceeded its retry limit.',
+        },
+      })
       return
     }
 
-    running = true
-    try {
-      const notifications = await claimNotifications()
-
-      for (const notification of notifications) {
-        try {
-          const payload = parseWhatsAppPayload(notification.payload)
-
-          if (notification.attempts > maxAttempts) {
-            await prisma.notificationOutbox.update({
-              where: { id: notification.id },
-              data: {
-                status: NotificationStatus.FAILED,
-                lockedAt: null,
-                lastError: 'WhatsApp notification exceeded its retry limit.',
-              },
-            })
-            continue
-          }
-
-          try {
-            await sendWhatsAppTemplate(configuration, notification.type, payload)
-          } catch (templateError) {
-            const templateMessage = templateError instanceof Error ? templateError.message : ''
-            const missingTemplate = templateMessage.includes('132001') || templateMessage.includes('Template name does not exist')
-            if (!missingTemplate) {
-              throw templateError
-            }
-            await sendWhatsAppTextMessage(
-              configuration,
-              payload.to,
-              formatWhatsAppNotificationFallbackText(notification.type, payload),
-            )
-          }
-          await prisma.notificationOutbox.update({
-            where: { id: notification.id },
-            data: {
-              status: NotificationStatus.SENT,
-              sentAt: new Date(),
-              lockedAt: null,
-              lastError: null,
-            },
-          })
-        } catch (error) {
-          const message = error instanceof Error ? error.message : 'WhatsApp template delivery failed.'
-          const unrecoverable = message.includes('131030') || message.includes('Recipient phone number not in allowed list')
-          const attemptsExhausted = unrecoverable || notification.attempts >= maxAttempts
-          const backoffMs = Math.min(30_000 * (2 ** (notification.attempts - 1)), 60 * 60_000)
-          await prisma.notificationOutbox.update({
-            where: { id: notification.id },
-            data: {
-              status: attemptsExhausted ? NotificationStatus.FAILED : NotificationStatus.PENDING,
-              nextAttemptAt: new Date(Date.now() + backoffMs),
-              lockedAt: null,
-              lastError: message.slice(0, 500),
-            },
-          })
-          console.error('WhatsApp notification delivery failed:', message)
+    if (notification.type === NotificationType.APPOINTMENT_REMINDER) {
+      await sendWhatsAppTextMessage(
+        configuration,
+        payload.to,
+        formatWhatsAppNotificationFallbackText(notification.type, payload),
+      )
+    } else {
+      try {
+        await sendWhatsAppTemplate(configuration, notification.type, payload)
+      } catch (templateError) {
+        const templateMessage = templateError instanceof Error ? templateError.message : ''
+        const missingTemplate = templateMessage.includes('132001') || templateMessage.includes('Template name does not exist')
+        if (!missingTemplate) {
+          throw templateError
         }
+        await sendWhatsAppTextMessage(
+          configuration,
+          payload.to,
+          formatWhatsAppNotificationFallbackText(notification.type, payload),
+        )
       }
-    } catch (error) {
-      console.error('WhatsApp notification worker failed:', error)
-    } finally {
-      running = false
     }
-  }, 5_000)
 
-  timer.unref()
-  return () => clearInterval(timer)
+    await prisma.notificationOutbox.update({
+      where: { id: notification.id },
+      data: {
+        status: NotificationStatus.SENT,
+        sentAt: new Date(),
+        lockedAt: null,
+        lastError: null,
+      },
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'WhatsApp template delivery failed.'
+    const unrecoverable = message.includes('131030') || message.includes('Recipient phone number not in allowed list')
+    const attemptsExhausted = unrecoverable || notification.attempts >= maxAttempts
+    const backoffMs = Math.min(30_000 * (2 ** (notification.attempts - 1)), 60 * 60_000)
+    await prisma.notificationOutbox.update({
+      where: { id: notification.id },
+      data: {
+        status: attemptsExhausted ? NotificationStatus.FAILED : NotificationStatus.PENDING,
+        nextAttemptAt: new Date(Date.now() + backoffMs),
+        lockedAt: null,
+        lastError: message.slice(0, 500),
+      },
+    })
+    console.error('WhatsApp notification delivery failed:', message)
+  }
+}
+
+export function startNotificationWorker() {
+  const configuration = getMetaConfigurationForWorker()
+  const concurrency = getWorkerConcurrency()
+
+  let runningOutbox = false
+  let runningMaintenance = false
+
+  const outboxTimer = configuration
+    ? setInterval(async () => {
+      if (runningOutbox) return
+      runningOutbox = true
+      try {
+        const notifications = await claimNotifications()
+        await runWithConcurrency(notifications, concurrency, (notification) => deliverSingleNotification(configuration, notification))
+      } catch (error) {
+        console.error('WhatsApp notification worker failed:', error)
+      } finally {
+        runningOutbox = false
+      }
+    }, 5_000)
+    : null
+
+  const maintenanceTimer = setInterval(async () => {
+    if (runningMaintenance) return
+    runningMaintenance = true
+    try {
+      await scanUpcomingAppointmentReminders(prisma)
+      await reconcilePendingPayments(prisma)
+    } catch (error) {
+      console.error('Scheduled reminder/payment reconciliation worker failed:', error)
+    } finally {
+      runningMaintenance = false
+    }
+  }, periodicScanIntervalMs)
+
+  outboxTimer?.unref()
+  maintenanceTimer.unref()
+
+  return () => {
+    if (outboxTimer) clearInterval(outboxTimer)
+    clearInterval(maintenanceTimer)
+  }
 }
 
 function getMetaConfigurationForWorker() {

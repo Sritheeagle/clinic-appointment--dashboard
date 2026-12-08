@@ -391,6 +391,8 @@ test('patient appointments endpoint selects only required dashboard fields', asy
       healthIssue: true,
       vitals: true,
       estimatedStartTime: true,
+      consultationFeePaise: true,
+      paymentStatus: true,
       patient: { select: { id: true } },
       dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
       doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },

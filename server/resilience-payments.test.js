@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import { once } from 'node:events'
+import jwt from 'jsonwebtoken'
+import { test } from 'node:test'
+import { createApp } from './app.ts'
+import { NotificationType } from './generated/prisma/client.js'
+import { scanUpcomingAppointmentReminders, runWithConcurrency } from './notifications/worker.ts'
+import { CircuitBreaker, CircuitOpenError, withExponentialBackoff } from './resilience.ts'
+import { sanitizePlainText, verifyHmacSha256Signature } from './security.ts'
+
+process.env.JWT_SECRET ??= 'test-only-secret-with-more-than-thirty-two-bytes'
+
+async function withApp(prisma, run) {
+  const server = createApp(prisma).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address()
+
+  try {
+    return await run(`http://127.0.0.1:${port}`)
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve())
+    })
+  }
+}
+
+test('CircuitBreaker opens after threshold failures and exponential backoff retries transient errors', async () => {
+  const breaker = new CircuitBreaker({ name: 'test-upstream', failureThreshold: 2, resetTimeoutMs: 5_000 })
+
+  await assert.rejects(
+    () => breaker.execute(async () => { throw new Error('HTTP 503') }),
+    /HTTP 503/,
+  )
+  await assert.rejects(
+    () => breaker.execute(async () => { throw new Error('HTTP 503') }),
+    /HTTP 503/,
+  )
+  assert.equal(breaker.getSnapshot().state, 'OPEN')
+
+  await assert.rejects(
+    () => breaker.execute(async () => 'should not execute'),
+    CircuitOpenError,
+  )
+
+  let attempts = 0
+  const recovered = await withExponentialBackoff(async () => {
+    attempts += 1
+    if (attempts < 2) throw new Error('HTTP 502 transient')
+    return 'ok'
+  }, { maxRetries: 2, baseDelayMs: 5 })
+  assert.equal(recovered, 'ok')
+  assert.equal(attempts, 2)
+})
+
+test('sanitizePlainText strips HTML/control chars and Meta HMAC SHA-256 validates webhook signatures', async () => {
+  assert.equal(sanitizePlainText('  <script>alert(1)</script>Fever & cough\u0000  '), 'alert(1) Fever & cough')
+
+  const payload = JSON.stringify({ entry: [] })
+  const secret = 'test-meta-secret-123'
+  const sig = `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`
+
+  assert.equal(verifyHmacSha256Signature(payload, secret, sig, 'sha256='), true)
+  assert.equal(verifyHmacSha256Signature(payload, secret, 'sha256=badhex', 'sha256='), false)
+
+  const prevSecret = process.env.META_APP_SECRET
+  process.env.META_APP_SECRET = secret
+  try {
+    await withApp({}, async (baseUrl) => {
+      const rejected = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=invalid' },
+        body: payload,
+      })
+      assert.equal(rejected.status, 401)
+
+      const accepted = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sig },
+        body: payload,
+      })
+      assert.equal(accepted.status, 200)
+    })
+  } finally {
+    if (prevSecret === undefined) delete process.env.META_APP_SECRET
+    else process.env.META_APP_SECRET = prevSecret
+  }
+})
+
+test('scanUpcomingAppointmentReminders queues 2-hour reminders with deduplication and bounded worker concurrency', async () => {
+  const now = new Date('2026-12-08T08:00:00.000Z')
+  const startInOneHour = new Date('2026-12-08T09:00:00.000Z')
+  const appointmentId = '11111111-1111-4111-8111-111111111111'
+  const outboxRows = []
+  let updatedIds = []
+
+  const prisma = {
+    appointment: {
+      findMany: async () => [{
+        id: appointmentId,
+        appointmentDate: new Date('2026-12-08T00:00:00.000Z'),
+        startTime: startInOneHour,
+        tokenNumber: 5,
+        patientMobile: '+919876543210',
+        patient: { firstName: 'Asha', phone: '+919876543210', whatsappConsent: true },
+        dependant: null,
+        doctor: { user: { firstName: 'Maya', lastName: 'Sen' } },
+        specialty: { name: 'Dentistry' },
+      }],
+      updateMany: async ({ where }) => {
+        updatedIds = where.id.in
+        return { count: updatedIds.length }
+      },
+    },
+    notificationOutbox: {
+      createMany: async ({ data }) => {
+        outboxRows.push(...data)
+        return { count: data.length }
+      },
+    },
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const result = await scanUpcomingAppointmentReminders(prisma, now, 'UTC')
+  assert.equal(result.scanned, 1)
+  assert.equal(result.queued, 1)
+  assert.equal(outboxRows[0].type, NotificationType.APPOINTMENT_REMINDER)
+  assert.equal(outboxRows[0].dedupeKey, `reminder:${appointmentId}`)
+  assert.deepEqual(updatedIds, [appointmentId])
+
+  let inFlight = 0
+  let maxObserved = 0
+  await runWithConcurrency([1, 2, 3, 4, 5], 2, async () => {
+    inFlight += 1
+    maxObserved = Math.max(maxObserved, inFlight)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    inFlight -= 1
+  })
+  assert.ok(maxObserved <= 2)
+})
+
+test('Payment gateway supports idempotent initiation, HMAC webhook confirmation, and failure retry without losing slot', async () => {
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const appointmentId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+  const payments = []
+  const outbox = []
+  const appointmentRecord = {
+    id: appointmentId,
+    patientId,
+    doctorId: 'c8cc692b-553b-44e1-b731-6e25b4bde0a8',
+    specialtyId: '00000000-0000-4000-8000-000000000003',
+    appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+    startTime: new Date('2026-12-09T09:00:00.000Z'),
+    status: 'PENDING',
+    tokenNumber: 3,
+    consultationFeePaise: 50_000,
+    paymentStatus: null,
+    patientMobile: '+919876543210',
+    patient: { firstName: 'Asha', lastName: 'Rao', phone: '+919876543210', email: 'asha@example.invalid', whatsappConsent: true },
+    dependant: null,
+    doctor: { user: { firstName: 'Maya', lastName: 'Sen' } },
+    specialty: { name: 'Dentistry' },
+  }
+
+  const prisma = {
+    appointment: {
+      findUnique: async ({ where }) => (where.id === appointmentId ? { ...appointmentRecord } : null),
+      update: async ({ data }) => {
+        Object.assign(appointmentRecord, data)
+        return { ...appointmentRecord }
+      },
+    },
+    payment: {
+      findUnique: async ({ where }) => payments.find((p) => (
+        (where.id && p.id === where.id)
+        || (where.idempotencyKey && p.idempotencyKey === where.idempotencyKey)
+        || (where.providerOrderId && p.providerOrderId === where.providerOrderId)
+        || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)
+      )) ?? null,
+      findFirst: async ({ where }) => payments.find((p) => (
+        p.appointmentId === where.appointmentId
+        && (!where.status?.in || where.status.in.includes(p.status))
+      )) ?? null,
+      findMany: async () => payments,
+      create: async ({ data }) => {
+        const created = {
+          id: `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb${payments.length + 1}`,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          providerPaymentId: null,
+          failureReason: null,
+          lastReconciledAt: null,
+          ...data,
+        }
+        payments.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const found = payments.find((p) => p.id === where.id)
+        Object.assign(found, data)
+        return found
+      },
+    },
+    notificationOutbox: {
+      createMany: async ({ data }) => {
+        outbox.push(...data)
+        return { count: data.length }
+      },
+    },
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const patientToken = jwt.sign(
+    { role: 'PATIENT' },
+    process.env.JWT_SECRET,
+    { subject: patientId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  const prevEnv = {
+    RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp_test_webhook_secret'
+  process.env.META_ACCESS_TOKEN = 'test-token'
+  process.env.META_PHONE_NUMBER_ID = '1515757541601430'
+  process.env.META_GRAPH_API_VERSION = 'v27.0'
+  process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+  process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+  process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
+
+  try {
+    await withApp(prisma, async (baseUrl) => {
+      // 1. Initiate payment with idempotencyKey
+      const firstInit = await fetch(`${baseUrl}/api/payments/initiate`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId, idempotencyKey: 'idem_key_001' }),
+      })
+      assert.equal(firstInit.status, 201)
+      const firstPayload = await firstInit.json()
+      assert.equal(firstPayload.reused, false)
+      assert.match(firstPayload.payment.upiIntentUrl, /^upi:\/\/pay\?/)
+
+      // 2. Duplicate retry returns exact same payment idempotently
+      const dupInit = await fetch(`${baseUrl}/api/payments/initiate`, {
+        method: 'POST',
+        headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId, idempotencyKey: 'idem_key_001' }),
+      })
+      assert.equal(dupInit.status, 200)
+      const dupPayload = await dupInit.json()
+      assert.equal(dupPayload.reused, true)
+      assert.equal(dupPayload.payment.id, firstPayload.payment.id)
+
+      // 3. Payment failure keeps appointment PENDING (never loses slot)
+      const failEvent = JSON.stringify({
+        event: 'payment.failed',
+        payload: {
+          payment: {
+            entity: {
+              order_id: firstPayload.payment.providerOrderId,
+              error_description: 'UPI collect timed out',
+            },
+          },
+        },
+      })
+      const failSig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(failEvent).digest('hex')
+      const failRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': failSig },
+        body: failEvent,
+      })
+      assert.equal(failRes.status, 200)
+      assert.equal(appointmentRecord.status, 'PENDING')
+      assert.equal(appointmentRecord.paymentStatus, 'FAILED')
+
+      // 4. Signed success webhook confirms appointment and deduplicates replay
+      const successEvent = JSON.stringify({
+        event: 'payment_link.paid',
+        payload: {
+          payment_link: { entity: { id: firstPayload.payment.providerOrderId, reference_id: appointmentId } },
+          payment: { entity: { id: 'pay_rzp_123456', order_id: firstPayload.payment.providerOrderId } },
+        },
+      })
+      const successSig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(successEvent).digest('hex')
+      const paidRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': successSig },
+        body: successEvent,
+      })
+      assert.equal(paidRes.status, 200)
+      assert.equal((await paidRes.json()).status, 'confirmed')
+      assert.equal(appointmentRecord.status, 'CONFIRMED')
+      assert.equal(appointmentRecord.paymentStatus, 'CAPTURED')
+      assert.equal(outbox.length, 1)
+
+      const replayRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': successSig },
+        body: successEvent,
+      })
+      assert.equal((await replayRes.json()).status, 'idempotent_duplicate')
+    })
+  } finally {
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
