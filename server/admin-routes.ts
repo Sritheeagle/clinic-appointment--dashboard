@@ -504,28 +504,38 @@ export function createAdminRouter(prisma: PrismaClient) {
     response.status(200).json({ deleted: true, id: existing.id })
   })
 
-  router.post('/demo-cleanup', async (_request, response) => {
+  router.post('/demo-cleanup', async (request, response) => {
+    const bodySchema = z.object({ includeWhatsAppPatients: z.boolean().optional() }).optional()
+    const parsedBody = bodySchema.safeParse(request.body)
+    const includeWhatsAppPatients = parsedBody.success ? Boolean(parsedBody.data?.includeWhatsAppPatients) : false
+
     const demoUsers = await prisma.user.findMany({
       where: {
         role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
         OR: [
           { email: { endsWith: '.invalid' } },
+          { email: { endsWith: '@carepoint.example' } },
           { email: 'doctor.wa.verify@carepoint.local' },
           { email: { startsWith: 'race.patient.' } },
           { email: { startsWith: 'whatsapp.1555' } },
           { firstName: 'WhatsApp', lastName: 'Test', role: UserRole.PATIENT },
           { email: { contains: 'mxcntnl6' } },
           { email: { contains: 'mxcprnji' } },
+          ...(includeWhatsAppPatients ? [{ email: { endsWith: '@patients.carepoint.local' } }] : []),
         ],
       },
       select: {
         id: true,
+        phone: true,
         role: true,
         doctorProfile: { select: { id: true } },
       },
     })
 
     const demoUserIds = demoUsers.map((entry) => entry.id)
+    const demoPhones = demoUsers
+      .map((entry) => entry.phone)
+      .filter((phone): phone is string => Boolean(phone))
     const demoDoctorIds = demoUsers
       .map((entry) => entry.doctorProfile?.id)
       .filter((id): id is string => Boolean(id))
@@ -534,6 +544,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       let deletedHistoryCount = 0
       let deletedAppointmentCount = 0
       let deletedUsersCount = 0
+      let deletedSessionsCount = 0
 
       if (demoUserIds.length > 0 || demoDoctorIds.length > 0) {
         const appointmentWhere = {
@@ -559,6 +570,18 @@ export function createAdminRouter(prisma: PrismaClient) {
         deletedUsersCount = userResult.count
       }
 
+      if (typeof transaction.whatsAppBookingSession?.deleteMany === 'function') {
+        if (includeWhatsAppPatients) {
+          const sessionResult = await transaction.whatsAppBookingSession.deleteMany({})
+          deletedSessionsCount = sessionResult.count
+        } else if (demoPhones.length > 0) {
+          const sessionResult = await transaction.whatsAppBookingSession.deleteMany({
+            where: { phone: { in: demoPhones } },
+          })
+          deletedSessionsCount = sessionResult.count
+        }
+      }
+
       const deletedSpecialties = await transaction.specialty.deleteMany({
         where: {
           name: { notIn: ['Ophthalmology', 'Dermatology', 'Dentistry', 'Orthopedics'] },
@@ -571,6 +594,7 @@ export function createAdminRouter(prisma: PrismaClient) {
         deletedUsersCount,
         deletedAppointmentCount,
         deletedHistoryCount,
+        deletedSessionsCount,
         deletedSpecialtiesCount: deletedSpecialties.count,
       }
     })

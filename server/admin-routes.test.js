@@ -409,12 +409,18 @@ test('admin can force-delete doctor with records and run demo-cleanup', async ()
           return { count: 1 }
         },
       },
+      whatsAppBookingSession: {
+        deleteMany: async () => {
+          deletedOps.push('sessions')
+          return { count: 1 }
+        },
+      },
     }),
     doctorProfile: {
       findUnique: async ({ where }) => (where.id === doctorId ? { id: doctorId, userId } : null),
     },
     user: {
-      findMany: async () => [{ id: userId, role: 'DOCTOR', doctorProfile: { id: doctorId } }],
+      findMany: async () => [{ id: userId, phone: '+15550000000', role: 'DOCTOR', doctorProfile: { id: doctorId } }],
     },
   }
   const adminToken = jwt.sign(
@@ -433,13 +439,18 @@ test('admin can force-delete doctor with records and run demo-cleanup', async ()
 
     const cleanupRes = await fetch(`${baseUrl}/api/admin/demo-cleanup`, {
       method: 'POST',
-      headers: { Cookie: `clinic_session=${adminToken}` },
+      headers: {
+        Cookie: `clinic_session=${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ includeWhatsAppPatients: true }),
     })
     assert.equal(cleanupRes.status, 200)
     const cleanupData = await cleanupRes.json()
     assert.equal(cleanupData.cleaned, true)
     assert.equal(cleanupData.deletedUsersCount, 2)
     assert.equal(cleanupData.deletedAppointmentCount, 2)
+    assert.equal(cleanupData.deletedSessionsCount, 1)
     assert.equal(cleanupData.deletedSpecialtiesCount, 1)
   })
 })
