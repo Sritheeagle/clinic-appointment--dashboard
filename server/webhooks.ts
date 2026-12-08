@@ -12,7 +12,9 @@ import {
   sendWhatsAppTextMessage,
 } from './notifications/meta-whatsapp.js'
 import {
+  buildPublicCheckoutUrl,
   buildUpiIntentLink,
+  confirmPendingUpiByPhoneAndUtr,
   formatAmountInr,
   formatWhatsAppUpiPaymentBlock,
   getConsultationFeePaise,
@@ -30,6 +32,7 @@ const availabilityCommands = /^(yes|op availability|availability)$/i
 const emergencyCommands = /^(emergency|emergency op|urgent)$/i
 const familyCommands = /^(family|family op|dependant|dependant op|dependent)$/i
 const helpDeskCommands = /^(contact staff|help desk|helpdesk|help|support|staff|agent|human)$/i
+const utrReplyPattern = /^(?:utr(?:\s*[:#-]|\s)+([A-Za-z0-9]{12,32})|(\d{12}))$/i
 const acknowledgmentCommands = /^(?:ok(?:ay)?\s+)?(?:thank\s*you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|thx|ty|tq|ok|okay|k|noted|got\s*it|done|great|good|nice|awesome|fine|alright|bye|goodbye|welcome|🙏+|👍+|👌+)[!.\s]*$/i
 const errorFallbackButtons = [
   { id: 'op_availability', title: 'OP Availability' },
@@ -1286,6 +1289,7 @@ async function finalizeWhatsAppBooking(
       sendWhatsAppLink: false,
     }).catch(() => null)
     const initiatedPayment = payInit && 'payment' in payInit ? payInit.payment : null
+    const checkoutUrl = buildPublicCheckoutUrl(result.appointment.id)
     const paymentLinkUrl = initiatedPayment?.paymentLinkUrl ?? buildUpiIntentLink({
       amountPaise: feePaise,
       reference: `oppay_${result.appointment.id}`,
@@ -1296,13 +1300,14 @@ async function finalizeWhatsAppBooking(
       amountPaise: initiatedPayment?.amountPaise ?? feePaise,
       tokenNumber: result.appointment.tokenNumber,
       paymentLinkUrl,
+      checkoutUrl,
       isEmergency,
     })}`
 
     if (bookingStatus === AppointmentStatus.PENDING) {
       const paymentLinkNote = paymentRequired
         ? (paymentLinkUrl
-          ? `Pay INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via UPI to confirm your slot immediately:${paymentDetailsBlock}`
+          ? `Pay INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via UPI QR (or enter UTR) to confirm your slot immediately:${paymentDetailsBlock}`
           : `Clinic verification is in progress for ${patientMobile}.`)
         : `Clinic verification is in progress for ${patientMobile}.${paymentDetailsBlock}`
 
@@ -1974,6 +1979,37 @@ export function createWebhookRouter(prisma: PrismaClient) {
     const activeSession = prisma.whatsAppBookingSession
       ? await prisma.whatsAppBookingSession.findUnique({ where: { phone } })
       : null
+
+    const utrMatch = rawBody.match(utrReplyPattern)
+    const extractedUtr = utrMatch?.[1] ?? utrMatch?.[2] ?? ''
+    const isTextInputBookingStep = Boolean(
+      activeSession && /^AWAITING_(?:NAME|GENDER|AGE|MOBILE|HEALTH_ISSUE|DEP_)/.test(activeSession.step),
+    )
+    if (extractedUtr && !isTextInputBookingStep) {
+      const utrResult = await confirmPendingUpiByPhoneAndUtr(prisma, {
+        phone,
+        utr: extractedUtr,
+      })
+      if ('error' in utrResult) {
+        const errorMessage = utrResult.error ?? 'Unable to confirm UPI UTR reference.'
+        await notifyWhatsAppReply(phone, errorMessage)
+        response.status(200).json({ status: 'utr_rejected', error: errorMessage })
+        return
+      }
+      await clearSession(prisma, phone)
+      const confirmedAppointment = utrResult.body.appointment
+      const tokenText = confirmedAppointment?.tokenNumber ? `OP Token #${confirmedAppointment.tokenNumber}` : 'Your OP Token'
+      await notifyWhatsAppReply(
+        phone,
+        `Payment Confirmed & OP Approved!\n${tokenText} is now CONFIRMED (UTR: ${extractedUtr}). Please arrive 10 minutes before your slot.`,
+      )
+      response.status(200).json({
+        status: 'utr_confirmed',
+        utr: extractedUtr,
+        appointmentId: confirmedAppointment?.id ?? null,
+      })
+      return
+    }
 
     if (helpDeskCommands.test(rawBody)) {
       const result = await triggerHelpDeskHandoff(prisma, {

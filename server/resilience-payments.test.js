@@ -418,7 +418,7 @@ test('Staff/Admin can verify OP payment in-clinic, promote PENDING appointment, 
   }
 })
 
-test('Default UPI ID 9182030946-2@axl charges INR 2 for Normal/Family OP and INR 5 for Emergency OP', async () => {
+test('Default UPI ID 9182030946-2@axl uses strict NPCI P2P format (INR 2 Normal/Family OP, INR 5 Emergency OP, Open-Amount QR)', async () => {
   const { buildUpiIntentLink, getClinicUpiVpa, getConsultationFeePaise } = await import('./payments.ts')
   assert.equal(getClinicUpiVpa({}), '9182030946-2@axl')
   assert.equal(getConsultationFeePaise(false, {}), 200)
@@ -430,8 +430,9 @@ test('Default UPI ID 9182030946-2@axl charges INR 2 for Normal/Family OP and INR
     patientName: 'Ravi Kumar',
     tokenNumber: 1,
   })
-  assert.match(normalUpi, /pa=9182030946-2%40axl/)
+  assert.match(normalUpi, /pa=9182030946-2@axl/)
   assert.match(normalUpi, /am=2\.00/)
+  assert.doesNotMatch(normalUpi, /(?:[?&]tr=|%40|%23|#|\+)/)
 
   const emergencyUpi = buildUpiIntentLink({
     amountPaise: getConsultationFeePaise(true, {}),
@@ -439,8 +440,16 @@ test('Default UPI ID 9182030946-2@axl charges INR 2 for Normal/Family OP and INR
     patientName: 'Ravi Kumar',
     tokenNumber: 2,
   })
-  assert.match(emergencyUpi, /pa=9182030946-2%40axl/)
+  assert.match(emergencyUpi, /pa=9182030946-2@axl/)
   assert.match(emergencyUpi, /am=5\.00/)
+  assert.doesNotMatch(emergencyUpi, /(?:[?&]tr=|%40|%23|#|\+)/)
+
+  const openAmountUpi = buildUpiIntentLink({
+    amountPaise: getConsultationFeePaise(false, {}),
+    tokenNumber: 1,
+    includeAmount: false,
+  })
+  assert.equal(openAmountUpi, 'upi://pay?pa=9182030946-2@axl&pn=Carepoint%20Clinic&cu=INR')
 })
 
 test('Production payment webhook fails closed without secret and paid hook generates OP confirmation & WhatsApp receipt', async () => {
@@ -837,6 +846,90 @@ test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejec
       assert.equal((await goodSigRes.json()).status, 'CAPTURED')
       delete process.env.RAZORPAY_KEY_ID
       delete process.env.RAZORPAY_KEY_SECRET
+    })
+
+    // 7. Signed no-login public checkout (/api/payments/public/:id?sig=...) validates HMAC and captures UTR automatically
+    const { buildPublicPaymentSignature } = await import('./payments.ts')
+    const publicApptId = 'bbbbbbbb-2222-4222-8222-222222222222'
+    const publicPatientId = 'aaaaaaaa-2222-4222-8222-222222222222'
+    const publicPayments = [{
+      id: 'dddddddd-2222-4222-8222-222222222222',
+      appointmentId: publicApptId,
+      userId: publicPatientId,
+      transactionId: 'order_demo_pub_1',
+      provider: 'DEMO_UPI',
+      paymentMethod: 'UPI',
+      providerOrderId: 'order_demo_pub_1',
+      providerPaymentId: null,
+      amountPaise: 200,
+      currency: 'INR',
+      status: 'PENDING',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }]
+    const publicApptRecord = {
+      id: publicApptId,
+      patientId: publicPatientId,
+      tokenNumber: 7,
+      appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+      startTime: new Date('2026-12-09T10:30:00.000Z'),
+      status: 'PENDING',
+      isEmergency: false,
+      consultationFeePaise: 200,
+      paymentStatus: 'PENDING',
+      patientMobile: '+919876543210',
+      patient: { firstName: 'B', lastName: 'Srikanth', phone: '+919876543210', email: 'wa@clinic.local', whatsappConsent: true },
+      dependant: null,
+      doctor: { user: { firstName: 'Priya', lastName: 'Nair' }, specialty: { name: 'Dentistry' } },
+      specialty: { name: 'Dentistry' },
+      payments: publicPayments,
+    }
+    const publicPrisma = {
+      appointment: {
+        findUnique: async ({ where }) => (where.id === publicApptId ? { ...publicApptRecord, payments: [...publicPayments] } : null),
+        update: async ({ data }) => {
+          Object.assign(publicApptRecord, data)
+          return { ...publicApptRecord }
+        },
+      },
+      payment: {
+        findUnique: async ({ where }) => publicPayments.find((p) => p.id === where.id || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)) ?? null,
+        findFirst: async ({ where }) => {
+          if (where?.OR) return null
+          return publicPayments.find((p) => p.appointmentId === where?.appointmentId) ?? null
+        },
+        update: async ({ where, data }) => {
+          const found = publicPayments.find((p) => p.id === where.id)
+          Object.assign(found, data)
+          return found
+        },
+      },
+      notificationOutbox: { createMany: async () => ({ count: 0 }) },
+      $transaction: async (cb) => cb(publicPrisma),
+    }
+
+    await withApp(publicPrisma, async (pubBaseUrl) => {
+      const badPublic = await fetch(`${pubBaseUrl}/api/payments/public/${publicApptId}?sig=invalid000000000000`)
+      assert.equal(badPublic.status, 401)
+
+      const validSig = buildPublicPaymentSignature(publicApptId)
+      const pubGet = await fetch(`${pubBaseUrl}/api/payments/public/${publicApptId}?sig=${validSig}`)
+      assert.equal(pubGet.status, 200)
+      const pubData = await pubGet.json()
+      assert.equal(pubData.appointment.tokenNumber, 7)
+      assert.match(pubData.payment.upiIntentUrl, /^upi:\/\/pay\?pa=9182030946-2@axl/)
+      assert.equal(pubData.payment.openAmountUpiUrl, 'upi://pay?pa=9182030946-2@axl&pn=Carepoint%20Clinic&cu=INR')
+
+      const pubConfirm = await fetch(`${pubBaseUrl}/api/payments/public/${publicApptId}/confirm-upi`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sig: validSig, utr: '601234567890' }),
+      })
+      assert.equal(pubConfirm.status, 200)
+      const pubConfirmJson = await pubConfirm.json()
+      assert.equal(pubConfirmJson.status, 'CAPTURED')
+      assert.equal(publicApptRecord.status, 'CONFIRMED')
+      assert.equal(publicPayments[0].providerPaymentId, '601234567890')
     })
   } finally {
     for (const [key, value] of Object.entries(prevEnv)) {

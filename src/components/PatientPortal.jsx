@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import QRCode from 'qrcode'
 import { ApiError, api, getCachedApi } from '../api.js'
+import UpiQrCheckoutCard from './UpiQrCheckoutCard.jsx'
 
 const activeStatuses = ['IN_CONSULTATION', 'IN_QUEUE', 'CONFIRMED', 'PENDING']
 
@@ -49,68 +49,6 @@ function formatCountdown(targetIso, nowMs) {
   if (totalSeconds === 0) return 'Due now'
   if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`
   return `${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`
-}
-
-function UpiQrImage({ upiUrl, tokenNumber }) {
-  const [src, setSrc] = useState('')
-  useEffect(() => {
-    let active = true
-    if (!upiUrl) {
-      setSrc('')
-      return undefined
-    }
-    QRCode.toDataURL(upiUrl, { width: 176, margin: 1 })
-      .then((dataUrl) => {
-        if (active) setSrc(dataUrl)
-      })
-      .catch(() => {
-        if (active) setSrc('')
-      })
-    return () => {
-      active = false
-    }
-  }, [upiUrl])
-
-  if (!src) return null
-  return (
-    <div className="upi-qr-visual">
-      <img src={src} alt="Scan with PhonePe, Paytm, Google Pay or any UPI app" width={176} height={176} />
-      <a
-        className="specialty-choice upi-qr-save"
-        href={src}
-        download={`carepoint-op-token-${tokenNumber ?? 'upi'}-qr.png`}
-      >
-        Save QR
-      </a>
-    </div>
-  )
-}
-
-function buildPaymentAppTargets(payRecord, appointment, upiId, feePaise) {
-  const rawUpi = payRecord?.upiIntentUrl || payRecord?.paymentLinkUrl || ''
-  let query = ''
-  if (rawUpi.startsWith('upi://pay?')) {
-    query = rawUpi.slice('upi://pay?'.length)
-  } else {
-    const params = new URLSearchParams({
-      pa: upiId,
-      pn: 'Carepoint Clinic',
-      tr: `oppay_${appointment.id.slice(0, 18)}`,
-      am: (feePaise / 100).toFixed(2),
-      cu: 'INR',
-      tn: `OP Token #${appointment.tokenNumber}`,
-    })
-    query = params.toString()
-  }
-
-  const hostedCheckoutUrl = payRecord?.paymentLinkUrl?.startsWith('https://')
-    ? payRecord.paymentLinkUrl
-    : ''
-
-  return {
-    standardUpiUrl: `upi://pay?${query}`,
-    hostedCheckoutUrl,
-  }
 }
 
 function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
@@ -688,7 +626,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const feeRupeeLabel = `₹${(feePaise / 100).toFixed(0)}`
     const upiId = extractUpiId(payRecord?.upiIntentUrl || payRecord?.paymentLinkUrl) || clinicUpiVpa
     const feeTypeLabel = appointment.isEmergency ? 'Emergency OP' : appointment.dependant ? 'Family OP' : 'Normal OP'
-    const appLinks = buildPaymentAppTargets(payRecord, appointment, upiId, feePaise)
     const isRazorpay = payRecord?.provider === 'RAZORPAY'
     const badgeLabel = isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'PENDING')
     return (
@@ -711,57 +648,25 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
             </span>
           )}
           {!isPaid && (
-            <>
-              <div className="upi-qr-card">
-                <UpiQrImage upiUrl={appLinks.standardUpiUrl} tokenNumber={appointment.tokenNumber} />
-                <div className="upi-qr-details">
-                  <span className="payment-link-note">
-                    <strong>Scan QR in PhonePe / GPay / Paytm</strong> to pay <strong>{feeRupeeLabel}</strong> ({feeTypeLabel}) — avoids UPI intent security blocks.
-                  </span>
-                  <span className="payment-link-note">
-                    UPI ID: <code>{upiId}</code>{' '}
-                    <button
-                      type="button"
-                      className="specialty-choice"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(upiId).catch(() => undefined)
-                        setCopiedPaymentId(appointment.id)
-                        setTimeout(() => setCopiedPaymentId((curr) => (curr === appointment.id ? '' : curr)), 2000)
-                      }}
-                    >
-                      {copiedPaymentId === appointment.id ? 'Copied UPI ID' : 'Copy UPI ID'}
-                    </button>
-                  </span>
-                  {appLinks.hostedCheckoutUrl && (
-                    <div className="upi-app-row">
-                      <a className="upi-app-btn upi-app-btn-primary" href={appLinks.hostedCheckoutUrl} target="_blank" rel="noreferrer">
-                        Online Banking / Card / UPI Checkout ({feeRupeeLabel})
-                      </a>
-                    </div>
-                  )}
-                </div>
-              </div>
-              {!isRazorpay && (
-                <div className="utr-submit-row">
-                  <input
-                    type="text"
-                    aria-label="12-digit UPI UTR or Transaction Reference ID"
-                    placeholder="Paid ₹2/₹5? Enter 12-digit UPI UTR Ref ID…"
-                    value={utrDrafts[appointment.id] ?? ''}
-                    maxLength={32}
-                    onChange={(event) => setUtrDrafts((curr) => ({ ...curr, [appointment.id]: event.target.value }))}
-                  />
-                  <button
-                    type="button"
-                    className="portal-primary-button"
-                    disabled={payBusy}
-                    onClick={() => submitUtrReference(appointment, payRecord)}
-                  >
-                    {payBusy ? 'Confirming…' : 'Confirm Payment & Get OP Approval'}
-                  </button>
-                </div>
-              )}
-            </>
+            <UpiQrCheckoutCard
+              idKey={appointment.id}
+              tokenNumber={appointment.tokenNumber}
+              payRecord={payRecord}
+              upiId={upiId}
+              feePaise={feePaise}
+              feeRupeeLabel={feeRupeeLabel}
+              feeTypeLabel={feeTypeLabel}
+              isRazorpay={isRazorpay}
+              utrValue={utrDrafts[appointment.id] ?? ''}
+              onUtrChange={(value) => setUtrDrafts((curr) => ({ ...curr, [appointment.id]: value }))}
+              onConfirmUtr={() => submitUtrReference(appointment, payRecord)}
+              busy={payBusy}
+              copied={copiedPaymentId === appointment.id}
+              onCopyUpi={(id) => {
+                setCopiedPaymentId(id)
+                setTimeout(() => setCopiedPaymentId((curr) => (curr === id ? '' : curr)), 2000)
+              }}
+            />
           )}
           {payRecord?.failureReason && (
             <small className="field-error">{payRecord.failureReason}</small>

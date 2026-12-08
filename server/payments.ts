@@ -1,5 +1,5 @@
 import https from 'node:https'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   AppointmentStatus,
   PaymentStatus,
@@ -55,44 +55,97 @@ export function formatAmountInr(amountPaise: number) {
   return (amountPaise / 100).toFixed(2)
 }
 
+export function getPublicPaymentSigningSecret(environment = process.env) {
+  return (
+    environment.JWT_SECRET?.trim()
+    || environment.RAZORPAY_WEBHOOK_SECRET?.trim()
+    || environment.WHATSAPP_WEBHOOK_SECRET?.trim()
+    || 'carepoint-public-payment-dev-secret'
+  )
+}
+
+export function buildPublicPaymentSignature(appointmentId: string, environment = process.env) {
+  return createHmac('sha256', getPublicPaymentSigningSecret(environment))
+    .update(`op-pay:${appointmentId}`)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+export function verifyPublicPaymentSignature(appointmentId: string, sig: string, environment = process.env) {
+  if (!sig || sig.trim().length < 16) {
+    return false
+  }
+  const expected = buildPublicPaymentSignature(appointmentId, environment)
+  const expectedBuf = Buffer.from(expected)
+  const providedBuf = Buffer.from(sig.trim())
+  return expectedBuf.length === providedBuf.length && timingSafeEqual(expectedBuf, providedBuf)
+}
+
+export function buildPublicCheckoutUrl(appointmentId: string, environment = process.env) {
+  const baseUrl = (
+    environment.APP_PUBLIC_URL?.trim()
+    || 'https://clinic-appointment-dashboard-sable.vercel.app'
+  ).replace(/\/+$/, '')
+  const sig = buildPublicPaymentSignature(appointmentId, environment)
+  return `${baseUrl}/pay/${appointmentId}?sig=${sig}`
+}
+
 export function formatWhatsAppUpiPaymentBlock({
   amountPaise,
   tokenNumber,
   paymentLinkUrl,
+  checkoutUrl,
   isEmergency = false,
 }: {
   amountPaise: number
   tokenNumber: number
   paymentLinkUrl: string
+  checkoutUrl?: string
   isEmergency?: boolean
 }) {
   const upiVpa = getClinicUpiVpa()
   const label = isEmergency ? 'Emergency OP Fee' : 'OP Consultation Fee'
-  return `${label}: INR ${formatAmountInr(amountPaise)} (Token #${tokenNumber})\nUPI ID: ${upiVpa}\nPay via UPI App: ${paymentLinkUrl}`
+  const linkLine = checkoutUrl
+    ? `Scan QR & Confirm UTR (No Login): ${checkoutUrl}`
+    : `Pay via UPI App: ${paymentLinkUrl}`
+  return `${label}: INR ${formatAmountInr(amountPaise)} (Token #${tokenNumber})\nUPI ID: ${upiVpa}\n${linkLine}\nOr reply *UTR <12-digit reference>* here after paying INR ${formatAmountInr(amountPaise)}.`
 }
 
 export function buildUpiIntentLink({
   amountPaise,
-  reference,
-  patientName,
+  reference: _reference,
+  patientName: _patientName,
   tokenNumber,
+  includeAmount = true,
 }: {
   amountPaise: number
-  reference: string
-  patientName: string
-  tokenNumber: number
+  reference?: string
+  patientName?: string
+  tokenNumber?: number
+  includeAmount?: boolean
 }) {
   const vpa = getClinicUpiVpa()
-  const payeeName = process.env.CLINIC_NAME?.trim() || 'Carepoint Clinic'
-  const params = new URLSearchParams({
-    pa: vpa,
-    pn: payeeName,
-    tr: reference.slice(0, 35),
-    am: formatAmountInr(amountPaise),
-    cu: 'INR',
-    tn: `OP Token #${tokenNumber} - ${sanitizePlainText(patientName, 40)}`,
-  })
-  return `upi://pay?${params.toString()}`
+  const rawName = (process.env.CLINIC_NAME?.trim() || 'Carepoint Clinic')
+    .replace(/[^A-Za-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim() || 'Carepoint Clinic'
+
+  // Strict P2P NPCI UPI URI format: keep literal '@' in VPA, avoid merchant 'tr=' and '#' or '+'
+  // because PhonePe/GPay block personal non-merchant VPAs with "declined for security reasons" otherwise.
+  const parts = [
+    `pa=${vpa}`,
+    `pn=${encodeURIComponent(rawName)}`,
+  ]
+  if (includeAmount) {
+    parts.push(`am=${formatAmountInr(amountPaise)}`)
+    parts.push('cu=INR')
+    if (tokenNumber && Number.isFinite(tokenNumber) && tokenNumber > 0) {
+      parts.push(`tn=${encodeURIComponent(`OP Token ${tokenNumber}`)}`)
+    }
+  } else {
+    parts.push('cu=INR')
+  }
+  return `upi://pay?${parts.join('&')}`
 }
 
 async function razorpayTls13Request<T>(
@@ -320,6 +373,7 @@ export async function initiateAppointmentPayment(
         amountPaise: chargePaise,
         tokenNumber: appointment.tokenNumber,
         paymentLinkUrl,
+        checkoutUrl: buildPublicCheckoutUrl(appointmentId),
         isEmergency: appointment.isEmergency,
       })
       await sendWhatsAppTextMessage(
@@ -674,6 +728,164 @@ export async function verifyAppointmentPaymentByStaff(
   }
 }
 
+export async function confirmDirectUpiByRecord(
+  prisma: PrismaClient,
+  {
+    paymentId,
+    appointmentId,
+    userId,
+    utr,
+  }: {
+    paymentId?: string
+    appointmentId?: string
+    userId: string
+    utr: string
+  },
+) {
+  let payment: { id: string; userId: string; status: PaymentStatus; provider: string } | null = paymentId
+    ? await prisma.payment.findUnique({ where: { id: paymentId } })
+    : null
+
+  if (!payment && appointmentId) {
+    payment = await prisma.payment.findFirst({
+      where: { appointmentId, userId },
+      orderBy: { createdAt: 'desc' },
+    })
+    if (!payment) {
+      const initRes = await initiateAppointmentPayment(prisma, {
+        appointmentId,
+        userId,
+        sendWhatsAppLink: false,
+      })
+      if ('error' in initRes) {
+        return { statusCode: initRes.statusCode ?? 400, error: initRes.error }
+      }
+      payment = initRes.payment
+    }
+  }
+
+  if (!payment || payment.userId !== userId) {
+    return { statusCode: 404, error: 'Payment record not found.' }
+  }
+
+  if (payment.status === PaymentStatus.CAPTURED) {
+    return {
+      statusCode: 200,
+      body: {
+        status: 'CAPTURED',
+        payment,
+        verifiedAutomatic: true,
+        message: 'Payment is already captured and OP token is confirmed.',
+      },
+    }
+  }
+
+  const config = getRazorpayConfig()
+  if (config.configured && payment.provider === 'RAZORPAY') {
+    return {
+      statusCode: 400,
+      error: 'Razorpay gateway is active — complete checkout or click Verify Payment Status to confirm automatically.',
+    }
+  }
+
+  const cleanUtr = sanitizePlainText(utr, 64)
+  const duplicate = typeof prisma.payment?.findFirst === 'function'
+    ? await prisma.payment.findFirst({
+      where: {
+        id: { not: payment.id },
+        OR: [
+          { transactionId: cleanUtr },
+          { providerPaymentId: cleanUtr },
+        ],
+      },
+      select: { id: true },
+    })
+    : null
+  if (duplicate) {
+    return { statusCode: 409, error: 'That UTR / transaction reference is already linked to another payment.' }
+  }
+
+  await prisma.payment.update({
+    where: { id: payment.id },
+    data: { paymentMethod: 'UPI' },
+  })
+
+  const confirmed = await confirmCapturedPayment(prisma, {
+    paymentId: payment.id,
+    providerPaymentId: cleanUtr,
+  })
+
+  if (!confirmed) {
+    return { statusCode: 404, error: 'Unable to confirm payment record.' }
+  }
+
+  if (!confirmed.alreadyCaptured) {
+    await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
+  }
+
+  return {
+    statusCode: 200,
+    body: {
+      status: 'CAPTURED',
+      payment: confirmed.payment,
+      appointment: confirmed.appointment ?? null,
+      verifiedAutomatic: true,
+      message: 'Payment confirmed & OP Token approved automatically!',
+    },
+  }
+}
+
+export async function confirmPendingUpiByPhoneAndUtr(
+  prisma: PrismaClient,
+  {
+    phone,
+    utr,
+  }: {
+    phone: string
+    utr: string
+  },
+) {
+  if (typeof prisma.appointment?.findFirst !== 'function') {
+    return { statusCode: 404 as const, error: 'No pending OP payment found for this WhatsApp number.' }
+  }
+
+  const digits = phone.replace(/\D/g, '')
+  const lastTen = digits.length >= 10 ? digits.slice(-10) : digits
+  const phoneCandidates = Array.from(new Set([
+    phone,
+    digits ? `+${digits}` : '',
+    lastTen ? `+91${lastTen}` : '',
+    lastTen,
+  ].filter(Boolean)))
+
+  const pendingAppointment = await prisma.appointment.findFirst({
+    where: {
+      status: AppointmentStatus.PENDING,
+      OR: [
+        { patientMobile: { in: phoneCandidates } },
+        { patient: { phone: { in: phoneCandidates } } },
+      ],
+    },
+    orderBy: { createdAt: 'desc' },
+    select: {
+      id: true,
+      patientId: true,
+      tokenNumber: true,
+      consultationFeePaise: true,
+    },
+  })
+
+  if (!pendingAppointment) {
+    return { statusCode: 404 as const, error: 'No pending OP booking found waiting for UPI UTR on this WhatsApp number.' }
+  }
+
+  return confirmDirectUpiByRecord(prisma, {
+    appointmentId: pendingAppointment.id,
+    userId: pendingAppointment.patientId,
+    utr,
+  })
+}
+
 export function createPaymentRouter(prisma: PrismaClient) {
   const router = Router()
   const { paymentLimiter } = createRateLimiters()
@@ -795,95 +1007,187 @@ export function createPaymentRouter(prisma: PrismaClient) {
       return
     }
 
-    let payment: { id: string; userId: string; status: PaymentStatus; provider: string } | null = parsed.data.paymentId
-      ? await prisma.payment.findUnique({ where: { id: parsed.data.paymentId } })
-      : null
+    const result = await confirmDirectUpiByRecord(prisma, {
+      paymentId: parsed.data.paymentId,
+      appointmentId: parsed.data.appointmentId,
+      userId: authUser.id,
+      utr: parsed.data.utr,
+    })
+    if ('error' in result) {
+      response.status(result.statusCode).json({ error: result.error })
+      return
+    }
+    response.status(result.statusCode).json(result.body)
+  }
 
-    if (!payment && parsed.data.appointmentId) {
-      payment = await prisma.payment.findFirst({
-        where: { appointmentId: parsed.data.appointmentId, userId: authUser.id },
-        orderBy: { createdAt: 'desc' },
-      })
-      if (!payment) {
-        const initRes = await initiateAppointmentPayment(prisma, {
-          appointmentId: parsed.data.appointmentId,
-          userId: authUser.id,
-          sendWhatsAppLink: false,
+  router.get('/public/:appointmentId', paymentLimiter, async (request: Request, response: Response) => {
+    const parsedId = z.string().uuid().safeParse(request.params.appointmentId)
+    const sig = typeof request.query.sig === 'string' ? request.query.sig : ''
+    if (!parsedId.success) {
+      response.status(400).json({ error: 'Invalid appointment id.' })
+      return
+    }
+    if (!verifyPublicPaymentSignature(parsedId.data, sig)) {
+      response.status(401).json({ error: 'Invalid or expired payment checkout link.' })
+      return
+    }
+
+    const appointment = await prisma.appointment.findUnique({
+      where: { id: parsedId.data },
+      select: {
+        id: true,
+        patientId: true,
+        tokenNumber: true,
+        appointmentDate: true,
+        startTime: true,
+        status: true,
+        isEmergency: true,
+        consultationFeePaise: true,
+        patient: { select: { firstName: true, lastName: true } },
+        dependant: { select: { fullName: true } },
+        doctor: {
+          select: {
+            user: { select: { firstName: true, lastName: true } },
+            specialty: { select: { name: true } },
+          },
+        },
+        payments: { orderBy: { createdAt: 'desc' }, take: 1 },
+      },
+    })
+    if (!appointment) {
+      response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+
+    let payment: {
+      id: string
+      amountPaise: number
+      status: PaymentStatus
+      provider: string
+      paymentMethod: string
+      transactionId: string | null
+    } | null = appointment.payments?.[0] ?? (
+      typeof prisma.payment?.findFirst === 'function'
+        ? await prisma.payment.findFirst({
+          where: { appointmentId: appointment.id },
+          orderBy: { createdAt: 'desc' },
         })
-        if ('error' in initRes) {
-          response.status(initRes.statusCode ?? 400).json({ error: initRes.error })
-          return
-        }
+        : null
+    )
+    if (!payment && appointment.status !== AppointmentStatus.CANCELLED && appointment.status !== AppointmentStatus.NO_SHOW) {
+      const initRes = await initiateAppointmentPayment(prisma, {
+        appointmentId: appointment.id,
+        userId: appointment.patientId,
+        sendWhatsAppLink: false,
+      })
+      if (!('error' in initRes)) {
         payment = initRes.payment
       }
     }
 
-    if (!payment || payment.userId !== authUser.id) {
-      response.status(404).json({ error: 'Payment record not found.' })
-      return
-    }
-
-    if (payment.status === PaymentStatus.CAPTURED) {
-      response.json({
-        status: 'CAPTURED',
-        payment,
-        verifiedAutomatic: true,
-        message: 'Payment is already captured and OP token is confirmed.',
-      })
-      return
-    }
-
-    const config = getRazorpayConfig()
-    if (config.configured && payment.provider === 'RAZORPAY') {
-      response.status(400).json({
-        error: 'Razorpay gateway is active — complete checkout or click Verify Payment Status to confirm automatically.',
-      })
-      return
-    }
-
-    const cleanUtr = sanitizePlainText(parsed.data.utr, 64)
-    const duplicate = await prisma.payment.findFirst({
-      where: {
-        id: { not: payment.id },
-        OR: [
-          { transactionId: cleanUtr },
-          { providerPaymentId: cleanUtr },
-        ],
-      },
-      select: { id: true },
+    const amountPaise = payment?.amountPaise ?? (
+      appointment.consultationFeePaise > 0
+        ? appointment.consultationFeePaise
+        : getConsultationFeePaise(appointment.isEmergency)
+    )
+    const upiVpa = getClinicUpiVpa()
+    const cleanUpiUrl = buildUpiIntentLink({
+      amountPaise,
+      tokenNumber: appointment.tokenNumber,
+      includeAmount: true,
     })
-    if (duplicate) {
-      response.status(409).json({ error: 'That UTR / transaction reference is already linked to another payment.' })
-      return
-    }
-
-    await prisma.payment.update({
-      where: { id: payment.id },
-      data: { paymentMethod: 'UPI' },
+    const openAmountUpiUrl = buildUpiIntentLink({
+      amountPaise,
+      tokenNumber: appointment.tokenNumber,
+      includeAmount: false,
     })
-
-    const confirmed = await confirmCapturedPayment(prisma, {
-      paymentId: payment.id,
-      providerPaymentId: cleanUtr,
-    })
-
-    if (!confirmed) {
-      response.status(404).json({ error: 'Unable to confirm payment record.' })
-      return
-    }
-
-    if (!confirmed.alreadyCaptured) {
-      await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
-    }
+    const patientName = appointment.dependant?.fullName
+      || `${appointment.patient.firstName} ${appointment.patient.lastName}`.trim()
+    const doctorFullName = `${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName}`.trim()
 
     response.json({
-      status: 'CAPTURED',
-      payment: confirmed.payment,
-      appointment: confirmed.appointment ?? null,
-      verifiedAutomatic: true,
-      message: 'Payment confirmed & OP Token approved automatically!',
+      appointment: {
+        id: appointment.id,
+        tokenNumber: appointment.tokenNumber,
+        appointmentDate: appointment.appointmentDate.toISOString().slice(0, 10),
+        scheduledAt: appointment.startTime.toISOString(),
+        slotLabel: formatClinicTime(appointment.startTime, process.env.CLINIC_TIME_ZONE ?? 'UTC'),
+        status: appointment.status,
+        isEmergency: appointment.isEmergency,
+        consultationFeePaise: amountPaise,
+        patientName,
+        doctor: {
+          fullName: `Dr. ${doctorFullName}`,
+          specialization: appointment.doctor.specialty?.name ?? 'General OP',
+        },
+      },
+      payment: payment
+        ? {
+          id: payment.id,
+          amountPaise: payment.amountPaise,
+          status: payment.status,
+          provider: payment.provider,
+          paymentMethod: payment.paymentMethod,
+          transactionId: payment.transactionId,
+          upiVpa,
+          upiIntentUrl: cleanUpiUrl,
+          openAmountUpiUrl,
+          checkoutUrl: buildPublicCheckoutUrl(appointment.id),
+        }
+        : null,
+      clinicUpiVpa: upiVpa,
+      razorpayConfigured: getRazorpayConfig().configured,
     })
-  }
+  })
+
+  router.post('/public/:appointmentId/confirm-upi', paymentLimiter, async (request: Request, response: Response) => {
+    const parsedId = z.string().uuid().safeParse(request.params.appointmentId)
+    const bodySig = typeof request.body?.sig === 'string' ? request.body.sig : ''
+    const querySig = typeof request.query.sig === 'string' ? request.query.sig : ''
+    const sig = bodySig || querySig
+
+    if (!parsedId.success) {
+      response.status(400).json({ error: 'Invalid appointment id.' })
+      return
+    }
+    if (!verifyPublicPaymentSignature(parsedId.data, sig)) {
+      response.status(401).json({ error: 'Invalid or expired payment checkout link.' })
+      return
+    }
+
+    const parsedUtr = z.object({
+      utr: z.string().trim().regex(
+        /^[A-Za-z0-9]{12,32}$/,
+        'Enter the valid 12-digit UPI UTR (or 12–32 character bank reference ID).',
+      ),
+    }).safeParse(request.body ?? {})
+    if (!parsedUtr.success) {
+      response.status(400).json({
+        error: parsedUtr.error.issues[0]?.message ?? 'Enter a valid 12-digit UPI UTR reference.',
+      })
+      return
+    }
+
+    const appointment = await prisma.appointment.findUnique({
+      where: { id: parsedId.data },
+      select: { id: true, patientId: true },
+    })
+    if (!appointment) {
+      response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+
+    const result = await confirmDirectUpiByRecord(prisma, {
+      appointmentId: appointment.id,
+      userId: appointment.patientId,
+      utr: parsedUtr.data.utr,
+    })
+    if ('error' in result) {
+      response.status(result.statusCode).json({ error: result.error })
+      return
+    }
+    response.status(result.statusCode).json(result.body)
+  })
 
   router.post('/confirm-upi', authenticate, paymentLimiter, (request: Request, response: Response) => (
     handleDirectUpiConfirm(request, response)

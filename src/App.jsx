@@ -8,11 +8,13 @@ import './App.css'
 const loadAdminPortal = () => import('./components/AdminPortal.jsx')
 const loadDoctorDashboard = () => import('./components/DoctorDashboard.jsx')
 const loadPatientPortal = () => import('./components/PatientPortal.jsx')
+const loadPublicPayPage = () => import('./components/PublicPayPage.jsx')
 const loadQueuePortal = () => import('./components/QueuePortal.jsx')
 
 const AdminPortal = lazy(loadAdminPortal)
 const DoctorDashboard = lazy(loadDoctorDashboard)
 const PatientPortal = lazy(loadPatientPortal)
+const PublicPayPage = lazy(loadPublicPayPage)
 const QueuePortal = lazy(loadQueuePortal)
 
 function prefetchDashboardData(role, path = '') {
@@ -164,7 +166,8 @@ function App() {
     let active = true
     const storedUser = readStoredSessionUser()
     const path = window.location.pathname
-    if (storedUser) {
+    const isPublicPayRoute = /^\/pay\/[0-9a-f-]{36}$/i.test(path)
+    if (storedUser && !isPublicPayRoute) {
       const targetPath = getAuthenticatedPath(storedUser.role, path)
       void preloadDashboardChunk(storedUser.role, targetPath)
       api('/api/auth/me')
@@ -186,6 +189,8 @@ function App() {
             setUser(null)
           }
         })
+    } else if (isPublicPayRoute) {
+      void loadPublicPayPage()
     } else {
       if (path.startsWith('/admin')) {
         void loadAdminPortal()
@@ -225,6 +230,16 @@ function App() {
     } catch (error) {
       setSessionError(error.message)
     }
+  }
+
+  const publicPayMatch = currentPath.match(/^\/pay\/([0-9a-f-]{36})$/i)
+  if (publicPayMatch) {
+    const sig = new URLSearchParams(window.location.search).get('sig') ?? ''
+    return (
+      <Suspense fallback={<main className="auth-page"><LoadingView /></main>}>
+        <PublicPayPage appointmentId={publicPayMatch[1]} sig={sig} onNavigate={navigate} />
+      </Suspense>
+    )
   }
 
   if (!user) {
