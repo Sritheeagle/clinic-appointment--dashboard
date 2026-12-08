@@ -999,24 +999,82 @@ test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejec
         status: 'PENDING',
       },
     })
+    let sessionCleared = false
     waFlowPrisma.whatsAppBookingSession = {
       findUnique: async ({ where }) => (
-        where.phone === waSenderPhone
+        !sessionCleared && where.phone === waSenderPhone
           ? { phone: waSenderPhone, step: 'COMPLETED', patientMobile: waPatientMobile }
           : null
       ),
-      deleteMany: async () => ({ count: 1 }),
+      findMany: async () => (!sessionCleared ? [{ phone: waSenderPhone }] : []),
+      deleteMany: async () => {
+        sessionCleared = true
+        return { count: 1 }
+      },
     }
-    const { confirmPendingUpiByPhoneAndUtr } = await import('./payments.ts')
-    const waUtrResult = await confirmPendingUpiByPhoneAndUtr(waFlowPrisma, {
-      phone: waSenderPhone,
-      utr: '901234567890',
+    const { checkWhatsAppPaymentStatusByPhone } = await import('./payments.ts')
+    const beforePayStatus = await checkWhatsAppPaymentStatusByPhone(waFlowPrisma, waSenderPhone)
+    assert.equal(beforePayStatus.found, true)
+    assert.equal(beforePayStatus.paid, false)
+    assert.match(beforePayStatus.checkoutUrl, /\/pay\//)
+
+    await withApp(waFlowPrisma, async (waBaseUrl) => {
+      const checkUnpaidRes = await fetch(`${waBaseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entry: [{
+            changes: [{
+              value: {
+                contacts: [{ profile: { name: 'Harsha' } }],
+                messages: [{ from: '919988776655', id: 'wamid.chk1', timestamp: '1', type: 'text', text: { body: 'check payment' } }],
+              },
+            }],
+          }],
+        }),
+      })
+      assert.equal(checkUnpaidRes.status, 200)
+      assert.equal((await checkUnpaidRes.json()).status, 'payment_pending')
+
+      const submitFlexUtrRes = await fetch(`${waBaseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entry: [{
+            changes: [{
+              value: {
+                contacts: [{ profile: { name: 'Harsha' } }],
+                messages: [{ from: '919988776655', id: 'wamid.utr1', timestamp: '2', type: 'text', text: { body: 'Paid UTR 9012 3456 7890' } }],
+              },
+            }],
+          }],
+        }),
+      })
+      assert.equal(submitFlexUtrRes.status, 200)
+      const submitFlexUtrJson = await submitFlexUtrRes.json()
+      assert.equal(submitFlexUtrJson.status, 'utr_confirmed')
+      assert.equal(submitFlexUtrJson.utr, '901234567890')
+      assert.equal(waFlowPrisma.appointments[0].status, 'CONFIRMED')
+      assert.equal(waFlowPrisma.appointments[0].paymentStatus, 'CAPTURED')
+      assert.equal(waFlowPrisma.payments[0].transactionId, '901234567890')
+
+      const checkPaidRes = await fetch(`${waBaseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entry: [{
+            changes: [{
+              value: {
+                contacts: [{ profile: { name: 'Harsha' } }],
+                messages: [{ from: '919988776655', id: 'wamid.chk2', timestamp: '3', type: 'text', text: { body: 'paid' } }],
+              },
+            }],
+          }],
+        }),
+      })
+      assert.equal(checkPaidRes.status, 200)
+      assert.equal((await checkPaidRes.json()).status, 'payment_verified')
     })
-    assert.equal('error' in waUtrResult, false)
-    assert.equal(waUtrResult.body.status, 'CAPTURED')
-    assert.equal(waFlowPrisma.appointments[0].status, 'CONFIRMED')
-    assert.equal(waFlowPrisma.appointments[0].paymentStatus, 'CAPTURED')
-    assert.equal(waFlowPrisma.payments[0].transactionId, '901234567890')
   } finally {
     for (const [key, value] of Object.entries(prevEnv)) {
       if (value === undefined) delete process.env[key]

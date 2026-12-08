@@ -593,6 +593,48 @@ export async function reconcilePendingPayments(prisma: PrismaClient) {
   return { checked: pendingList.length, captured, failed }
 }
 
+export function expandPhoneCandidates(rawPhones: Array<string | null | undefined>) {
+  const expanded = new Set<string>()
+  for (const raw of rawPhones) {
+    if (!raw) continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const digits = trimmed.replace(/\D/g, '')
+    const lastTen = digits.length >= 10 ? digits.slice(-10) : digits
+    expanded.add(trimmed)
+    if (digits) expanded.add(`+${digits}`)
+    if (lastTen) {
+      expanded.add(`+91${lastTen}`)
+      expanded.add(lastTen)
+    }
+  }
+  return Array.from(expanded)
+}
+
+async function resolveWhatsAppSessionPhonesForAppointment(
+  prisma: PrismaClient,
+  rawPhones: Array<string | null | undefined>,
+) {
+  if (typeof prisma.whatsAppBookingSession?.findMany !== 'function') {
+    return []
+  }
+  const phoneCandidates = expandPhoneCandidates(rawPhones)
+  if (phoneCandidates.length === 0) {
+    return []
+  }
+  const sessions = await prisma.whatsAppBookingSession.findMany({
+    where: {
+      OR: [
+        { phone: { in: phoneCandidates } },
+        { patientMobile: { in: phoneCandidates } },
+      ],
+    },
+    select: { phone: true },
+    take: 5,
+  }).catch(() => [])
+  return sessions.map((entry) => entry.phone)
+}
+
 async function sendPaymentConfirmedWhatsApp(
   appointment: {
     tokenNumber: number
@@ -610,11 +652,22 @@ async function sendPaymentConfirmedWhatsApp(
     amountPaise?: number | null
     lastReconciledAt?: Date | null
   } | null,
+  extraRecipients: Array<string | null | undefined> = [],
 ) {
   if (!appointment) return
-  const recipient = appointment.patientMobile || appointment.patient.phone
   const meta = getMetaConfiguration()
-  if (!recipient || !meta) return
+  if (!meta) return
+
+  const recipients = Array.from(new Set(
+    [
+      appointment.patientMobile,
+      appointment.patient.phone,
+      ...extraRecipients,
+    ]
+      .map((entry) => entry?.trim() || '')
+      .filter(Boolean),
+  ))
+  if (recipients.length === 0) return
 
   const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
   const dateStr = getClinicDateKey(appointment.appointmentDate, 'UTC')
@@ -627,12 +680,13 @@ async function sendPaymentConfirmedWhatsApp(
     paymentRef ? `Payment Ref: ${paymentRef}` : null,
     `Time: ${paidAt}`,
   ].filter(Boolean).join('\n')
+  const message = `Payment Receipt · Carepoint Clinic\nStatus: PAID & OP CONFIRMED\nOP Token Number: #${appointment.tokenNumber}\nDoctor: Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name})\nSchedule: ${dateStr} at ${timeStr}${receiptDetails ? `\n${receiptDetails}` : ''}`
 
-  await sendWhatsAppTextMessage(
-    meta,
-    recipient,
-    `Payment Receipt · Carepoint Clinic\nStatus: PAID & OP CONFIRMED\nOP Token Number: #${appointment.tokenNumber}\nDoctor: Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name})\nSchedule: ${dateStr} at ${timeStr}${receiptDetails ? `\n${receiptDetails}` : ''}`,
-  ).catch(() => undefined)
+  await Promise.all(
+    recipients.map((recipient) => sendWhatsAppTextMessage(meta, recipient, message).catch((err) => {
+      console.warn('Payment receipt WhatsApp delivery failed:', err instanceof Error ? err.message : 'unknown error')
+    })),
+  )
 }
 
 export async function verifyAppointmentPaymentByStaff(
@@ -835,7 +889,11 @@ export async function confirmDirectUpiByRecord(
   }
 
   if (!confirmed.alreadyCaptured && sendWhatsAppReceipt) {
-    await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
+    const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
+      confirmed.appointment?.patientMobile,
+      confirmed.appointment?.patient?.phone,
+    ])
+    await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients)
   }
 
   return {
@@ -850,6 +908,16 @@ export async function confirmDirectUpiByRecord(
   }
 }
 
+async function resolveWhatsAppPhoneCandidates(
+  prisma: PrismaClient,
+  phone: string,
+) {
+  const session = typeof prisma.whatsAppBookingSession?.findUnique === 'function'
+    ? await prisma.whatsAppBookingSession.findUnique({ where: { phone } }).catch(() => null)
+    : null
+  return expandPhoneCandidates([phone, session?.patientMobile])
+}
+
 export async function findUnpaidWhatsAppAppointment(
   prisma: PrismaClient,
   phone: string,
@@ -858,24 +926,7 @@ export async function findUnpaidWhatsAppAppointment(
     return null
   }
 
-  const session = typeof prisma.whatsAppBookingSession?.findUnique === 'function'
-    ? await prisma.whatsAppBookingSession.findUnique({ where: { phone } }).catch(() => null)
-    : null
-
-  const candidateRawPhones = [phone, session?.patientMobile].filter((value): value is string => Boolean(value))
-  const expanded = new Set<string>()
-  for (const raw of candidateRawPhones) {
-    const digits = raw.replace(/\D/g, '')
-    const lastTen = digits.length >= 10 ? digits.slice(-10) : digits
-    expanded.add(raw)
-    if (digits) expanded.add(`+${digits}`)
-    if (lastTen) {
-      expanded.add(`+91${lastTen}`)
-      expanded.add(lastTen)
-    }
-  }
-
-  const phoneCandidates = Array.from(expanded)
+  const phoneCandidates = await resolveWhatsAppPhoneCandidates(prisma, phone)
   if (phoneCandidates.length === 0) {
     return null
   }
@@ -905,6 +956,103 @@ export async function findUnpaidWhatsAppAppointment(
   })
 }
 
+export async function checkWhatsAppPaymentStatusByPhone(
+  prisma: PrismaClient,
+  phone: string,
+) {
+  if (typeof prisma.appointment?.findFirst !== 'function') {
+    return { found: false as const }
+  }
+
+  const phoneCandidates = await resolveWhatsAppPhoneCandidates(prisma, phone)
+  if (phoneCandidates.length === 0) {
+    return { found: false as const }
+  }
+
+  const appointment = await prisma.appointment.findFirst({
+    where: {
+      status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
+      OR: [
+        { patientMobile: { in: phoneCandidates } },
+        { patient: { phone: { in: phoneCandidates } } },
+      ],
+    },
+    orderBy: { createdAt: 'desc' },
+    select: {
+      id: true,
+      patientId: true,
+      tokenNumber: true,
+      appointmentDate: true,
+      startTime: true,
+      status: true,
+      isEmergency: true,
+      consultationFeePaise: true,
+      paymentStatus: true,
+      patient: { select: { firstName: true, lastName: true } },
+      dependant: { select: { fullName: true } },
+      doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
+      specialty: { select: { name: true } },
+    },
+  })
+
+  if (!appointment) {
+    return { found: false as const }
+  }
+
+  let latestPayment = typeof prisma.payment?.findFirst === 'function'
+    ? await prisma.payment.findFirst({
+      where: { appointmentId: appointment.id },
+      orderBy: { createdAt: 'desc' },
+    })
+    : null
+
+  const config = getRazorpayConfig()
+  if (
+    latestPayment
+    && latestPayment.status !== PaymentStatus.CAPTURED
+    && config.configured
+    && latestPayment.provider === 'RAZORPAY'
+    && latestPayment.providerOrderId
+  ) {
+    try {
+      const gatewayState = await razorpayTls13Request<{
+        status?: string
+        payments?: Array<{ payment_id?: string }>
+      }>(config, 'GET', `/v1/payment_links/${latestPayment.providerOrderId}`)
+      if (gatewayState.status === 'paid') {
+        const providerPaymentId = gatewayState.payments?.[0]?.payment_id || `pay_${latestPayment.providerOrderId}`
+        const confirmed = await confirmCapturedPayment(prisma, {
+          paymentId: latestPayment.id,
+          providerPaymentId,
+        })
+        if (confirmed?.payment) {
+          latestPayment = confirmed.payment
+        }
+      }
+    } catch {
+      // Fall back cleanly to DB status
+    }
+  }
+
+  const isPaid = latestPayment?.status === PaymentStatus.CAPTURED
+    || appointment.paymentStatus === PaymentStatus.CAPTURED
+  const amountPaise = latestPayment?.amountPaise ?? (
+    appointment.consultationFeePaise > 0
+      ? appointment.consultationFeePaise
+      : getConsultationFeePaise(appointment.isEmergency)
+  )
+
+  return {
+    found: true as const,
+    paid: isPaid,
+    appointment,
+    payment: latestPayment,
+    amountPaise,
+    upiVpa: getClinicUpiVpa(),
+    checkoutUrl: buildPublicCheckoutUrl(appointment.id),
+  }
+}
+
 export async function confirmPendingUpiByPhoneAndUtr(
   prisma: PrismaClient,
   {
@@ -918,7 +1066,57 @@ export async function confirmPendingUpiByPhoneAndUtr(
   const unpaidAppointment = await findUnpaidWhatsAppAppointment(prisma, phone)
 
   if (!unpaidAppointment) {
-    return { statusCode: 404 as const, error: 'No pending OP booking found waiting for UPI UTR on this WhatsApp number.' }
+    const cleanUtr = sanitizePlainText(utr, 64)
+    const phoneCandidates = await resolveWhatsAppPhoneCandidates(prisma, phone)
+    if (typeof prisma.payment?.findFirst === 'function' && phoneCandidates.length > 0) {
+      const existingCaptured = await prisma.payment.findFirst({
+        where: {
+          status: PaymentStatus.CAPTURED,
+          OR: [
+            { transactionId: cleanUtr },
+            { providerPaymentId: cleanUtr },
+          ],
+          appointment: {
+            OR: [
+              { patientMobile: { in: phoneCandidates } },
+              { patient: { phone: { in: phoneCandidates } } },
+            ],
+          },
+        },
+        include: {
+          appointment: {
+            select: {
+              id: true,
+              tokenNumber: true,
+              appointmentDate: true,
+              startTime: true,
+              status: true,
+              consultationFeePaise: true,
+              patient: { select: { firstName: true, lastName: true } },
+              doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
+              specialty: { select: { name: true } },
+            },
+          },
+        },
+      }).catch(() => null)
+      if (existingCaptured) {
+        return {
+          statusCode: 200 as const,
+          body: {
+            status: 'CAPTURED',
+            payment: existingCaptured,
+            appointment: existingCaptured.appointment ?? null,
+            verifiedAutomatic: true,
+            alreadyConfirmedWithUtr: true,
+            message: 'Payment is already verified and OP Token is CONFIRMED.',
+          },
+        }
+      }
+    }
+    return {
+      statusCode: 404 as const,
+      error: 'No unpaid OP booking found waiting for UTR on this WhatsApp number. Send "Hi" to book an OP or check your payment status.',
+    }
   }
 
   return confirmDirectUpiByRecord(prisma, {

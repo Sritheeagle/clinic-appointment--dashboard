@@ -14,6 +14,7 @@ import {
 import {
   buildPublicCheckoutUrl,
   buildUpiIntentLink,
+  checkWhatsAppPaymentStatusByPhone,
   confirmPendingUpiByPhoneAndUtr,
   formatAmountInr,
   formatWhatsAppUpiPaymentBlock,
@@ -33,7 +34,32 @@ const availabilityCommands = /^(yes|op availability|availability)$/i
 const emergencyCommands = /^(emergency|emergency op|urgent)$/i
 const familyCommands = /^(family|family op|dependant|dependant op|dependent)$/i
 const helpDeskCommands = /^(contact staff|help desk|helpdesk|help|support|staff|agent|human)$/i
-const utrReplyPattern = /^(?:utr(?:\s*[:#-]|\s)+([A-Za-z0-9]{12,32})|(\d{12}))$/i
+const paymentStatusCheckCommands = /^(?:paid|payment(?:\s*(?:done|status|check|verified?))?|upi\s*done|check\s*payment|verify\s*payment|check\s*status)$/i
+
+function extractUtrFromWhatsAppMessage(rawBody: string) {
+  const trimmed = rawBody.trim()
+  if (!trimmed) return ''
+
+  // Explicit UTR / Reference prefix anywhere at start (e.g. "UTR 412345678901", "Paid UTR: 4123 4567 8901")
+  const prefixed = trimmed.match(/^(?:paid|upi|payment|done)?\s*(?:utr|ref(?:erence)?|txn(?:\s*id)?)\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9\s-]{10,36})$/i)
+  if (prefixed?.[1]) {
+    const normalized = prefixed[1].replace(/[\s-]+/g, '')
+    if (/^[A-Za-z0-9]{12,32}$/.test(normalized)) {
+      return normalized
+    }
+  }
+
+  // Standalone 12-digit numeric UTR (allowing spaces like "4123 4567 8901" or trailing "paid"/"done")
+  const standalone = trimmed.match(/^(?:paid\s+)?(\d(?:[\s-]?\d){11})(?:\s+(?:paid|done|ok))?$/i)
+  if (standalone?.[1]) {
+    const digitsOnly = standalone[1].replace(/[\s-]+/g, '')
+    if (/^\d{12}$/.test(digitsOnly)) {
+      return digitsOnly
+    }
+  }
+
+  return ''
+}
 const acknowledgmentCommands = /^(?:ok(?:ay)?\s+)?(?:thank\s*you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|thx|ty|tq|ok|okay|k|noted|got\s*it|done|great|good|nice|awesome|fine|alright|bye|goodbye|welcome|🙏+|👍+|👌+)[!.\s]*$/i
 const errorFallbackButtons = [
   { id: 'op_availability', title: 'OP Availability' },
@@ -1981,8 +2007,7 @@ export function createWebhookRouter(prisma: PrismaClient) {
       ? await prisma.whatsAppBookingSession.findUnique({ where: { phone } })
       : null
 
-    const utrMatch = rawBody.match(utrReplyPattern)
-    const extractedUtr = utrMatch?.[1] ?? utrMatch?.[2] ?? ''
+    const extractedUtr = extractUtrFromWhatsAppMessage(rawBody)
     const isTextInputBookingStep = Boolean(
       activeSession && /^AWAITING_(?:NAME|GENDER|AGE|MOBILE|HEALTH_ISSUE|DEP_)/.test(activeSession.step),
     )
@@ -1999,16 +2024,57 @@ export function createWebhookRouter(prisma: PrismaClient) {
       }
       await clearSession(prisma, phone)
       const confirmedAppointment = utrResult.body.appointment
+      const doctorUser = (confirmedAppointment as { doctor?: { user?: { firstName: string; lastName: string } } } | null)?.doctor?.user
+      const specialtyName = (confirmedAppointment as { specialty?: { name?: string } } | null)?.specialty?.name
       const tokenText = confirmedAppointment?.tokenNumber ? `OP Token #${confirmedAppointment.tokenNumber}` : 'Your OP Token'
+      const doctorLine = doctorUser ? `\nDoctor: Dr. ${doctorUser.firstName} ${doctorUser.lastName}${specialtyName ? ` (${specialtyName})` : ''}` : ''
+      const scheduleLine = confirmedAppointment?.appointmentDate && confirmedAppointment?.startTime
+        ? `\nDate & Time: ${getClinicDateKey(new Date(confirmedAppointment.appointmentDate), 'UTC')} at ${format12HourTime(formatClinicTime(new Date(confirmedAppointment.startTime), timeZone))}`
+        : ''
       await notifyWhatsAppReply(
         phone,
-        `Payment Confirmed & OP Approved!\n${tokenText} is now CONFIRMED (UTR: ${extractedUtr}). Please arrive 10 minutes before your slot.`,
+        `Payment Confirmed & OP Approved!\nStatus: CONFIRMED (Fee Paid)\n${tokenText}${doctorLine}${scheduleLine}\nPayment Ref / UTR: ${extractedUtr}\nPlease arrive 10 minutes before your slot.`,
       )
       response.status(200).json({
         status: 'utr_confirmed',
         utr: extractedUtr,
         appointmentId: confirmedAppointment?.id ?? null,
       })
+      return
+    }
+
+    if (paymentStatusCheckCommands.test(rawBody) && !isTextInputBookingStep) {
+      const statusCheck = await checkWhatsAppPaymentStatusByPhone(prisma, phone)
+      if (!statusCheck.found) {
+        await notifyWhatsAppReply(
+          phone,
+          'No active OP booking was found for your number. Send "Hi" to book a new OP appointment.',
+        )
+        response.status(200).json({ status: 'payment_not_found' })
+        return
+      }
+
+      const appt = statusCheck.appointment
+      const dateStr = getClinicDateKey(new Date(appt.appointmentDate), 'UTC')
+      const timeLabel = format12HourTime(formatClinicTime(new Date(appt.startTime), timeZone))
+      const doctorName = `${appt.doctor.user.firstName} ${appt.doctor.user.lastName}`
+
+      if (statusCheck.paid) {
+        await clearSession(prisma, phone)
+        const ref = statusCheck.payment?.providerPaymentId || statusCheck.payment?.transactionId || ''
+        await notifyWhatsAppReply(
+          phone,
+          `Payment Verified & OP Confirmed!\nStatus: CONFIRMED · Fee Paid${ref ? ` (UTR: ${ref})` : ''}\nOP Token Number: #${appt.tokenNumber}\nDoctor: Dr. ${doctorName} (${appt.specialty.name})\nDate & Time: ${dateStr} at ${timeLabel}`,
+        )
+        response.status(200).json({ status: 'payment_verified', appointmentId: appt.id })
+        return
+      }
+
+      await notifyWhatsAppReply(
+        phone,
+        `Payment Pending (Not Verified Yet)\nOP Token #${appt.tokenNumber} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\n1. Pay & submit UTR (No Login): ${statusCheck.checkoutUrl}\n2. UPI ID: ${statusCheck.upiVpa}\n3. Or reply *UTR <12-digit reference>* here after paying.`,
+      )
+      response.status(200).json({ status: 'payment_pending', appointmentId: appt.id })
       return
     }
 
