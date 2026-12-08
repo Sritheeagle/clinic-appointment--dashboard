@@ -483,11 +483,13 @@ export async function confirmCapturedPayment(
     providerOrderId,
     providerPaymentId,
     appointmentId,
+    verificationSource = 'RAZORPAY',
   }: {
     paymentId?: string
     providerOrderId?: string
     providerPaymentId?: string
     appointmentId?: string
+    verificationSource?: string
   },
 ) {
   if (providerPaymentId && typeof prisma.payment?.findUnique === 'function') {
@@ -516,19 +518,49 @@ export async function confirmCapturedPayment(
       return { alreadyCaptured: true, payment: existing }
     }
 
+    if (typeof tx.payment?.findFirst === 'function') {
+      const siblingCaptured = await tx.payment.findFirst({
+        where: {
+          appointmentId: existing.appointmentId,
+          id: { not: existing.id },
+          status: PaymentStatus.CAPTURED,
+        },
+      })
+      if (siblingCaptured && siblingCaptured.id !== existing.id && siblingCaptured.status === PaymentStatus.CAPTURED) {
+        return { alreadyCaptured: true, payment: siblingCaptured }
+      }
+    }
+
+    const now = new Date()
     const updatedPayment = await tx.payment.update({
       where: { id: existing.id },
       data: {
         status: PaymentStatus.CAPTURED,
         ...(providerPaymentId ? { providerPaymentId, transactionId: providerPaymentId } : {}),
-        lastReconciledAt: new Date(),
+        paidAt: now,
+        verifiedSource: verificationSource,
+        lastReconciledAt: now,
         failureReason: null,
       },
     })
 
+    if (typeof tx.payment?.updateMany === 'function') {
+      await tx.payment.updateMany({
+        where: {
+          appointmentId: existing.appointmentId,
+          id: { not: existing.id },
+          status: { in: [PaymentStatus.CREATED, PaymentStatus.PENDING] },
+        },
+        data: {
+          status: PaymentStatus.EXPIRED,
+          failureReason: 'Superseded by captured payment',
+        },
+      })
+    }
+
     const existingAppointment = await tx.appointment.findUnique({
       where: { id: existing.appointmentId },
-      select: { id: true, status: true },
+      select: { id: true, status: true, consultationFeePaise: true },
     })
 
     if (!existingAppointment) {
@@ -539,6 +571,9 @@ export async function confirmCapturedPayment(
       where: { id: existing.appointmentId },
       data: {
         paymentStatus: PaymentStatus.CAPTURED,
+        ...((existingAppointment.consultationFeePaise ?? 0) <= 0 && updatedPayment.amountPaise
+          ? { consultationFeePaise: updatedPayment.amountPaise }
+          : {}),
         ...(existingAppointment.status === AppointmentStatus.PENDING
           ? { status: AppointmentStatus.CONFIRMED }
           : {}),
@@ -644,10 +679,15 @@ export async function reconcilePendingPayments(prisma: PrismaClient) {
         const result = await confirmCapturedPayment(prisma, {
           paymentId: payment.id,
           providerPaymentId,
+          verificationSource: 'RAZORPAY_RECONCILE',
         })
         if (result && !result.alreadyCaptured) {
           captured += 1
-          await sendPaymentConfirmedWhatsApp(result.appointment, result.payment)
+          const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
+            result.appointment?.patientMobile,
+            result.appointment?.patient?.phone,
+          ])
+          await sendPaymentConfirmedWhatsApp(result.appointment, result.payment, extraRecipients, prisma)
         }
       } else if (gatewayState.status === 'cancelled' || gatewayState.status === 'expired') {
         await markPaymentFailed(prisma, {
@@ -729,10 +769,11 @@ async function sendPaymentConfirmedWhatsApp(
     lastReconciledAt?: Date | null
   } | null,
   extraRecipients: Array<string | null | undefined> = [],
+  prismaClient?: PrismaClient,
 ) {
-  if (!appointment) return
+  if (!appointment) return false
   const meta = getMetaConfiguration()
-  if (!meta) return
+  if (!meta) return false
 
   const recipients = Array.from(new Set(
     [
@@ -743,7 +784,7 @@ async function sendPaymentConfirmedWhatsApp(
       .map((entry) => entry?.trim() || '')
       .filter(Boolean),
   ))
-  if (recipients.length === 0) return
+  if (recipients.length === 0) return false
 
   const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
   const dateStr = getClinicDateKey(appointment.appointmentDate, 'UTC')
@@ -756,13 +797,27 @@ async function sendPaymentConfirmedWhatsApp(
     paymentRef ? `Payment Ref: ${paymentRef}` : null,
     `Time: ${paidAt}`,
   ].filter(Boolean).join('\n')
-  const message = `Payment Receipt · Carepoint Clinic\nStatus: PAID & OP CONFIRMED\nOP Token Number: #${appointment.tokenNumber}\nDoctor: Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name})\nSchedule: ${dateStr} at ${timeStr}${receiptDetails ? `\n${receiptDetails}` : ''}`
+  const message = `OP Booking Confirmed!\nPayment Receipt · Carepoint Clinic\nStatus: PAID & OP CONFIRMED\nOP Token Number: #${appointment.tokenNumber}\nDoctor: Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name})\nSchedule: ${dateStr} at ${timeStr}${receiptDetails ? `\n${receiptDetails}` : ''}`
 
+  let sentCount = 0
   await Promise.all(
-    recipients.map((recipient) => sendWhatsAppTextMessage(meta, recipient, message).catch((err) => {
-      console.warn('Payment receipt WhatsApp delivery failed:', err instanceof Error ? err.message : 'unknown error')
-    })),
+    recipients.map((recipient) => sendWhatsAppTextMessage(meta, recipient, message)
+      .then(() => {
+        sentCount += 1
+      })
+      .catch((err) => {
+        console.warn('Payment receipt WhatsApp delivery failed:', err instanceof Error ? err.message : 'unknown error')
+      })),
   )
+
+  if (sentCount > 0 && payment?.id && typeof prismaClient?.payment?.update === 'function') {
+    await prismaClient.payment.update({
+      where: { id: payment.id },
+      data: { whatsappReceiptSentAt: new Date() },
+    }).catch(() => undefined)
+  }
+
+  return sentCount > 0
 }
 
 export async function verifyAppointmentPaymentByStaff(
@@ -807,9 +862,10 @@ export async function verifyAppointmentPaymentByStaff(
     const confirmed = await confirmCapturedPayment(prisma, {
       paymentId: existing.id,
       providerPaymentId: existing.providerPaymentId || cleanRef || `desk_${randomUUID().slice(0, 12)}`,
+      verificationSource: 'CLINIC_DESK',
     })
     if (confirmed && !confirmed.alreadyCaptured) {
-      await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
+      await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, [], prisma)
     }
     return {
       payment: confirmed?.payment ?? existing,
@@ -836,6 +892,8 @@ export async function verifyAppointmentPaymentByStaff(
         amountPaise: chargePaise,
         currency: 'INR',
         status: PaymentStatus.CAPTURED,
+        paidAt: new Date(),
+        verifiedSource: 'CLINIC_DESK',
         lastReconciledAt: new Date(),
       },
     })
@@ -863,7 +921,7 @@ export async function verifyAppointmentPaymentByStaff(
     return { payment, appointment: promotedAppointment }
   })
 
-  await sendPaymentConfirmedWhatsApp(createdResult.appointment, createdResult.payment)
+  await sendPaymentConfirmedWhatsApp(createdResult.appointment, createdResult.payment, [], prisma)
   return {
     payment: createdResult.payment,
     appointment: createdResult.appointment,
@@ -1773,15 +1831,27 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
       }
 
       if (typeof prisma.payment?.update === 'function') {
-        await prisma.payment.update({
-          where: { id: paymentRecord.id },
-          data: {
-            provider: 'RAZORPAY',
-            paymentMethod: 'RAZORPAY_CHECKOUT',
-            providerOrderId: orderResult.order.order_id,
-            transactionId: orderResult.order.order_id,
-            failureReason: null,
-          },
+        await prisma.$transaction(async (tx) => {
+          await tx.payment.update({
+            where: { id: paymentRecord.id },
+            data: {
+              status: PaymentStatus.PENDING,
+              provider: 'RAZORPAY',
+              paymentMethod: 'RAZORPAY_CHECKOUT',
+              providerOrderId: orderResult.order.order_id,
+              transactionId: orderResult.order.order_id,
+              failureReason: null,
+            },
+          })
+          if (typeof tx.appointment?.update === 'function') {
+            await tx.appointment.update({
+              where: { id: appointment.id },
+              data: {
+                paymentStatus: PaymentStatus.PENDING,
+                consultationFeePaise: chargePaise,
+              },
+            }).catch(() => undefined)
+          }
         })
       }
 
@@ -1813,6 +1883,7 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
 
   router.post('/verify-payment', paymentLimiter, async (request: Request, response: Response) => {
     const parsed = z.object({
+      appointmentId: z.string().uuid().optional(),
       razorpay_order_id: z.string().trim().min(1),
       razorpay_payment_id: z.string().trim().min(1),
       razorpay_signature: z.string().trim().min(1),
@@ -1838,35 +1909,48 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
       return
     }
 
-    const existingOrder = typeof prisma.payment?.findUnique === 'function'
+    let existingOrder = typeof prisma.payment?.findUnique === 'function'
       ? await prisma.payment.findUnique({
         where: { providerOrderId: parsed.data.razorpay_order_id },
       })
       : null
 
+    if (!existingOrder && parsed.data.appointmentId && typeof prisma.payment?.findFirst === 'function') {
+      existingOrder = await prisma.payment.findFirst({
+        where: { appointmentId: parsed.data.appointmentId },
+        orderBy: { createdAt: 'desc' },
+      })
+    }
+
     if (existingOrder) {
       if (typeof prisma.payment?.update === 'function') {
         await prisma.payment.update({
           where: { id: existingOrder.id },
-          data: { paymentMethod: 'RAZORPAY_CHECKOUT' },
+          data: {
+            paymentMethod: 'RAZORPAY_CHECKOUT',
+            providerOrderId: parsed.data.razorpay_order_id,
+          },
         }).catch(() => undefined)
       }
       const confirmed = await confirmCapturedPayment(prisma, {
         paymentId: existingOrder.id,
         providerPaymentId: parsed.data.razorpay_payment_id,
+        verificationSource: 'RAZORPAY_CHECKOUT',
       })
+      let whatsappReceiptSent = false
       if (confirmed && !confirmed.alreadyCaptured) {
         const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
           confirmed.appointment?.patientMobile,
           confirmed.appointment?.patient?.phone,
         ])
-        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients)
+        whatsappReceiptSent = await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients, prisma)
       }
 
       response.json({
         success: true,
         verified: true,
         status: 'CAPTURED',
+        whatsappReceiptSent,
         payment: confirmed?.payment ?? existingOrder,
         appointment: confirmed?.appointment ?? null,
         message: 'Payment verified & OP Token approved automatically!',
@@ -1929,13 +2013,14 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
         providerOrderId,
         providerPaymentId,
         appointmentId,
+        verificationSource: 'RAZORPAY_WEBHOOK',
       })
       if (confirmed && !confirmed.alreadyCaptured) {
         const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
           confirmed.appointment?.patientMobile,
           confirmed.appointment?.patient?.phone,
         ])
-        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients)
+        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients, prisma)
       }
       response.json({ status: confirmed?.alreadyCaptured ? 'idempotent_duplicate' : 'confirmed' })
       return

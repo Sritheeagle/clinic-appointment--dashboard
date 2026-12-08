@@ -594,10 +594,20 @@ test('verifyPaymentsSchemaAndForeignKeys confirms required columns and foreign k
           { column_name: 'transaction_id' },
           { column_name: 'user_id' },
           { column_name: 'appointment_id' },
+          { column_name: 'provider' },
+          { column_name: 'idempotency_key' },
+          { column_name: 'provider_order_id' },
+          { column_name: 'provider_payment_id' },
           { column_name: 'amount_paise' },
+          { column_name: 'currency' },
           { column_name: 'payment_method' },
           { column_name: 'status' },
+          { column_name: 'paid_at' },
+          { column_name: 'verified_source' },
+          { column_name: 'whatsapp_receipt_sent_at' },
+          { column_name: 'last_reconciled_at' },
           { column_name: 'created_at' },
+          { column_name: 'updated_at' },
         ]
       }
       return [
@@ -1240,6 +1250,282 @@ test('Razorpay Standard Checkout /api/create-order and /api/verify-payment enfor
       assert.equal((await orderPaidWh.json()).status, 'idempotent_duplicate')
     })
   } finally {
+    setRazorpayOrderCreatorForTest(null)
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
+test('Payment retry after FAILED resets status, expires stale siblings on capture, stamps WhatsApp receipt, and passes admin audit', async () => {
+  const prevEnv = {
+    JWT_SECRET: process.env.JWT_SECRET,
+    RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID,
+    RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  const origFetch = globalThis.fetch
+  const { setRazorpayOrderCreatorForTest, buildPublicPaymentSignature } = await import('./payments.ts')
+  const { metaCircuitBreaker } = await import('./resilience.ts')
+  metaCircuitBreaker.reset()
+  const jwt = (await import('jsonwebtoken')).default
+  const { createStatefulClinicPrisma } = await import('./doctor-patient-workflow.test.js')
+  const prevSkip = process.env.SKIP_WORKFLOW_TEST
+  process.env.SKIP_WORKFLOW_TEST = '1'
+  const prisma = createStatefulClinicPrisma()
+  if (prevSkip === undefined) delete process.env.SKIP_WORKFLOW_TEST
+  else process.env.SKIP_WORKFLOW_TEST = prevSkip
+
+  const admin = await prisma.user.create({
+    data: {
+      email: 'admin.audit@clinic.com',
+      passwordHash: 'hash',
+      firstName: 'Admin',
+      lastName: 'User',
+      role: 'ADMIN',
+      whatsappConsent: false,
+    },
+  })
+  const pat = await prisma.user.create({
+    data: {
+      email: 'retry.wa@patients.carepoint.local',
+      passwordHash: 'hash',
+      firstName: 'KVR',
+      lastName: 'Patient',
+      phone: '+919110573199',
+      role: 'PATIENT',
+      whatsappConsent: true,
+    },
+  })
+  const doc = await prisma.user.create({
+    data: {
+      email: 'doc.audit@clinic.com',
+      passwordHash: 'hash',
+      firstName: 'Priya',
+      lastName: 'Nair',
+      role: 'DOCTOR',
+      doctorProfile: { create: { specialtyId: prisma.specialties[0].id } },
+    },
+  })
+  const appt = await prisma.appointment.create({
+    data: {
+      patientId: pat.id,
+      doctorId: doc.doctorProfile.id,
+      specialtyId: prisma.specialties[0].id,
+      appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+      startTime: new Date('2026-12-09T05:15:00.000Z'),
+      endTime: new Date('2026-12-09T05:30:00.000Z'),
+      status: 'PENDING',
+      tokenNumber: 9,
+      consultationFeePaise: 200,
+      paymentStatus: 'FAILED',
+    },
+  })
+  const stalePayment = await prisma.payment.create({
+    data: {
+      appointmentId: appt.id,
+      userId: pat.id,
+      transactionId: 'order_pending_old',
+      provider: 'RAZORPAY_PENDING',
+      paymentMethod: 'RAZORPAY_PENDING',
+      idempotencyKey: `oppay_${appt.id}_old`,
+      providerOrderId: 'order_pending_old',
+      amountPaise: 200,
+      currency: 'INR',
+      status: 'PENDING',
+    },
+  })
+  stalePayment.createdAt = new Date(Date.now() - 60_000)
+  const retryPayment = await prisma.payment.create({
+    data: {
+      appointmentId: appt.id,
+      userId: pat.id,
+      transactionId: 'order_failed_1',
+      provider: 'RAZORPAY',
+      paymentMethod: 'RAZORPAY_CHECKOUT',
+      idempotencyKey: `oppay_${appt.id}_retry`,
+      providerOrderId: 'order_failed_1',
+      amountPaise: 200,
+      currency: 'INR',
+      status: 'FAILED',
+      failureReason: 'Initial attempt failed',
+    },
+  })
+  const origFindFirstPayment = prisma.payment.findFirst
+  prisma.payment.findFirst = async (args) => {
+    const where = args?.where ?? {}
+    if (args?.orderBy?.createdAt === 'desc' && where.appointmentId) {
+      const candidates = prisma.payments
+        .filter((row) => (
+          row.appointmentId === where.appointmentId
+          && (!where.id?.not || row.id !== where.id.not)
+          && (!where.status || (typeof where.status === 'string' ? row.status === where.status : where.status.in?.includes(row.status)))
+        ))
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      return candidates[0] ?? null
+    }
+    return origFindFirstPayment(args)
+  }
+  prisma.payment.findMany = async () => prisma.payments.map((row) => {
+    const linkedAppt = prisma.appointments.find((a) => a.id === row.appointmentId)
+    const linkedPat = linkedAppt ? prisma.users.find((u) => u.id === linkedAppt.patientId) : null
+    return {
+      ...row,
+      appointment: linkedAppt
+        ? {
+          ...linkedAppt,
+          patient: linkedPat ? { firstName: linkedPat.firstName, lastName: linkedPat.lastName, email: linkedPat.email } : null,
+          notifications: prisma.outbox?.filter((n) => n.appointmentId === linkedAppt.id) ?? [],
+        }
+        : null,
+    }
+  })
+  prisma.payment.updateMany = async ({ where, data }) => {
+    let count = 0
+    for (const row of prisma.payments) {
+      const matchAppt = !where?.appointmentId || row.appointmentId === where.appointmentId
+      const matchNotId = !where?.id?.not || row.id !== where.id.not
+      const matchStatus = !where?.status?.in || where.status.in.includes(row.status)
+      if (matchAppt && matchNotId && matchStatus) {
+        Object.assign(row, data)
+        count += 1
+      }
+    }
+    return { count }
+  }
+  const origQueryRaw = prisma.$queryRaw
+  prisma.$queryRaw = async (strings, ...values) => {
+    const sql = Array.isArray(strings) ? strings.join(' ') : String(strings)
+    if (sql.includes('information_schema.columns')) {
+      return [
+        { column_name: 'id' },
+        { column_name: 'transaction_id' },
+        { column_name: 'user_id' },
+        { column_name: 'appointment_id' },
+        { column_name: 'provider' },
+        { column_name: 'idempotency_key' },
+        { column_name: 'provider_order_id' },
+        { column_name: 'provider_payment_id' },
+        { column_name: 'amount_paise' },
+        { column_name: 'currency' },
+        { column_name: 'payment_method' },
+        { column_name: 'status' },
+        { column_name: 'paid_at' },
+        { column_name: 'verified_source' },
+        { column_name: 'whatsapp_receipt_sent_at' },
+        { column_name: 'last_reconciled_at' },
+        { column_name: 'created_at' },
+        { column_name: 'updated_at' },
+      ]
+    }
+    if (sql.includes('information_schema.table_constraints')) {
+      return [
+        {
+          constraint_name: 'clinic_payments_appointment_id_fkey',
+          column_name: 'appointment_id',
+          foreign_table_name: 'clinic_appointments',
+          foreign_column_name: 'id',
+        },
+        {
+          constraint_name: 'clinic_payments_user_id_fkey',
+          column_name: 'user_id',
+          foreign_table_name: 'clinic_users',
+          foreign_column_name: 'id',
+        },
+      ]
+    }
+    if (sql.includes('_prisma_migrations')) {
+      return [{ migration_name: '20261208230000_payment_schema_integrity_and_sync', finished_at: new Date() }]
+    }
+    return origQueryRaw ? origQueryRaw(strings, ...values) : []
+  }
+
+  const sentMessages = []
+  try {
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_retry_key'
+    process.env.RAZORPAY_KEY_SECRET = 'retry_secret_32_bytes_for_razorpay'
+    process.env.META_ACCESS_TOKEN = 'test-meta-token'
+    process.env.META_PHONE_NUMBER_ID = '1559643890556952'
+    process.env.META_GRAPH_API_VERSION = 'v25.0'
+    process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+    process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+    process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
+
+    setRazorpayOrderCreatorForTest(async (_cfg, params) => ({
+      id: 'order_retry_live_909',
+      amount: params.amount,
+      currency: params.currency,
+    }))
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('graph.facebook.com')) {
+        sentMessages.push(JSON.parse(String(init.body)))
+        return new Response(JSON.stringify({ messages: [{ id: 'wamid.retry.1' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return origFetch(url, init)
+    }
+
+    await withApp(prisma, async (baseUrl) => {
+      const sig = buildPublicPaymentSignature(appt.id)
+      const orderRes = await fetch(`${baseUrl}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId: appt.id, sig }),
+      })
+      assert.equal(orderRes.status, 200)
+      assert.equal(retryPayment.status, 'PENDING')
+      assert.equal(prisma.appointments[0].paymentStatus, 'PENDING')
+
+      const goodSig = createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .update('order_retry_live_909|pay_retry_live_909')
+        .digest('hex')
+      const verifyRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appointmentId: appt.id,
+          razorpay_order_id: 'order_retry_live_909',
+          razorpay_payment_id: 'pay_retry_live_909',
+          razorpay_signature: goodSig,
+        }),
+      })
+      assert.equal(verifyRes.status, 200)
+      const verifyJson = await verifyRes.json()
+      assert.equal(verifyJson.whatsappReceiptSent, true)
+      assert.equal(retryPayment.status, 'CAPTURED')
+      assert.equal(retryPayment.verifiedSource, 'RAZORPAY_CHECKOUT')
+      assert.ok(retryPayment.paidAt)
+      assert.ok(retryPayment.whatsappReceiptSentAt)
+      assert.equal(stalePayment.status, 'EXPIRED')
+      assert.equal(prisma.appointments[0].status, 'CONFIRMED')
+      assert.equal(prisma.appointments[0].paymentStatus, 'CAPTURED')
+      assert.ok(sentMessages.some((msg) => msg.text?.body?.includes('PAID & OP CONFIRMED') && msg.text?.body?.includes('Token Number: #9')))
+
+      const adminToken = jwt.sign(
+        { role: 'ADMIN' },
+        process.env.JWT_SECRET,
+        { subject: admin.id, issuer: 'clinic-api', audience: 'clinic-web' },
+      )
+      const auditRes = await fetch(`${baseUrl}/api/admin/payments/audit`, {
+        headers: { Cookie: `clinic_session=${adminToken}` },
+      })
+      assert.equal(auditRes.status, 200)
+      const auditJson = await auditRes.json()
+      assert.equal(auditJson.schema.ok, true)
+      assert.equal(auditJson.totals.syncMismatches, 0)
+      assert.equal(auditJson.totals.duplicateCapturedCount, 0)
+      assert.equal(auditJson.totals.legacyUpiIntentCount, 0)
+    })
+  } finally {
+    globalThis.fetch = origFetch
     setRazorpayOrderCreatorForTest(null)
     for (const [key, value] of Object.entries(prevEnv)) {
       if (value === undefined) delete process.env[key]

@@ -128,6 +128,7 @@ export async function startRazorpayStandardCheckout({
           const verified = await api('/api/verify-payment', {
             method: 'POST',
             body: JSON.stringify({
+              ...(appointmentId ? { appointmentId } : {}),
               razorpay_order_id: checkoutResponse.razorpay_order_id,
               razorpay_payment_id: checkoutResponse.razorpay_payment_id,
               razorpay_signature: checkoutResponse.razorpay_signature,

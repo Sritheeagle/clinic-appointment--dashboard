@@ -21,10 +21,20 @@ const requiredPaymentColumns = [
   'transaction_id',
   'user_id',
   'appointment_id',
+  'provider',
+  'idempotency_key',
+  'provider_order_id',
+  'provider_payment_id',
   'amount_paise',
+  'currency',
   'payment_method',
   'status',
+  'paid_at',
+  'verified_source',
+  'whatsapp_receipt_sent_at',
+  'last_reconciled_at',
   'created_at',
+  'updated_at',
 ]
 
 const expectedForeignKeys = [

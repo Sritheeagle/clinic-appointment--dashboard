@@ -1,8 +1,9 @@
 import bcrypt from 'bcryptjs'
-import { AppointmentStatus, UserRole, type PrismaClient } from './generated/prisma/client.js'
+import { AppointmentStatus, PaymentStatus, UserRole, type PrismaClient } from './generated/prisma/client.js'
 import { Router } from 'express'
 import { z } from 'zod'
 import { authenticate, authorize } from './auth.js'
+import { verifyPaymentsSchemaAndForeignKeys } from './db-verify.js'
 import { getClinicDateKey } from './time.js'
 
 const specialtySchema = z.object({
@@ -602,16 +603,179 @@ export function createAdminRouter(prisma: PrismaClient) {
         },
       })
 
+      let expiredCancelledPaymentsCount = 0
+      if (typeof transaction.payment?.updateMany === 'function') {
+        const expiredCancelled = await transaction.payment.updateMany({
+          where: {
+            status: { in: [PaymentStatus.CREATED, PaymentStatus.PENDING] },
+            appointment: { status: { in: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] } },
+          },
+          data: {
+            status: PaymentStatus.EXPIRED,
+            failureReason: 'Appointment cancelled or expired',
+          },
+        }).catch(() => ({ count: 0 }))
+        expiredCancelledPaymentsCount = expiredCancelled.count
+      }
+
+      let clearedLegacyUpiCount = 0
+      if (typeof transaction.payment?.updateMany === 'function') {
+        const clearedUpi = await transaction.payment.updateMany({
+          where: {
+            upiIntentUrl: { not: null },
+          },
+          data: {
+            upiIntentUrl: null,
+          },
+        }).catch(() => ({ count: 0 }))
+        clearedLegacyUpiCount = clearedUpi.count
+      }
+
       return {
         deletedUsersCount,
         deletedAppointmentCount,
         deletedHistoryCount,
         deletedSessionsCount,
         deletedSpecialtiesCount: deletedSpecialties.count,
+        expiredCancelledPaymentsCount,
+        clearedLegacyUpiCount,
       }
     })
 
     response.status(200).json({ cleaned: true, ...summary })
+  })
+
+  router.get('/payments/audit', async (_request, response) => {
+    const schemaReport = await verifyPaymentsSchemaAndForeignKeys(prisma)
+
+    const migrations = typeof prisma.$queryRaw === 'function'
+      ? await prisma.$queryRaw<Array<{ migration_name?: string; finished_at?: Date | null }>>`
+        SELECT migration_name, finished_at
+        FROM "_prisma_migrations"
+        WHERE rolled_back_at IS NULL
+        ORDER BY finished_at DESC NULLS LAST, started_at DESC
+        LIMIT 25
+      `.catch(() => [])
+      : []
+
+    const [payments, appointments, demoUsersCount] = await Promise.all([
+      typeof prisma.payment?.findMany === 'function'
+        ? prisma.payment.findMany({
+          take: 50,
+          orderBy: { createdAt: 'desc' },
+          select: {
+            id: true,
+            appointmentId: true,
+            transactionId: true,
+            provider: true,
+            paymentMethod: true,
+            providerOrderId: true,
+            providerPaymentId: true,
+            amountPaise: true,
+            status: true,
+            verifiedSource: true,
+            paidAt: true,
+            whatsappReceiptSentAt: true,
+            upiIntentUrl: true,
+            failureReason: true,
+            createdAt: true,
+            appointment: {
+              select: {
+                id: true,
+                tokenNumber: true,
+                status: true,
+                paymentStatus: true,
+                appointmentDate: true,
+                isEmergency: true,
+                patient: { select: { firstName: true, lastName: true, email: true } },
+                notifications: {
+                  select: { type: true, status: true, sentAt: true, lastError: true },
+                },
+              },
+            },
+          },
+        })
+        : Promise.resolve([]),
+      typeof prisma.appointment?.findMany === 'function'
+        ? prisma.appointment.findMany({
+          select: { id: true, status: true, paymentStatus: true },
+        })
+        : Promise.resolve([]),
+      typeof prisma.user?.count === 'function'
+        ? prisma.user.count({
+          where: {
+            role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
+            OR: [
+              { email: { endsWith: '.invalid' } },
+              { email: { endsWith: '@carepoint.example' } },
+              { email: { endsWith: '@example.com' } },
+              { email: { startsWith: 'race.patient.' } },
+              { email: { startsWith: 'whatsapp.1555' } },
+              { firstName: 'WhatsApp', lastName: 'Test', role: UserRole.PATIENT },
+            ],
+          },
+        }).catch(() => 0)
+        : Promise.resolve(0),
+    ])
+
+    const paymentCountsByStatus: Record<string, number> = {}
+    const paymentCountsByProvider: Record<string, number> = {}
+    const capturedByAppointment = new Map<string, number>()
+
+    for (const row of payments) {
+      paymentCountsByStatus[row.status] = (paymentCountsByStatus[row.status] ?? 0) + 1
+      paymentCountsByProvider[row.provider] = (paymentCountsByProvider[row.provider] ?? 0) + 1
+      if (row.status === PaymentStatus.CAPTURED) {
+        capturedByAppointment.set(row.appointmentId, (capturedByAppointment.get(row.appointmentId) ?? 0) + 1)
+      }
+    }
+
+    const syncMismatches = payments.filter((row) => (
+      row.status === PaymentStatus.CAPTURED
+      && (row.appointment?.paymentStatus !== PaymentStatus.CAPTURED || row.appointment?.status === AppointmentStatus.PENDING)
+    )).length
+    const duplicateCapturedCount = Array.from(capturedByAppointment.values()).filter((count) => count > 1).length
+    const legacyUpiIntentCount = payments.filter((row) => Boolean(row.upiIntentUrl)).length
+
+    response.json({
+      schema: schemaReport,
+      appliedMigrations: migrations.map((entry) => ({
+        name: entry.migration_name ?? 'unknown',
+        finishedAt: entry.finished_at ?? null,
+      })),
+      demoUsersRemaining: demoUsersCount,
+      totals: {
+        inspectedPayments: payments.length,
+        totalAppointments: appointments.length,
+        paymentCountsByStatus,
+        paymentCountsByProvider,
+        syncMismatches,
+        duplicateCapturedCount,
+        legacyUpiIntentCount,
+      },
+      recentPayments: payments.slice(0, 20).map((row) => ({
+        id: row.id,
+        appointmentId: row.appointmentId,
+        tokenNumber: row.appointment?.tokenNumber ?? null,
+        patientFirstName: row.appointment?.patient?.firstName ?? null,
+        isDemoPatient: Boolean(row.appointment?.patient?.email?.endsWith('@example.com')),
+        appointmentStatus: row.appointment?.status ?? null,
+        appointmentPaymentStatus: row.appointment?.paymentStatus ?? null,
+        paymentStatus: row.status,
+        provider: row.provider,
+        paymentMethod: row.paymentMethod,
+        verifiedSource: row.verifiedSource ?? null,
+        amountPaise: row.amountPaise,
+        hasOrderId: Boolean(row.providerOrderId),
+        hasPaymentId: Boolean(row.providerPaymentId),
+        paidAt: row.paidAt ?? null,
+        whatsappReceiptSentAt: row.whatsappReceiptSentAt ?? null,
+        bookingConfirmationOutbox: row.appointment?.notifications
+          ?.filter((n) => n.type === 'BOOKING_CONFIRMATION')
+          ?.map((n) => ({ status: n.status, sentAt: n.sentAt, lastError: n.lastError })) ?? [],
+        createdAt: row.createdAt,
+      })),
+    })
   })
 
   router.get('/password-reset-requests', async (_request, response) => {

@@ -9,7 +9,6 @@ import { formatClinicTime } from './time.js'
 type Transaction = Prisma.TransactionClient
 
 const activeQueueStatuses: AppointmentStatus[] = [AppointmentStatus.IN_QUEUE]
-const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
 
 function notificationPayload(appointment: {
   id: string
@@ -23,6 +22,8 @@ function notificationPayload(appointment: {
   if (!appointment.patient.whatsappConsent || !appointment.patient.phone || !getMetaConfiguration()) {
     return null
   }
+
+  const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
 
   return {
     to: appointment.patient.phone,
