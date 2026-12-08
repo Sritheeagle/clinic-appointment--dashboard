@@ -383,12 +383,16 @@ test('patient appointments endpoint selects only required dashboard fields', asy
       appointmentDate: true,
       startTime: true,
       status: true,
+      isEmergency: true,
       tokenNumber: true,
+      dependantId: true,
       patientGender: true,
       patientAge: true,
       healthIssue: true,
+      vitals: true,
       estimatedStartTime: true,
       patient: { select: { id: true } },
+      dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
       doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
       specialty: { select: { id: true, name: true } },
       medicalHistory: {
@@ -724,4 +728,199 @@ test('doctor call-next promotes confirmed patient and sends WhatsApp room alert 
       else process.env[key] = value
     }
   }
+})
+
+test('doctor call-next prioritizes isEmergency tokens ahead of lower regular token numbers', async () => {
+  const { default: jwt } = await import('jsonwebtoken')
+  const doctorUserId = '55555555-5555-4555-8555-555555555551'
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const now = new Date()
+
+  const appointments = [
+    {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+      patientId: '98cbf21d-856c-4c48-b65c-3fcf4bca1bb1',
+      doctorId,
+      specialtyId,
+      appointmentDate: now,
+      startTime: new Date(now.getTime() + 10 * 60_000),
+      endTime: new Date(now.getTime() + 25 * 60_000),
+      status: 'CONFIRMED',
+      isEmergency: false,
+      tokenNumber: 1,
+      dependantId: null,
+      patientGender: 'Male',
+      patientAge: 40,
+      patientMobile: null,
+      healthIssue: 'Routine checkup',
+      vitals: null,
+      estimatedStartTime: null,
+      patient: { id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bb1', firstName: 'Regular', lastName: 'Patient', phone: null, whatsappConsent: false },
+      dependant: null,
+      doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
+      specialty: { id: specialtyId, name: 'Dentistry' },
+      medicalHistory: null,
+    },
+    {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+      patientId: '98cbf21d-856c-4c48-b65c-3fcf4bca1bb2',
+      doctorId,
+      specialtyId,
+      appointmentDate: now,
+      startTime: new Date(now.getTime() + 30 * 60_000),
+      endTime: new Date(now.getTime() + 45 * 60_000),
+      status: 'CONFIRMED',
+      isEmergency: true,
+      tokenNumber: 9,
+      dependantId: null,
+      patientGender: 'Female',
+      patientAge: 52,
+      patientMobile: null,
+      healthIssue: 'Severe chest pain',
+      vitals: 'BP 170/100, Pulse 118',
+      estimatedStartTime: null,
+      patient: { id: '98cbf21d-856c-4c48-b65c-3fcf4bca1bb2', firstName: 'Urgent', lastName: 'Case', phone: null, whatsappConsent: false },
+      dependant: null,
+      doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
+      specialty: { id: specialtyId, name: 'Dentistry' },
+      medicalHistory: null,
+    },
+  ]
+
+  let calledAppointmentId = null
+  const prisma = {
+    doctorProfile: {
+      findUnique: async () => ({
+        id: doctorId,
+        userId: doctorUserId,
+        averageConsultationMinutes: 15,
+        isAvailable: true,
+        user: { firstName: 'Maya', lastName: 'Sen' },
+      }),
+    },
+    doctorQueueDay: { findUnique: async () => null },
+    appointment: {
+      findMany: async () => [...appointments],
+      findFirst: async () => null,
+      update: async ({ where, data }) => {
+        calledAppointmentId = where.id
+        const found = appointments.find((entry) => entry.id === where.id)
+        Object.assign(found, data)
+        return found
+      },
+    },
+    notificationOutbox: { createMany: async () => ({ count: 0 }) },
+    $queryRaw: async () => [{ id: doctorId }],
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const doctorToken = jwt.sign(
+    { role: 'DOCTOR' },
+    process.env.JWT_SECRET,
+    { subject: doctorUserId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/doctor/call-next`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${doctorToken}` },
+    })
+    const payload = await response.json()
+
+    assert.equal(response.status, 200)
+    assert.equal(calledAppointmentId, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2')
+    assert.equal(payload.appointment.isEmergency, true)
+    assert.equal(payload.appointment.tokenNumber, 9)
+  })
+})
+
+test('patient can create and list dependants and staff can resolve help desk tickets', async () => {
+  const { default: jwt } = await import('jsonwebtoken')
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const staffId = '55555555-5555-4555-8555-555555555599'
+  const dependants = []
+  const helpDeskTickets = [
+    {
+      id: '77777777-7777-4777-8777-777777777771',
+      userId: patientId,
+      phone: '+919876543210',
+      patientName: 'Asha Rao',
+      lastMessage: 'Contact Staff',
+      botStep: 'AWAITING_DOCTOR_OR_DATE',
+      status: 'OPEN',
+      createdAt: new Date(),
+      resolvedAt: null,
+      resolvedByUserId: null,
+    },
+  ]
+
+  const prisma = {
+    dependant: {
+      findMany: async ({ where }) => dependants.filter((entry) => entry.userId === where.userId),
+      create: async ({ data }) => {
+        const created = {
+          id: '66666666-6666-4666-8666-666666666661',
+          createdAt: new Date(),
+          ...data,
+        }
+        dependants.push(created)
+        return created
+      },
+    },
+    helpDeskTicket: {
+      findMany: async () => helpDeskTickets,
+      findUnique: async ({ where }) => helpDeskTickets.find((entry) => entry.id === where.id) ?? null,
+      update: async ({ where, data }) => {
+        const found = helpDeskTickets.find((entry) => entry.id === where.id)
+        Object.assign(found, data)
+        return found
+      },
+    },
+    whatsAppBookingSession: {
+      updateMany: async () => ({ count: 1 }),
+    },
+  }
+
+  const patientToken = jwt.sign(
+    { role: 'PATIENT' },
+    process.env.JWT_SECRET,
+    { subject: patientId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+  const staffToken = jwt.sign(
+    { role: 'STAFF' },
+    process.env.JWT_SECRET,
+    { subject: staffId, issuer: 'clinic-api', audience: 'clinic-web' },
+  )
+
+  await withApp(prisma, async (baseUrl) => {
+    const createDepRes = await fetch(`${baseUrl}/api/dependants`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fullName: 'Rohan Rao', relationship: 'Son', gender: 'Male', age: 8 }),
+    })
+    assert.equal(createDepRes.status, 201)
+
+    const listDepRes = await fetch(`${baseUrl}/api/dependants`, {
+      headers: { Cookie: `clinic_session=${patientToken}` },
+    })
+    const listDepPayload = await listDepRes.json()
+    assert.equal(listDepPayload.dependants.length, 1)
+    assert.equal(listDepPayload.dependants[0].fullName, 'Rohan Rao')
+
+    const listTicketsRes = await fetch(`${baseUrl}/api/help-desk`, {
+      headers: { Cookie: `clinic_session=${staffToken}` },
+    })
+    assert.equal(listTicketsRes.status, 200)
+    const listTicketsPayload = await listTicketsRes.json()
+    assert.equal(listTicketsPayload.tickets[0].status, 'OPEN')
+
+    const resolveRes = await fetch(`${baseUrl}/api/help-desk/77777777-7777-4777-8777-777777777771/resolve`, {
+      method: 'PATCH',
+      headers: { Cookie: `clinic_session=${staffToken}` },
+    })
+    assert.equal(resolveRes.status, 200)
+    const resolvedPayload = await resolveRes.json()
+    assert.equal(resolvedPayload.ticket.status, 'RESOLVED')
+  })
 })

@@ -56,11 +56,29 @@ model User {
 
   doctorProfile         DoctorProfile?
   appointments          Appointment[]          @relation("PatientAppointments")
+  dependants            Dependant[]
   medicalHistory        MedicalHistory[]
   passwordResetRequests PasswordResetRequest[]
+  helpDeskTickets       HelpDeskTicket[]
 
   @@index([role, isActive])
   @@map("clinic_users")
+}
+
+model Dependant {
+  id           String        @id @default(uuid()) @db.Uuid
+  userId       String        @map("user_id") @db.Uuid
+  fullName     String        @map("full_name") @db.VarChar(160)
+  age          Int?          @db.SmallInt
+  gender       String?       @db.VarChar(30)
+  relationship String        @db.VarChar(50)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appointments Appointment[]
+
+  @@index([userId])
+  @@map("clinic_dependants")
 }
 
 model Specialty {
@@ -117,17 +135,21 @@ model Appointment {
   startTime          DateTime          @map("start_time") @db.Timestamptz(3)
   endTime            DateTime          @map("end_time") @db.Timestamptz(3)
   status             AppointmentStatus @default(CONFIRMED)
+  isEmergency        Boolean           @default(false) @map("is_emergency")
   tokenNumber        Int               @map("token_number")
+  dependantId        String?           @map("dependant_id") @db.Uuid
   patientGender      String?           @map("patient_gender") @db.VarChar(30)
   patientAge         Int?              @map("patient_age") @db.SmallInt
   patientMobile      String?           @map("patient_mobile") @db.VarChar(20)
   healthIssue        String?           @map("health_issue") @db.Text
+  vitals             String?           @db.Text
   estimatedStartTime DateTime?         @map("estimated_start_time") @db.Timestamptz(3)
   delayNotifiedAt    DateTime?         @map("delay_notified_at") @db.Timestamptz(3)
   createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt          DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   patient       User                 @relation("PatientAppointments", fields: [patientId], references: [id], onDelete: Restrict)
+  dependant     Dependant?           @relation(fields: [dependantId], references: [id], onDelete: SetNull)
   doctor        DoctorProfile        @relation(fields: [doctorId], references: [id], onDelete: Restrict)
   specialty     Specialty            @relation(fields: [specialtyId], references: [id], onDelete: Restrict)
   notifications NotificationOutbox[]
@@ -135,6 +157,7 @@ model Appointment {
 
   @@unique([doctorId, appointmentDate, tokenNumber])
   @@index([doctorId, appointmentDate, status, tokenNumber])
+  @@index([doctorId, appointmentDate, isEmergency, startTime, tokenNumber])
   @@index([patientId, appointmentDate])
   @@index([patientId, appointmentDate, startTime, tokenNumber])
   @@index([appointmentDate, status])
@@ -192,18 +215,40 @@ model NotificationOutbox {
 }
 
 model WhatsAppBookingSession {
-  phone           String   @id @db.VarChar(20)
-  step            String   @db.VarChar(40)
-  doctorId        String   @map("doctor_id") @db.Uuid
-  appointmentDate String   @map("appointment_date") @db.VarChar(10)
-  appointmentTime String   @map("appointment_time") @db.VarChar(5)
-  patientName     String?  @map("patient_name") @db.VarChar(160)
-  patientGender   String?  @map("patient_gender") @db.VarChar(30)
-  patientAge      Int?     @map("patient_age") @db.SmallInt
-  patientMobile   String?  @map("patient_mobile") @db.VarChar(20)
-  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  phone               String   @id @db.VarChar(20)
+  step                String   @db.VarChar(40)
+  doctorId            String?  @map("doctor_id") @db.Uuid
+  appointmentDate     String?  @map("appointment_date") @db.VarChar(10)
+  appointmentTime     String?  @map("appointment_time") @db.VarChar(5)
+  isEmergency         Boolean  @default(false) @map("is_emergency")
+  dependantId         String?  @map("dependant_id") @db.Uuid
+  pendingRelationship String?  @map("pending_relationship") @db.VarChar(50)
+  pendingVitals       String?  @map("pending_vitals") @db.Text
+  patientName         String?  @map("patient_name") @db.VarChar(160)
+  patientGender       String?  @map("patient_gender") @db.VarChar(30)
+  patientAge          Int?     @map("patient_age") @db.SmallInt
+  patientMobile       String?  @map("patient_mobile") @db.VarChar(20)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("clinic_whatsapp_sessions")
+}
+
+model HelpDeskTicket {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String?   @map("user_id") @db.Uuid
+  phone            String    @db.VarChar(20)
+  patientName      String?   @map("patient_name") @db.VarChar(160)
+  lastMessage      String?   @map("last_message") @db.Text
+  botStep          String?   @map("bot_step") @db.VarChar(40)
+  status           String    @default("OPEN") @db.VarChar(20)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz(3)
+  resolvedByUserId String?   @map("resolved_by_user_id") @db.Uuid
+  user             User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([phone, status])
+  @@map("clinic_help_desk_tickets")
 }
 
 model PasswordResetRequest {

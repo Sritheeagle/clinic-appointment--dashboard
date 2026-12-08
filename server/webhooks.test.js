@@ -47,9 +47,17 @@ function buildInteractiveWebhook(interactive, from = '919876543210', name = 'Ash
   }
 }
 
-function createInMemoryWebhookPrisma({ doctorId, specialtyId, patientId, existingUsersByPhone }) {
+function createInMemoryWebhookPrisma({
+  doctorId,
+  specialtyId,
+  patientId,
+  existingUsersByPhone,
+  completedHistory = [],
+}) {
   const sessions = new Map()
   const appointments = []
+  const dependants = []
+  const helpDeskTickets = []
   const schedule = {
     startTime: new Date('1970-01-01T09:00:00.000Z'),
     endTime: new Date('1970-01-01T17:00:00.000Z'),
@@ -69,6 +77,8 @@ function createInMemoryWebhookPrisma({ doctorId, specialtyId, patientId, existin
   const prisma = {
     sessions,
     appointments,
+    dependants,
+    helpDeskTickets,
     whatsAppBookingSession: {
       findUnique: async ({ where }) => sessions.get(where.phone) ?? null,
       upsert: async ({ where, create, update }) => {
@@ -124,8 +134,16 @@ function createInMemoryWebhookPrisma({ doctorId, specialtyId, patientId, existin
     },
     appointment: {
       findMany: async () => [],
-      findFirst: async () => (appointments.length ? { tokenNumber: appointments.length } : null),
+      findFirst: async ({ where } = {}) => {
+        if (where?.status === 'COMPLETED') {
+          return completedHistory.find((entry) => !where.patientId || entry.patientId === where.patientId) ?? null
+        }
+        return appointments.length ? { tokenNumber: appointments.length } : null
+      },
       create: async ({ data }) => {
+        const dep = data.dependantId
+          ? dependants.find((entry) => entry.id === data.dependantId) ?? null
+          : null
         const record = {
           id: `11111111-1111-4111-8111-11111111111${appointments.length + 1}`,
           ...data,
@@ -137,11 +155,38 @@ function createInMemoryWebhookPrisma({ doctorId, specialtyId, patientId, existin
             phone: data.patientMobile ?? '+919876543210',
             whatsappConsent: true,
           },
+          dependant: dep,
           doctor: { id: doctorId, user: { firstName: 'Maya', lastName: 'Sen' } },
           specialty: { id: specialtyId, name: 'Dentistry' },
         }
         appointments.push(record)
         return record
+      },
+    },
+    dependant: {
+      findMany: async ({ where }) => dependants.filter((entry) => entry.userId === where.userId),
+      findFirst: async ({ where }) => dependants.find((entry) => entry.id === where.id && entry.userId === where.userId) ?? null,
+      create: async ({ data }) => {
+        const created = {
+          id: `dddddddd-dddd-4ddd-8ddd-ddddddddddd${dependants.length + 1}`,
+          createdAt: new Date(),
+          ...data,
+        }
+        dependants.push(created)
+        return created
+      },
+    },
+    helpDeskTicket: {
+      create: async ({ data }) => {
+        const created = {
+          id: `eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee${helpDeskTickets.length + 1}`,
+          createdAt: new Date(),
+          resolvedAt: null,
+          resolvedByUserId: null,
+          ...data,
+        }
+        helpDeskTickets.push(created)
+        return created
       },
     },
     notificationOutbox: {
@@ -576,5 +621,193 @@ test('WhatsApp patient details are strictly isolated to the chosen doctor in que
     assert.equal(docBQueue.upcomingQueue[0].patientGender, 'Female')
     assert.equal(docBQueue.upcomingQueue[0].patientAge, 31)
     assert.equal(docBQueue.upcomingQueue[0].healthIssue, 'Migraine')
+  })
+})
+
+test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency OP, Family OP, Session Recovery, and Help Desk', async () => {
+  const doctorId = 'c8cc692b-553b-44e1-b731-6e25b4bde0a8'
+  const specialtyId = '00000000-0000-4000-8000-000000000003'
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1bbf'
+  const existingUsersByPhone = new Map([
+    ['+919876543210', {
+      id: patientId,
+      firstName: 'Asha',
+      lastName: 'Rao',
+      phone: '+919876543210',
+      role: 'PATIENT',
+      isActive: true,
+    }],
+  ])
+
+  const completedHistory = [{
+    patientId,
+    doctorId,
+    patientGender: 'Female',
+    patientAge: 34,
+    healthIssue: 'Follow-up check',
+  }]
+
+  const prisma = createInMemoryWebhookPrisma({
+    doctorId,
+    specialtyId,
+    patientId,
+    existingUsersByPhone,
+    completedHistory,
+  })
+  const futureDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10)
+
+  await withApp(prisma, async (baseUrl) => {
+    // 1. Returning patient selects slot and skips straight to AWAITING_HEALTH_ISSUE
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: `doc:${doctorId}:${futureDate}`, title: 'Dr. Maya Sen' },
+      })),
+    })
+    const pickSlotRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: `slot:${doctorId}:${futureDate}:09:30`, title: '09:30 AM' },
+      })),
+    })
+    const pickSlotPayload = await pickSlotRes.json()
+    assert.equal(pickSlotPayload.status, 'collecting_health_issue')
+    assert.equal(pickSlotPayload.returningPatientShortcut, true)
+
+    const returningBookRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Seasonal allergy')),
+    })
+    assert.equal((await returningBookRes.json()).status, 'booked')
+    assert.equal(prisma.appointments[0].patientGender, 'Female')
+    assert.equal(prisma.appointments[0].patientAge, 34)
+    assert.equal(prisma.appointments[0].healthIssue, 'Seasonal allergy')
+
+    // 2. Emergency OP workflow
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Emergency OP')),
+    })
+    const emDocRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: `emg_doc:${doctorId}`, title: 'Dr. Maya Sen' },
+      })),
+    })
+    assert.equal((await emDocRes.json()).status, 'collecting_emergency_vitals')
+
+    const emBookRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('BP 165/95, High fever 103F')),
+    })
+    const emBookPayload = await emBookRes.json()
+    assert.equal(emBookPayload.status, 'booked')
+    assert.equal(prisma.appointments[1].isEmergency, true)
+    assert.equal(prisma.appointments[1].vitals, 'BP 165/95, High fever 103F')
+
+    // 3. Family OP flow creates a dependant and confirms booking with dependantId
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Family OP')),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: 'dep_add', title: 'Add family member' },
+      })),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Arjun Rao')),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Son')),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Male')),
+    })
+    const depAgeRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('10')),
+    })
+    assert.equal((await depAgeRes.json()).status, 'doctor_list_sent')
+    assert.equal(prisma.dependants.length, 1)
+
+    // Trigger Session Recovery by saying Hi mid-session
+    const recoveryPromptRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Hi')),
+    })
+    assert.equal((await recoveryPromptRes.json()).status, 'session_recovery_prompt')
+
+    const resumeChoiceRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'button_reply',
+        button_reply: { id: 'session_resume', title: 'Continue Booking' },
+      })),
+    })
+    assert.equal((await resumeChoiceRes.json()).status, 'doctor_list_sent')
+
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: `doc:${doctorId}:${futureDate}`, title: 'Dr. Maya Sen' },
+      })),
+    })
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildInteractiveWebhook({
+        type: 'list_reply',
+        list_reply: { id: `slot:${doctorId}:${futureDate}:10:00`, title: '10:00 AM' },
+      })),
+    })
+    const depBookedRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Toothache')),
+    })
+    assert.equal((await depBookedRes.json()).status, 'booked')
+    assert.equal(prisma.appointments[2].dependantId, prisma.dependants[0].id)
+
+    // 4. Help Desk fallback halts bot flow & logs ticket
+    const helpRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Contact Staff')),
+    })
+    assert.equal((await helpRes.json()).status, 'help_desk_halted')
+    assert.equal(prisma.helpDeskTickets.length, 1)
+    assert.equal(prisma.helpDeskTickets[0].status, 'OPEN')
+
+    const haltedRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildTextWebhook('Hello anyone there?')),
+    })
+    assert.equal((await haltedRes.json()).status, 'help_desk_halted')
   })
 })

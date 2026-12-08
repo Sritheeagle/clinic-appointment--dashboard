@@ -64,10 +64,17 @@ function formatDate(value) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value))
 }
 
+function getPatientDisplayName(appointment) {
+  if (appointment.dependant?.fullName) return appointment.dependant.fullName
+  return `${appointment.patient.firstName} ${appointment.patient.lastName}`.trim()
+}
+
 function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [queue, setQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.queue ?? [])
   const [completedVisits, setCompletedVisits] = useState(() => getCachedApi('/api/queue/today', 15_000)?.completedVisits ?? [])
   const [upcomingQueue, setUpcomingQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.upcomingQueue ?? [])
+  const [helpDeskTickets, setHelpDeskTickets] = useState([])
+  const [resolvingTicketId, setResolvingTicketId] = useState('')
   const [doctor, setDoctor] = useState(() => (user.role === 'DOCTOR' ? getCachedApi('/api/doctors/me', 30_000)?.doctor ?? null : null))
   const [loading, setLoading] = useState(() => !getCachedApi('/api/queue/today', 15_000))
   const [queueFilter, setQueueFilter] = useState('all')
@@ -96,15 +103,24 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const prescriptionTemplates = [...defaultPrescriptionTemplates, ...customTemplates]
 
   const refresh = useCallback(async ({ usePrefetchCache = false } = {}) => {
-    const data = await api('/api/queue/today', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
+    const requests = [
+      api('/api/queue/today', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined),
+      user.role === 'STAFF'
+        ? api('/api/help-desk').catch(() => ({ tickets: [] }))
+        : Promise.resolve(null),
+    ]
+    const [data, helpDeskData] = await Promise.all(requests)
     hasQueueDataRef.current = true
     setQueue(data.queue)
     setCompletedVisits(data.completedVisits ?? [])
     setUpcomingQueue(data.upcomingQueue ?? [])
+    if (helpDeskData?.tickets) {
+      setHelpDeskTickets(helpDeskData.tickets)
+    }
     setRefreshedAt(data.refreshedAt)
     setTimeZone(data.timeZone)
     lastRefreshAtRef.current = Date.now()
-  }, [])
+  }, [user.role])
 
   useEffect(() => {
     let active = true
@@ -183,17 +199,31 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     try {
       const result = await api('/api/doctor/call-next', { method: 'POST' })
       const called = result.appointment
-      const patientLabel = `${called.patient.firstName} ${called.patient.lastName}`.trim()
+      const patientLabel = getPatientDisplayName(called)
+      const emergencyPrefix = called.isEmergency ? '[EMERGENCY] ' : ''
       setCallNextNotice(
         result.whatsappSent
-          ? `Called Token #${called.tokenNumber} (${patientLabel}) — WhatsApp room alert sent.`
-          : `Called Token #${called.tokenNumber} (${patientLabel}) — moved to waiting queue${result.whatsappError ? ` (WhatsApp note: ${result.whatsappError})` : ''}.`,
+          ? `${emergencyPrefix}Called Token #${called.tokenNumber} (${patientLabel}) — WhatsApp room alert sent.`
+          : `${emergencyPrefix}Called Token #${called.tokenNumber} (${patientLabel}) — moved to waiting queue${result.whatsappError ? ` (WhatsApp note: ${result.whatsappError})` : ''}.`,
       )
       await refresh()
     } catch (requestError) {
       setError(requestError.message)
     } finally {
       setCallingNext(false)
+    }
+  }
+
+  async function resolveHelpDeskTicket(ticketId) {
+    setResolvingTicketId(ticketId)
+    setError('')
+    try {
+      await api(`/api/help-desk/${ticketId}/resolve`, { method: 'PATCH' })
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setResolvingTicketId('')
     }
   }
 
@@ -516,6 +546,44 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
       {returningPatientAlert && (
         <div className="portal-success" role="status">{returningPatientAlert}</div>
       )}
+      {queue.some((entry) => entry.isEmergency) && (
+        <div className="emergency-alert-banner" role="alert">
+          <div>
+            <strong>EMERGENCY OP ALERT</strong>
+            <span>
+              {queue.filter((entry) => entry.isEmergency).map((entry) => (
+                `#${entry.tokenNumber} ${getPatientDisplayName(entry)}${entry.vitals ? ` (${entry.vitals})` : ''}`
+              )).join(' · ')}
+            </span>
+          </div>
+          <span className="status-badge status-emergency">PRIORITY QUEUE</span>
+        </div>
+      )}
+      {helpDeskTickets.filter((ticket) => ticket.status === 'OPEN').length > 0 && (
+        <div className="helpdesk-alert-banner" role="status">
+          <div>
+            <strong>WhatsApp Help Desk Escalations ({helpDeskTickets.filter((ticket) => ticket.status === 'OPEN').length})</strong>
+            <div className="helpdesk-ticket-list">
+              {helpDeskTickets.filter((ticket) => ticket.status === 'OPEN').map((ticket) => (
+                <div className="helpdesk-ticket-item" key={ticket.id}>
+                  <span>
+                    <strong>{ticket.patientName || ticket.phone}</strong> ({ticket.phone})
+                    {ticket.lastMessage ? ` — "${ticket.lastMessage}"` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="portal-secondary-button"
+                    disabled={resolvingTicketId === ticket.id}
+                    onClick={() => resolveHelpDeskTicket(ticket.id)}
+                  >
+                    {resolvingTicketId === ticket.id ? 'Resolving…' : 'Mark Resolved'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       <section className="doctor-kpis" aria-label="Doctor today summary">
         <article className="portal-card metric-card">
@@ -586,16 +654,23 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
               const canStart = status === 'IN_QUEUE' && user.role === 'DOCTOR'
               const canComplete = status === 'IN_CONSULTATION' && user.role === 'DOCTOR'
               const canNoShow = ['CONFIRMED', 'IN_QUEUE'].includes(status)
-              const name = `${appointment.patient.firstName} ${appointment.patient.lastName}`
+              const name = getPatientDisplayName(appointment)
               const patientHistory = historyByPatientId[appointment.patient.id]
 
               return (
-                <article className="queue-row" key={appointment.id}>
+                <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
                   <div className="token-number">#{appointment.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                    <strong>
+                      {name}
+                      {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                      {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                      {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
+                      {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
+                    </strong>
                     <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                     {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
+                    {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
                   </div>
                   <div className="queue-time">
                     <strong>{formatTime(appointment.startTime, timeZone)}</strong>
@@ -664,14 +739,21 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           </div>
           <div className="queue-list">
             {upcomingQueue.map((appointment) => {
-              const name = `${appointment.patient.firstName} ${appointment.patient.lastName}`
+              const name = getPatientDisplayName(appointment)
               return (
-                <article className="queue-row" key={appointment.id}>
+                <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
                   <div className="token-number">#{appointment.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                    <strong>
+                      {name}
+                      {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                      {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                      {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
+                      {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
+                    </strong>
                     <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                     {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
+                    {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
                   </div>
                   <div className="queue-time">
                     <strong>{formatDate(appointment.appointmentDate)} · {formatTime(appointment.startTime, timeZone)}</strong>
@@ -695,16 +777,23 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           </div>
           <div className="queue-list">
             {completedVisits.map((visit) => {
-              const name = `${visit.patient.firstName} ${visit.patient.lastName}`
+              const name = getPatientDisplayName(visit)
               const existingRecord = visit.medicalHistory
 
               return (
-                <article className="queue-row" key={visit.id}>
+                <article className={`queue-row${visit.isEmergency ? ' queue-row-emergency' : ''}`} key={visit.id}>
                   <div className="token-number">#{visit.tokenNumber}</div>
                   <div className="queue-patient">
-                    <strong>{name}{visit.patientGender ? ` · ${visit.patientGender}` : ''}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
+                    <strong>
+                      {name}
+                      {visit.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                      {visit.dependant && <span className="family-badge">Family ({visit.dependant.relationship})</span>}
+                      {visit.patientGender ? ` · ${visit.patientGender}` : ''}
+                      {visit.patientAge ? ` · Age ${visit.patientAge}` : ''}
+                    </strong>
                     <span>{visit.specialty.name} · {formatTime(visit.startTime, timeZone)}</span>
                     {visit.healthIssue && <small>Reported issue: {visit.healthIssue}</small>}
+                    {visit.vitals && <small className="vitals-note">Vitals: {visit.vitals}</small>}
                   </div>
                   <span className="status-badge status-completed">COMPLETED</span>
                   <div className="queue-actions">

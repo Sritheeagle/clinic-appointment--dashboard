@@ -8,6 +8,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import {
   authenticate,
+  authorize,
   requireAuthUser,
 } from './auth.js'
 import { createConfirmedAppointment } from './booking.js'
@@ -40,6 +41,13 @@ const bookingSchema = z.object({
   appointmentDate: dateSchema,
   startTime: z.string().datetime({ offset: true }),
   patientGender: z.string().trim().min(1).max(30).nullable().optional(),
+  dependantId: z.string().uuid().nullable().optional(),
+})
+const dependantSchema = z.object({
+  fullName: z.string().trim().min(2).max(160),
+  age: z.number().int().min(1).max(120).nullable().optional(),
+  gender: z.string().trim().min(1).max(30).nullable().optional(),
+  relationship: z.string().trim().min(2).max(50),
 })
 const statusSchema = z.object({ status: z.nativeEnum(AppointmentStatus) })
 const medicalRecordSchema = z.object({
@@ -213,6 +221,41 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     response.json({ ...availability, timeZone })
   })
 
+  router.get('/dependants', authenticate, async (request, response) => {
+    const user = requireAuthUser(request)
+    const dependants = typeof prisma.dependant?.findMany === 'function'
+      ? await prisma.dependant.findMany({
+        where: { userId: user.id },
+        select: { id: true, fullName: true, age: true, gender: true, relationship: true },
+        orderBy: { createdAt: 'asc' },
+      })
+      : []
+    response.json({ dependants })
+  })
+
+  router.post('/dependants', authenticate, async (request, response) => {
+    const user = requireAuthUser(request)
+    const parsed = dependantSchema.safeParse(request.body)
+
+    if (!parsed.success) {
+      response.status(400).json({ error: 'Invalid family member details.', details: parsed.error.flatten() })
+      return
+    }
+
+    const dependant = await prisma.dependant.create({
+      data: {
+        userId: user.id,
+        fullName: parsed.data.fullName,
+        age: parsed.data.age ?? null,
+        gender: parsed.data.gender ?? null,
+        relationship: parsed.data.relationship,
+      },
+      select: { id: true, fullName: true, age: true, gender: true, relationship: true },
+    })
+
+    response.status(201).json({ dependant })
+  })
+
   router.post('/appointments', authenticate, async (request, response) => {
     const parsed = bookingSchema.safeParse(request.body)
 
@@ -228,7 +271,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
-    const { doctorId, specialtyId, appointmentDate, startTime, patientGender } = parsed.data
+    const { doctorId, specialtyId, appointmentDate, startTime, patientGender, dependantId } = parsed.data
     const requestedStart = new Date(startTime)
 
     if (!isWithinBookingWindow(appointmentDate)) {
@@ -241,6 +284,18 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
+    let dependantDetails: { id: string; age: number | null; gender: string | null } | null = null
+    if (dependantId) {
+      dependantDetails = await prisma.dependant.findFirst({
+        where: { id: dependantId, userId: user.id },
+        select: { id: true, age: true, gender: true },
+      })
+      if (!dependantDetails) {
+        response.status(404).json({ error: 'Selected family member was not found.' })
+        return
+      }
+    }
+
     try {
       const result = await createConfirmedAppointment(prisma, {
         patientId: user.id,
@@ -249,7 +304,13 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         appointmentDate,
         requestedStart,
         timeZone,
-        ...(patientGender !== undefined ? { patientGender } : {}),
+        ...(dependantDetails
+          ? {
+            dependantId: dependantDetails.id,
+            patientAge: dependantDetails.age,
+            patientGender: patientGender ?? dependantDetails.gender,
+          }
+          : (patientGender !== undefined ? { patientGender } : {})),
       })
 
       if ('error' in result) {
@@ -486,12 +547,16 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           appointmentDate: true,
           startTime: true,
           status: true,
+          isEmergency: true,
           tokenNumber: true,
+          dependantId: true,
           patientGender: true,
           patientAge: true,
           healthIssue: true,
+          vitals: true,
           estimatedStartTime: true,
           patient: { select: { id: true } },
+          dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
           doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
           specialty: { select: { id: true, name: true } },
           medicalHistory: {
@@ -515,13 +580,17 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           startTime: true,
           endTime: true,
           status: true,
+          isEmergency: true,
           tokenNumber: true,
+          dependantId: true,
           patientGender: true,
           patientAge: true,
           patientMobile: true,
           healthIssue: true,
+          vitals: true,
           estimatedStartTime: true,
           patient: { select: { id: true, firstName: true, lastName: true } },
+          dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
           doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
           specialty: { select: { id: true, name: true } },
           medicalHistory: {
@@ -806,16 +875,21 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           startTime: true,
           endTime: true,
           status: true,
+          isEmergency: true,
           tokenNumber: true,
+          dependantId: true,
           patientMobile: true,
           patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+          dependant: { select: { id: true, fullName: true, relationship: true } },
           doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
           specialty: { select: { id: true, name: true } },
         },
-        orderBy: [{ tokenNumber: 'asc' }],
+        orderBy: [{ isEmergency: 'desc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
       })
 
-      const nextPatient = candidates.find((entry) => entry.status === AppointmentStatus.IN_QUEUE)
+      const nextPatient = candidates.find((entry) => entry.isEmergency && entry.status === AppointmentStatus.IN_QUEUE)
+        ?? candidates.find((entry) => entry.isEmergency && entry.status === AppointmentStatus.CONFIRMED)
+        ?? candidates.find((entry) => entry.status === AppointmentStatus.IN_QUEUE)
         ?? candidates[0]
 
       if (!nextPatient) {
@@ -835,9 +909,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
             startTime: true,
             endTime: true,
             status: true,
+            isEmergency: true,
             tokenNumber: true,
+            dependantId: true,
             patientMobile: true,
             patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+            dependant: { select: { id: true, fullName: true, relationship: true } },
             doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
             specialty: { select: { id: true, name: true } },
           },
@@ -865,7 +942,10 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
       if (recipients.length > 0) {
         const doctorName = `${result.appointment.doctor.user.firstName} ${result.appointment.doctor.user.lastName}`.trim()
-        const patientName = `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`.trim()
+        const patientName = (
+          result.appointment.dependant?.fullName
+          ?? `${result.appointment.patient.firstName} ${result.appointment.patient.lastName}`
+        ).trim()
         const message = [
           `Hi ${patientName}, Dr. ${doctorName} (${result.appointment.specialty.name}) is ready to see you now.`,
           `Please proceed to the consultation room for OP Token Number #${result.appointment.tokenNumber}.`,
@@ -1216,9 +1296,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           select: {
             appointmentDate: true,
             tokenNumber: true,
+            isEmergency: true,
             patientGender: true,
             patientAge: true,
             healthIssue: true,
+            vitals: true,
+            dependant: { select: { fullName: true } },
             patient: { select: { firstName: true, lastName: true } },
           },
         },
@@ -1226,10 +1309,10 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
     })
     const rows = [
-      ['visit_date', 'patient_name', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at', 'token_number', 'patient_age', 'reported_issue', 'patient_gender'],
+      ['visit_date', 'patient_name', 'symptoms', 'diagnosis', 'prescriptions', 'notes', 'follow_up_date', 'recorded_at', 'token_number', 'patient_age', 'reported_issue', 'patient_gender', 'is_emergency', 'vitals'],
       ...records.map((record) => [
         record.appointment.appointmentDate.toISOString().slice(0, 10),
-        `${record.appointment.patient.firstName} ${record.appointment.patient.lastName}`,
+        record.appointment.dependant?.fullName ?? `${record.appointment.patient.firstName} ${record.appointment.patient.lastName}`,
         record.symptoms,
         record.diagnosis,
         record.prescriptions ?? '',
@@ -1240,6 +1323,8 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         record.appointment.patientAge ? String(record.appointment.patientAge) : '',
         record.appointment.healthIssue ?? '',
         record.appointment.patientGender ?? '',
+        record.appointment.isEmergency ? 'YES' : 'NO',
+        record.appointment.vitals ?? '',
       ]),
     ]
     const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`
@@ -1311,13 +1396,17 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       startTime: true,
       endTime: true,
       status: true,
+      isEmergency: true,
       tokenNumber: true,
+      dependantId: true,
       patientGender: true,
       patientAge: true,
       patientMobile: true,
       healthIssue: true,
+      vitals: true,
       estimatedStartTime: true,
       patient: { select: { id: true, firstName: true, lastName: true } },
+      dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
       doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
       specialty: { select: { id: true, name: true } },
       medicalHistory: {
@@ -1349,12 +1438,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           ...queueSelect,
           updatedAt: true,
         },
-        orderBy: [{ doctorId: 'asc' }, { tokenNumber: 'asc' }],
+        orderBy: [{ doctorId: 'asc' }, { isEmergency: 'desc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
       }),
       prisma.appointment.findMany({
         where: upcomingWhere,
         select: queueSelect,
-        orderBy: [{ appointmentDate: 'asc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
+        orderBy: [{ appointmentDate: 'asc' }, { isEmergency: 'desc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
         take: 50,
       }),
     ])
@@ -1369,6 +1458,11 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         appointments.push(rest)
       }
     }
+    appointments.sort(
+      (a, b) => Number(Boolean(b.isEmergency)) - Number(Boolean(a.isEmergency))
+        || new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
+        || a.tokenNumber - b.tokenNumber,
+    )
     completedRaw.sort(
       (a, b) => (b.updatedAt?.getTime?.() ?? 0) - (a.updatedAt?.getTime?.() ?? 0) || a.tokenNumber - b.tokenNumber,
     )
@@ -1413,6 +1507,50 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       select: { id: true, isAvailable: true },
     })
     response.json({ doctor })
+  })
+
+  router.get('/help-desk', authenticate, authorize(UserRole.ADMIN, UserRole.STAFF), async (_request, response) => {
+    const tickets = typeof prisma.helpDeskTicket?.findMany === 'function'
+      ? await prisma.helpDeskTicket.findMany({
+        orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+        take: 50,
+      })
+      : []
+
+    response.json({ tickets })
+  })
+
+  router.patch('/help-desk/:id/resolve', authenticate, authorize(UserRole.ADMIN, UserRole.STAFF), async (request, response) => {
+    const parsedTicketId = z.string().uuid().safeParse(request.params.id)
+    if (!parsedTicketId.success) {
+      response.status(400).json({ error: 'Invalid help desk ticket id.' })
+      return
+    }
+    const ticketId = parsedTicketId.data
+    const ticket = await prisma.helpDeskTicket.findUnique({ where: { id: ticketId } })
+
+    if (!ticket) {
+      response.status(404).json({ error: 'Help desk ticket not found.' })
+      return
+    }
+
+    const updated = await prisma.helpDeskTicket.update({
+      where: { id: ticketId },
+      data: {
+        status: 'RESOLVED',
+        resolvedAt: new Date(),
+        resolvedByUserId: request.authUser!.id,
+      },
+    })
+
+    if (typeof prisma.whatsAppBookingSession?.updateMany === 'function') {
+      await prisma.whatsAppBookingSession.updateMany({
+        where: { phone: ticket.phone, step: 'HELP_DESK' },
+        data: { step: 'IDLE', lastPromptAt: new Date() },
+      })
+    }
+
+    response.json({ ticket: updated })
   })
 
   return router

@@ -15,10 +15,13 @@ export type CreateAppointmentInput = {
   requestedStart: Date
   timeZone: string
   status?: typeof AppointmentStatus.CONFIRMED | typeof AppointmentStatus.PENDING
+  isEmergency?: boolean
+  dependantId?: string | null
   patientGender?: string | null
   patientAge?: number | null
   patientMobile?: string | null
   healthIssue?: string | null
+  vitals?: string | null
 }
 
 /**
@@ -37,10 +40,13 @@ export async function createConfirmedAppointment(
     requestedStart,
     timeZone,
     status = AppointmentStatus.CONFIRMED,
+    isEmergency = false,
+    dependantId = null,
     patientGender = null,
     patientAge = null,
     patientMobile = null,
     healthIssue = null,
+    vitals = null,
   } = input
 
   return prisma.$transaction(async (transaction) => {
@@ -71,31 +77,39 @@ export async function createConfirmedAppointment(
     }
 
     const schedule = doctor.schedules[0]
-
-    if (!schedule) {
-      return { error: 'The doctor does not have a schedule for that day.' as const }
-    }
-
     const dateValue = appointmentDateValue(appointmentDate)
-    const bookedAppointments = await transaction.appointment.findMany({
-      where: {
-        doctorId,
-        appointmentDate: dateValue,
-        status: { not: AppointmentStatus.CANCELLED },
-      },
-      select: { startTime: true, endTime: true },
-    })
-    const availableSlots = generateAvailableSlots(
-      appointmentDate,
-      schedule,
-      bookedAppointments,
-      timeZone,
-      new Date(),
-    )
-    const selectedSlot = availableSlots.find((slot) => slot.startTime === requestedStart.toISOString())
+    let slotEndTime: Date
 
-    if (!selectedSlot) {
-      return { error: 'That appointment slot is no longer available.' as const }
+    if (isEmergency) {
+      const durationMinutes = Math.max(5, doctor.averageConsultationMinutes || 15)
+      slotEndTime = new Date(requestedStart.getTime() + durationMinutes * 60_000)
+    } else {
+      if (!schedule) {
+        return { error: 'The doctor does not have a schedule for that day.' as const }
+      }
+
+      const bookedAppointments = await transaction.appointment.findMany({
+        where: {
+          doctorId,
+          appointmentDate: dateValue,
+          status: { not: AppointmentStatus.CANCELLED },
+        },
+        select: { startTime: true, endTime: true },
+      })
+      const availableSlots = generateAvailableSlots(
+        appointmentDate,
+        schedule,
+        bookedAppointments,
+        timeZone,
+        new Date(),
+      )
+      const selectedSlot = availableSlots.find((slot) => slot.startTime === requestedStart.toISOString())
+
+      if (!selectedSlot) {
+        return { error: 'That appointment slot is no longer available.' as const }
+      }
+
+      slotEndTime = new Date(selectedSlot.endTime)
     }
 
     const previousAppointment = await transaction.appointment.findFirst({
@@ -110,13 +124,16 @@ export async function createConfirmedAppointment(
         specialtyId,
         appointmentDate: dateValue,
         startTime: requestedStart,
-        endTime: new Date(selectedSlot.endTime),
+        endTime: slotEndTime,
         status,
+        isEmergency,
         tokenNumber: (previousAppointment?.tokenNumber ?? 0) + 1,
+        dependantId,
         patientGender,
         patientAge,
         patientMobile,
         healthIssue,
+        vitals,
       },
       select: {
         id: true,
@@ -127,13 +144,17 @@ export async function createConfirmedAppointment(
         startTime: true,
         endTime: true,
         status: true,
+        isEmergency: true,
         tokenNumber: true,
+        dependantId: true,
         patientGender: true,
         patientAge: true,
         patientMobile: true,
         healthIssue: true,
+        vitals: true,
         estimatedStartTime: true,
         patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
+        dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
         doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
         specialty: { select: { id: true, name: true } },
       },

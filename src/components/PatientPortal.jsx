@@ -85,6 +85,11 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [busy, setBusy] = useState(false)
   const [cancellingId, setCancellingId] = useState('')
   const [rescheduleTarget, setRescheduleTarget] = useState(null)
+  const [dependants, setDependants] = useState([])
+  const [selectedDependantId, setSelectedDependantId] = useState('')
+  const [showAddDependant, setShowAddDependant] = useState(false)
+  const [depForm, setDepForm] = useState({ fullName: '', relationship: 'Son', gender: 'Male', age: '' })
+  const [depBusy, setDepBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [now, setNow] = useState(() => Date.now())
@@ -144,8 +149,13 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       .finally(() => {
         if (active) setLoadingAppointments(false)
       })
+    const dependantsRequest = api('/api/dependants')
+      .then((data) => {
+        if (active) setDependants(data.dependants ?? [])
+      })
+      .catch(() => undefined)
 
-    Promise.all([specialtiesRequest, appointmentsRequest]).catch((requestError) => {
+    Promise.all([specialtiesRequest, appointmentsRequest, dependantsRequest]).catch((requestError) => {
       if (active) setError(requestError.message)
     })
 
@@ -301,6 +311,36 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     onNavigate?.('/appointments')
   }
 
+  async function addDependant(event) {
+    event.preventDefault()
+    setError('')
+    setNotice('')
+    setDepBusy(true)
+    try {
+      const payload = {
+        fullName: depForm.fullName.trim(),
+        relationship: depForm.relationship.trim() || 'Family',
+        gender: depForm.gender,
+        ...(depForm.age ? { age: Number(depForm.age) } : {}),
+      }
+      const data = await api('/api/dependants', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+      if (data.dependant) {
+        setDependants((current) => [...current, data.dependant])
+        setSelectedDependantId(data.dependant.id)
+        setNotice(`Added family member ${data.dependant.fullName} (${data.dependant.relationship}).`)
+      }
+      setShowAddDependant(false)
+      setDepForm({ fullName: '', relationship: 'Son', gender: 'Male', age: '' })
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setDepBusy(false)
+    }
+  }
+
   async function bookAppointment() {
     if (!selectedSlot) return
 
@@ -312,6 +352,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       const bookingSpecialtyId = selectedSlot.specialtyId || specialtyId
       const bookingDate = selectedSlot.dateKey || date
       const isRescheduling = Boolean(rescheduleTarget)
+      const selectedDependant = dependants.find((entry) => entry.id === selectedDependantId)
       const endpoint = isRescheduling
         ? `/api/appointments/${rescheduleTarget.id}/reschedule`
         : '/api/appointments'
@@ -322,18 +363,20 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           doctorId: selectedSlot.doctorId,
           appointmentDate: bookingDate,
           startTime: selectedSlot.startTime,
+          ...(!isRescheduling && selectedDependantId ? { dependantId: selectedDependantId } : {}),
         }),
       })
       const confirmedAppointment = result.appointment
       const tokenLabel = confirmedAppointment?.tokenNumber ? ` Token #${confirmedAppointment.tokenNumber}.` : ''
+      const forWhom = selectedDependant ? ` Patient: ${selectedDependant.fullName} (${selectedDependant.relationship}).` : ''
       setSelectedSlot(null)
       setRescheduleTarget(null)
       setNotice(
         isRescheduling
           ? `Appointment rescheduled!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}.`
           : result.notificationQueued
-            ? `OP booking confirmed!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}. WhatsApp confirmation is queued.`
-            : `OP booking confirmed!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}.`,
+            ? `OP booking confirmed!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}. WhatsApp confirmation is queued.`
+            : `OP booking confirmed!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}.`,
       )
       await refreshAppointments()
       setSlotsRefreshTick((count) => count + 1)
@@ -497,10 +540,14 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 const canCancel = ['PENDING', 'CONFIRMED'].includes(appointment.status)
 
                 return (
-                  <article className="patient-appointment" key={appointment.id}>
+                  <article className={`patient-appointment${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
                     <div className="token-number">#{appointment.tokenNumber}</div>
                     <div className="patient-appointment-main">
-                      <strong>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</strong>
+                      <strong>
+                        {appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}
+                        {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                        {appointment.dependant && <span className="family-badge">Family: {appointment.dependant.fullName} ({appointment.dependant.relationship})</span>}
+                      </strong>
                       <span>
                         {new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium' }).format(new Date(appointment.appointmentDate))}
                         {' · '}
@@ -509,6 +556,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                         {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                       </span>
                       {appointment.healthIssue && <small>Reported issue: {appointment.healthIssue}</small>}
+                      {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
                       {appointment.medicalHistory && (
                         <div className="consultation-sync-note">
                           <strong>Consultation notes ({appointment.medicalHistory.diagnosis})</strong>
@@ -616,8 +664,14 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
             <div className="token-tracker-grid">
               <div className="token-stat-box">
                 <span>Your token</span>
-                <strong>#{activeTokenAppointment.tokenNumber}</strong>
-                <small>{activeTokenAppointment.specialty.name} · Dr. {activeTokenAppointment.doctor.user.firstName} {activeTokenAppointment.doctor.user.lastName}</small>
+                <strong>
+                  #{activeTokenAppointment.tokenNumber}
+                  {activeTokenAppointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                </strong>
+                <small>
+                  {activeTokenAppointment.dependant ? `${activeTokenAppointment.dependant.fullName} (${activeTokenAppointment.dependant.relationship}) · ` : ''}
+                  {activeTokenAppointment.specialty.name} · Dr. {activeTokenAppointment.doctor.user.firstName} {activeTokenAppointment.doctor.user.lastName}
+                </small>
               </div>
               <div className="token-stat-box">
                 <span>Doctor serving</span>
@@ -731,7 +785,88 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               onChange={(event) => handleDateChange(event.target.value)}
             />
           </label>
+          {!rescheduleTarget && (
+            <label htmlFor="patient-dependant-select">
+              Book OP for
+              <select
+                id="patient-dependant-select"
+                className="touch-target"
+                value={selectedDependantId}
+                onChange={(event) => setSelectedDependantId(event.target.value)}
+              >
+                <option value="">Myself ({user.firstName} {user.lastName})</option>
+                {dependants.map((dependant) => (
+                  <option key={dependant.id} value={dependant.id}>
+                    {dependant.fullName} ({dependant.relationship})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="portal-secondary-button"
+                onClick={() => setShowAddDependant((current) => !current)}
+              >
+                {showAddDependant ? 'Close family form' : '+ Add family member'}
+              </button>
+            </label>
+          )}
         </div>
+
+        {showAddDependant && !rescheduleTarget && (
+          <form className="portal-form" style={{ marginTop: 12, marginBottom: 16 }} onSubmit={addDependant}>
+            <div className="name-fields">
+              <label htmlFor="dependant-full-name">
+                Family member name
+                <input
+                  id="dependant-full-name"
+                  required
+                  value={depForm.fullName}
+                  onChange={(event) => setDepForm((current) => ({ ...current, fullName: event.target.value }))}
+                />
+              </label>
+              <label htmlFor="dependant-relationship">
+                Relationship
+                <input
+                  id="dependant-relationship"
+                  required
+                  placeholder="Son, Mother, Spouse"
+                  value={depForm.relationship}
+                  onChange={(event) => setDepForm((current) => ({ ...current, relationship: event.target.value }))}
+                />
+              </label>
+            </div>
+            <div className="name-fields">
+              <label htmlFor="dependant-gender">
+                Gender
+                <select
+                  id="dependant-gender"
+                  value={depForm.gender}
+                  onChange={(event) => setDepForm((current) => ({ ...current, gender: event.target.value }))}
+                >
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+              <label htmlFor="dependant-age">
+                Age
+                <input
+                  id="dependant-age"
+                  type="number"
+                  min={0}
+                  max={120}
+                  value={depForm.age}
+                  onChange={(event) => setDepForm((current) => ({ ...current, age: event.target.value }))}
+                />
+              </label>
+            </div>
+            <div>
+              <button type="submit" className="portal-primary-button" disabled={depBusy}>
+                {depBusy ? 'Saving…' : 'Save family member'}
+              </button>
+            </div>
+          </form>
+        )}
 
         {slotTakenMessage && (
           <div className="portal-error" role="alert">{slotTakenMessage}</div>
@@ -746,6 +881,17 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               <h3>Review your OP details</h3>
             </div>
             <dl className="booking-confirm-details">
+              <div>
+                <dt>Patient</dt>
+                <dd>
+                  {selectedDependantId
+                    ? (() => {
+                      const dep = dependants.find((entry) => entry.id === selectedDependantId)
+                      return dep ? `${dep.fullName} (${dep.relationship})` : `${user.firstName} ${user.lastName}`
+                    })()
+                    : `${user.firstName} ${user.lastName}`}
+                </dd>
+              </div>
               <div>
                 <dt>Specialty</dt>
                 <dd>{selectedSlot.specialtyName}</dd>

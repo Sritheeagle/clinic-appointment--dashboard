@@ -2996,3 +2996,93 @@ button {
   border-radius: 6px;
   background: #fff;
 }
+
+.status-emergency {
+  margin-left: 8px;
+  color: #b42318;
+  background: #fef3f2;
+  border: 1px solid #fecdca;
+  font-weight: 750;
+}
+
+.family-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #0f6f52;
+  background: #eaf7f1;
+  border: 1px solid #bfe6d3;
+  vertical-align: middle;
+}
+
+.queue-row-emergency {
+  border-left: 4px solid #d92d20 !important;
+  background: #fffbfa;
+}
+
+.vitals-note {
+  color: #9a3412 !important;
+  font-weight: 600;
+}
+
+.emergency-alert-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border: 1px solid #fecdca;
+  border-left: 5px solid #d92d20;
+  border-radius: 10px;
+  background: #fef3f2;
+  color: #7a271a;
+}
+
+.emergency-alert-banner strong {
+  display: block;
+  font-size: 13px;
+  color: #912018;
+}
+
+.emergency-alert-banner span {
+  font-size: 12px;
+}
+
+.helpdesk-alert-banner {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border: 1px solid #b2ddff;
+  border-left: 5px solid #1570ef;
+  border-radius: 10px;
+  background: #eff8ff;
+  color: #1849a9;
+}
+
+.helpdesk-alert-banner > div > strong {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.helpdesk-ticket-list {
+  display: grid;
+  gap: 8px;
+}
+
+.helpdesk-ticket-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #d1e9ff;
+  font-size: 12px;
+}

@@ -779,6 +779,8 @@ export function createAdminRouter(prisma: PrismaClient) {
       completedToday,
       upcomingOpsCount,
       openPasswordResetRequests,
+      emergencyToday,
+      openHelpDeskTickets,
     ] = await Promise.all([
       prisma.specialty.count({ where: { isActive: true } }),
       getDoctorAvailabilityStats(prisma),
@@ -809,6 +811,18 @@ export function createAdminRouter(prisma: PrismaClient) {
       typeof prisma.passwordResetRequest?.count === 'function'
         ? prisma.passwordResetRequest.count({ where: { status: 'OPEN' } })
         : Promise.resolve(0),
+      typeof prisma.appointment.count === 'function'
+        ? prisma.appointment.count({
+          where: {
+            appointmentDate: today,
+            isEmergency: true,
+            status: { in: activeQueueStatuses },
+          },
+        })
+        : Promise.resolve(0),
+      typeof prisma.helpDeskTicket?.count === 'function'
+        ? prisma.helpDeskTicket.count({ where: { status: 'OPEN' } })
+        : Promise.resolve(0),
     ])
 
     const activeAppointmentsToday = appointmentCounts.reduce((sum, entry) => sum + entry._count._all, 0)
@@ -821,6 +835,8 @@ export function createAdminRouter(prisma: PrismaClient) {
       activeQueueTotal: activeAppointmentsToday + upcomingOpsCount,
       totalOpsToday: activeAppointmentsToday + completedToday,
       openPasswordResetRequests,
+      emergencyToday,
+      openHelpDeskTickets,
       appointmentsToday: Object.fromEntries(
         Object.values(AppointmentStatus).map((status) => [
           status,

@@ -99,7 +99,7 @@ export async function recalculateQueue(
       doctor: { include: { user: { select: { firstName: true, lastName: true } } } },
       specialty: { select: { name: true } },
     },
-    orderBy: [{ tokenNumber: 'asc' }, { createdAt: 'asc' }],
+    orderBy: [{ isEmergency: 'desc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }, { createdAt: 'asc' }],
   })
 
   for (const [index, appointment] of waiting.entries()) {
@@ -204,7 +204,7 @@ export async function updateQueueAfterStatusChange(
       doctor: { include: { user: { select: { firstName: true, lastName: true } } } },
       specialty: { select: { name: true } },
     },
-    orderBy: { tokenNumber: 'asc' },
+    orderBy: [{ isEmergency: 'desc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
   })
 
   if (nextPatient) {

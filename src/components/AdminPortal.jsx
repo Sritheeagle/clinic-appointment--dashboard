@@ -16,7 +16,14 @@ const emptyAnalytics = {
   activeQueueTotal: 0,
   totalOpsToday: 0,
   openPasswordResetRequests: 0,
+  emergencyToday: 0,
+  openHelpDeskTickets: 0,
   appointmentsToday: {},
+}
+
+function getAdminPatientName(appointment) {
+  if (appointment.dependant?.fullName) return appointment.dependant.fullName
+  return `${appointment.patient.firstName} ${appointment.patient.lastName}`.trim()
 }
 
 function formatQueueDate(value) {
@@ -66,6 +73,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   const [upcomingQueue, setUpcomingQueue] = useState(
     () => getCachedApi('/api/queue/today', 15_000)?.upcomingQueue ?? [],
   )
+  const [helpDeskTickets, setHelpDeskTickets] = useState([])
   const [queueTimeZone, setQueueTimeZone] = useState(
     () => getCachedApi('/api/queue/today', 15_000)?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
   )
@@ -159,7 +167,12 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
           }
           if (view === 'queue' && !silent) setLoading(false)
         })
-        tasks.push(queueTask)
+        const helpDeskTask = api('/api/help-desk', requestOptions)
+          .then((helpDeskData) => {
+            setHelpDeskTickets(helpDeskData.tickets ?? [])
+          })
+          .catch(() => undefined)
+        tasks.push(queueTask, helpDeskTask)
       }
 
       if (needUsers) {
@@ -500,6 +513,21 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     }
   }
 
+  async function resolveHelpDeskTicket(ticket) {
+    setError('')
+    setNotice('')
+    setDoctorBusyId(ticket.id)
+    try {
+      await api(`/api/help-desk/${ticket.id}/resolve`, { method: 'PATCH' })
+      setNotice(`Help desk request for ${ticket.patientName || ticket.phone} marked resolved.`)
+      await refresh({ silent: true, forceAll: true })
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setDoctorBusyId('')
+    }
+  }
+
   const activeQueueStatuses = ['PENDING', 'CONFIRMED', 'IN_QUEUE', 'IN_CONSULTATION']
   const activeAppointmentCount = activeQueueStatuses.reduce(
     (sum, status) => sum + (analytics.appointmentsToday[status] ?? 0),
@@ -514,16 +542,24 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     : queueItems.filter((appointment) => appointment.status === queueFilter)
 
   function renderUpcomingBookingRow(appointment) {
+    const patientName = getAdminPatientName(appointment)
     return (
-      <article className="queue-row" key={appointment.id}>
+      <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
         <div className="token-number">#{appointment.tokenNumber}</div>
         <div className="queue-patient">
-          <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+          <strong>
+            {patientName}
+            {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+            {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+            {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
+            {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
+          </strong>
           <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
           <small>
             {formatQueueDate(appointment.appointmentDate)} · {formatQueueTime(appointment.startTime, queueTimeZone)}
             {appointment.healthIssue ? ` · Issue: ${appointment.healthIssue}` : ''}
           </small>
+          {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
         </div>
         <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
           {appointment.status.replaceAll('_', ' ')}
@@ -613,6 +649,52 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
 
       {error && <div className="portal-error" role="alert">{error}</div>}
       {notice && <div className="portal-success" role="status">{notice}</div>}
+
+      {queueItems.some((item) => item.isEmergency) && (
+        <div className="emergency-alert-banner" role="alert">
+          <div>
+            <strong>EMERGENCY OP PRIORITY ALERT</strong>
+            <span>
+              {queueItems.filter((item) => item.isEmergency).map((item) => (
+                `#${item.tokenNumber} ${getAdminPatientName(item)} (Dr. ${item.doctor.user.firstName} ${item.doctor.user.lastName}${item.vitals ? ` · ${item.vitals}` : ''})`
+              )).join(' · ')}
+            </span>
+          </div>
+          {view !== 'queue' && onNavigate && (
+            <button type="button" className="portal-danger-button" onClick={() => onNavigate('/admin/queue')}>
+              View Emergency Queue
+            </button>
+          )}
+        </div>
+      )}
+
+      {helpDeskTickets.filter((ticket) => ticket.status === 'OPEN').length > 0 && (
+        <div className="helpdesk-alert-banner" role="status">
+          <div>
+            <strong>
+              WhatsApp Help Desk Requests ({helpDeskTickets.filter((ticket) => ticket.status === 'OPEN').length})
+            </strong>
+            <div className="helpdesk-ticket-list">
+              {helpDeskTickets.filter((ticket) => ticket.status === 'OPEN').map((ticket) => (
+                <div className="helpdesk-ticket-item" key={ticket.id}>
+                  <span>
+                    <strong>{ticket.patientName || ticket.phone}</strong> ({ticket.phone})
+                    {ticket.lastMessage ? ` — "${ticket.lastMessage}"` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="portal-secondary-button"
+                    disabled={doctorBusyId === ticket.id}
+                    onClick={() => resolveHelpDeskTicket(ticket)}
+                  >
+                    {doctorBusyId === ticket.id ? 'Resolving…' : 'Mark Resolved'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {analytics.openPasswordResetRequests > 0 && view !== 'settings' && (
         <div className="recovery-alert-banner" role="status">
@@ -780,15 +862,22 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 </div>
                 <div className="queue-list">
                   {queueItems.map((appointment) => (
-                    <article className="queue-row" key={appointment.id}>
+                    <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
                       <div className="token-number">#{appointment.tokenNumber}</div>
                       <div className="queue-patient">
-                        <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                        <strong>
+                          {getAdminPatientName(appointment)}
+                          {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                          {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                          {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
+                          {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
+                        </strong>
                         <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                         <small>
                           Today · {formatQueueTime(appointment.startTime, queueTimeZone)}
                           {appointment.healthIssue ? ` · Issue: ${appointment.healthIssue}` : ''}
                         </small>
+                        {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
                       </div>
                       <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
                         {appointment.status.replaceAll('_', ' ')}
@@ -835,12 +924,19 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
             ) : (
               <div className="queue-list">
                 {filteredQueue.map((appointment) => (
-                  <article className="queue-row" key={appointment.id}>
+                  <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
                     <div className="token-number">#{appointment.tokenNumber}</div>
                     <div className="queue-patient">
-                      <strong>{appointment.patient.firstName} {appointment.patient.lastName}{appointment.patientGender ? ` · ${appointment.patientGender}` : ''}{appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}</strong>
+                      <strong>
+                        {getAdminPatientName(appointment)}
+                        {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                        {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
+                        {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
+                        {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
+                      </strong>
                       <span>{appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}</span>
                       {appointment.healthIssue && <small>Issue: {appointment.healthIssue}</small>}
+                      {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
                     </div>
                     <span className={`status-badge status-${appointment.status.toLowerCase()}`}>
                       {appointment.status.replaceAll('_', ' ')}
@@ -917,12 +1013,19 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
               </div>
               <div className="queue-list">
                 {completedVisits.map((visit) => (
-                  <article className="queue-row" key={visit.id}>
+                  <article className={`queue-row${visit.isEmergency ? ' queue-row-emergency' : ''}`} key={visit.id}>
                     <div className="token-number">#{visit.tokenNumber}</div>
                     <div className="queue-patient">
-                      <strong>{visit.patient.firstName} {visit.patient.lastName}{visit.patientGender ? ` · ${visit.patientGender}` : ''}{visit.patientAge ? ` · Age ${visit.patientAge}` : ''}</strong>
+                      <strong>
+                        {getAdminPatientName(visit)}
+                        {visit.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
+                        {visit.dependant && <span className="family-badge">Family ({visit.dependant.relationship})</span>}
+                        {visit.patientGender ? ` · ${visit.patientGender}` : ''}
+                        {visit.patientAge ? ` · Age ${visit.patientAge}` : ''}
+                      </strong>
                       <span>{visit.specialty.name} · Dr. {visit.doctor.user.firstName} {visit.doctor.user.lastName}</span>
                       {visit.healthIssue && <small>Reported issue: {visit.healthIssue}</small>}
+                      {visit.vitals && <small className="vitals-note">Vitals: {visit.vitals}</small>}
                     </div>
                     <span className="status-badge status-completed">COMPLETED</span>
                     {visit.medicalHistory && (
