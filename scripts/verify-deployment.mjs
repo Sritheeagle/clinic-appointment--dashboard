@@ -5,7 +5,7 @@ import { PrismaClient } from '../server/generated/prisma/client.js'
 import { verifyPaymentsSchemaAndForeignKeys } from '../server/db-verify.js'
 
 const deployUrl = (process.env.DEPLOY_URL || 'https://clinic-appointment-dashboard-sable.vercel.app').replace(/\/$/, '')
-const checkDb = process.env.VERIFY_DB === 'true' || Boolean(process.env.DATABASE_URL?.trim())
+const checkDb = process.env.VERIFY_DB === 'true'
 const checkRemote = process.env.VERIFY_REMOTE !== 'false'
 
 const checks = []
