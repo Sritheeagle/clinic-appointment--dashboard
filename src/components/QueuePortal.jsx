@@ -95,8 +95,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
 
   const prescriptionTemplates = [...defaultPrescriptionTemplates, ...customTemplates]
 
-  const refresh = useCallback(async () => {
-    const data = await api('/api/queue/today')
+  const refresh = useCallback(async ({ usePrefetchCache = false } = {}) => {
+    const data = await api('/api/queue/today', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
     hasQueueDataRef.current = true
     setQueue(data.queue)
     setCompletedVisits(data.completedVisits ?? [])
@@ -112,7 +112,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
 
     const initialRequests = []
     if (view !== 'settings' || !hasQueueDataRef.current) {
-      initialRequests.push(refresh())
+      initialRequests.push(refresh({ usePrefetchCache: true }))
     }
     if (user.role === 'DOCTOR') {
       initialRequests.push(

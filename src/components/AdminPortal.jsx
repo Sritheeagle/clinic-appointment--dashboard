@@ -117,7 +117,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     [users],
   )
 
-  const refresh = useCallback(async ({ silent = false, forceAll = false } = {}) => {
+  const refresh = useCallback(async ({ silent = false, forceAll = false, usePrefetchCache = false } = {}) => {
     if (inFlightViewRef.current === view && silent && !forceAll) {
       return
     }
@@ -134,7 +134,9 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       const needSpecialties = forceAll || view === 'team' || view === 'settings' || !hasSpecialtiesRef.current
 
       const tasks = []
-      const requestOptions = forceAll ? { force: true } : undefined
+      const requestOptions = forceAll
+        ? { force: true }
+        : (usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
 
       if (needAnalytics) {
         const analyticsTask = api('/api/admin/analytics', requestOptions).then((analyticsData) => {
@@ -163,7 +165,9 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       if (needUsers) {
         const usersOptions = forceAll
           ? { force: true }
-          : (silent && view === 'dashboard' ? { cacheTtlMs: 10_000 } : undefined)
+          : (usePrefetchCache
+            ? { cacheTtlMs: 4_000 }
+            : (silent && view === 'dashboard' ? { cacheTtlMs: 10_000 } : undefined))
         const usersTask = api('/api/admin/users', usersOptions).then((userData) => {
           hasDataRef.current = true
           setUsers(userData.users)
@@ -206,7 +210,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
       void loadAdminSettingsPanel()
     }
 
-    refresh({ silent: hasWarmData }).catch((requestError) => {
+    refresh({ silent: hasWarmData, usePrefetchCache: true }).catch((requestError) => {
       if (active) setError(requestError.message)
     })
 

@@ -1,17 +1,16 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { ApiError, api, invalidateApiCache, setUnauthorizedHandler } from './api.js'
 import { getLandingPathForRole } from './auth-routing.js'
+import AuthScreen from './components/AuthScreen.jsx'
 import Layout from './components/Layout.jsx'
 import './App.css'
 
 const loadAdminPortal = () => import('./components/AdminPortal.jsx')
-const loadAuthScreen = () => import('./components/AuthScreen.jsx')
 const loadDoctorDashboard = () => import('./components/DoctorDashboard.jsx')
 const loadPatientPortal = () => import('./components/PatientPortal.jsx')
 const loadQueuePortal = () => import('./components/QueuePortal.jsx')
 
 const AdminPortal = lazy(loadAdminPortal)
-const AuthScreen = lazy(loadAuthScreen)
 const DoctorDashboard = lazy(loadDoctorDashboard)
 const PatientPortal = lazy(loadPatientPortal)
 const QueuePortal = lazy(loadQueuePortal)
@@ -168,8 +167,26 @@ function App() {
     if (storedUser) {
       const targetPath = getAuthenticatedPath(storedUser.role, path)
       void preloadDashboardChunk(storedUser.role, targetPath)
+      api('/api/auth/me')
+        .then(({ user: sessionUser }) => {
+          if (!active) return
+          writeStoredSessionUser(sessionUser)
+          const resolvedPath = getAuthenticatedPath(sessionUser.role, window.location.pathname)
+          void preloadDashboardChunk(sessionUser.role, resolvedPath)
+          if (window.location.pathname !== resolvedPath) {
+            window.history.replaceState(null, '', resolvedPath)
+          }
+          setCurrentPath(resolvedPath)
+          setUser(sessionUser)
+        })
+        .catch((error) => {
+          if (!active) return
+          if (error instanceof ApiError && error.status === 401) {
+            writeStoredSessionUser(null)
+            setUser(null)
+          }
+        })
     } else {
-      void loadAuthScreen()
       if (path.startsWith('/admin')) {
         void loadAdminPortal()
       } else if (path.startsWith('/doctor')) {
@@ -179,11 +196,10 @@ function App() {
       } else if (path.startsWith('/appointments') || path === '/dashboard') {
         void loadPatientPortal()
       }
-    }
 
-    api('/api/auth/me')
-      .then(({ user: sessionUser }) => {
-        if (active) {
+      api('/api/auth/session')
+        .then(({ user: sessionUser }) => {
+          if (!active || !sessionUser) return
           writeStoredSessionUser(sessionUser)
           const targetPath = getAuthenticatedPath(sessionUser.role, window.location.pathname)
           void preloadDashboardChunk(sessionUser.role, targetPath)
@@ -192,17 +208,9 @@ function App() {
           }
           setCurrentPath(targetPath)
           setUser(sessionUser)
-        }
-      })
-      .catch((error) => {
-        if (!active) return
-        if (error instanceof ApiError && error.status === 401) {
-          writeStoredSessionUser(null)
-          setUser(null)
-        } else if (!storedUser) {
-          setSessionError(error.message)
-        }
-      })
+        })
+        .catch(() => undefined)
+    }
 
     return () => { active = false }
   }, [])

@@ -91,8 +91,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const slotsRequestIdRef = useRef(0)
   const lastAppointmentsRefreshRef = useRef(0)
 
-  const refreshAppointments = useCallback(async () => {
-    const data = await api('/api/appointments')
+  const refreshAppointments = useCallback(async ({ usePrefetchCache = false } = {}) => {
+    const data = await api('/api/appointments', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
     setAppointments(data.appointments)
     setTimeZone(data.timeZone)
     lastAppointmentsRefreshRef.current = Date.now()
@@ -140,7 +140,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       .finally(() => {
         if (active) setLoadingSpecialties(false)
       })
-    const appointmentsRequest = refreshAppointments()
+    const appointmentsRequest = refreshAppointments({ usePrefetchCache: true })
       .finally(() => {
         if (active) setLoadingAppointments(false)
       })

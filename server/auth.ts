@@ -96,12 +96,9 @@ export function clearSessionCookie(response: Response) {
   })
 }
 
-export function authenticate(request: Request, response: Response, next: NextFunction) {
-  const token = request.cookies?.[cookieName]
-
+function verifySessionToken(token: unknown): AuthUser | null {
   if (typeof token !== 'string') {
-    response.status(401).json({ error: 'Authentication required.' })
-    return
+    return null
   }
 
   try {
@@ -111,22 +108,36 @@ export function authenticate(request: Request, response: Response, next: NextFun
     })
 
     if (typeof verified === 'string' || typeof verified.sub !== 'string') {
-      response.status(401).json({ error: 'Invalid session.' })
-      return
+      return null
     }
 
     const role = roleSchema.safeParse(verified.role)
-
     if (!role.success) {
-      response.status(401).json({ error: 'Invalid session.' })
-      return
+      return null
     }
 
-    request.authUser = { id: verified.sub, role: role.data }
-    next()
+    return { id: verified.sub, role: role.data }
   } catch {
-    response.status(401).json({ error: 'Invalid or expired session.' })
+    return null
   }
+}
+
+export function authenticate(request: Request, response: Response, next: NextFunction) {
+  const token = request.cookies?.[cookieName]
+
+  if (typeof token !== 'string') {
+    response.status(401).json({ error: 'Authentication required.' })
+    return
+  }
+
+  const authUser = verifySessionToken(token)
+  if (!authUser) {
+    response.status(401).json({ error: 'Invalid or expired session.' })
+    return
+  }
+
+  request.authUser = authUser
+  next()
 }
 
 export function authorize(...roles: UserRole[]) {
@@ -326,6 +337,34 @@ export function createAuthRouter(prisma: PrismaClient) {
       data: { whatsappConsent: body.data.consent },
       select: { id: true, whatsappConsent: true },
     })
+
+    response.json({ user })
+  })
+
+  router.get('/session', async (request, response) => {
+    const authUser = verifySessionToken(request.cookies?.[cookieName])
+    if (!authUser) {
+      response.json({ user: null })
+      return
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: authUser.id },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        whatsappConsent: true,
+      },
+    })
+
+    if (!user) {
+      clearSessionCookie(response)
+      response.json({ user: null })
+      return
+    }
 
     response.json({ user })
   })

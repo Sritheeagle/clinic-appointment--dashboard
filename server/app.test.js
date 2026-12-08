@@ -62,6 +62,16 @@ test('patient registration returns a secure HttpOnly session cookie', async () =
 
     assert.equal(session.status, 200)
     assert.deepEqual((await session.json()).user, user)
+
+    const unauthenticatedProbe = await fetch(`${baseUrl}/api/auth/session`)
+    assert.equal(unauthenticatedProbe.status, 200)
+    assert.deepEqual(await unauthenticatedProbe.json(), { user: null })
+
+    const authenticatedProbe = await fetch(`${baseUrl}/api/auth/session`, {
+      headers: { Cookie: cookie.split(';')[0] },
+    })
+    assert.equal(authenticatedProbe.status, 200)
+    assert.deepEqual((await authenticatedProbe.json()).user, user)
   })
 })
 
