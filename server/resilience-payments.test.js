@@ -244,7 +244,8 @@ test('Payment gateway supports idempotent initiation, HMAC webhook confirmation,
       assert.equal(firstInit.status, 201)
       const firstPayload = await firstInit.json()
       assert.equal(firstPayload.reused, false)
-      assert.match(firstPayload.payment.upiIntentUrl, /^upi:\/\/pay\?/)
+      assert.equal(firstPayload.payment.upiIntentUrl, '')
+      assert.match(firstPayload.payment.paymentLinkUrl, /\/pay\//)
 
       // 2. Duplicate retry returns exact same payment idempotently
       const dupInit = await fetch(`${baseUrl}/api/payments/initiate`, {
@@ -418,41 +419,21 @@ test('Staff/Admin can verify OP payment in-clinic, promote PENDING appointment, 
   }
 })
 
-test('Default Merchant UPI ID q374832599@ybl uses clean NPCI URI format with SAI srinivasa automobiles payee name', async () => {
+test('Default checkout removes hardcoded merchant UPI VPA and routes via Carepoint Clinic Razorpay checkout', async () => {
   const { buildUpiIntentLink, getClinicUpiPayeeName, getClinicUpiVpa, getConsultationFeePaise } = await import('./payments.ts')
-  assert.equal(getClinicUpiVpa({}), 'q374832599@ybl')
-  assert.equal(getClinicUpiPayeeName({}), 'SAI srinivasa automobiles')
+  assert.equal(getClinicUpiVpa({}), '')
+  assert.equal(getClinicUpiVpa({ CLINIC_UPI_VPA: 'clinic@upi' }), 'clinic@upi')
+  assert.equal(getClinicUpiPayeeName({}), 'Carepoint Clinic')
   assert.equal(getConsultationFeePaise(false, {}), 200)
   assert.equal(getConsultationFeePaise(true, {}), 500)
 
-  const normalUpi = buildUpiIntentLink({
+  const defaultIntent = buildUpiIntentLink({
     amountPaise: getConsultationFeePaise(false, {}),
     reference: 'oppay_normal_1',
     patientName: 'Ravi Kumar',
     tokenNumber: 1,
   })
-  assert.match(normalUpi, /pa=q374832599@ybl/)
-  assert.match(normalUpi, /pn=SAI%20srinivasa%20automobiles/)
-  assert.match(normalUpi, /am=2\.00/)
-  assert.doesNotMatch(normalUpi, /(?:[?&]tr=|%40|%23|#|\+)/)
-
-  const emergencyUpi = buildUpiIntentLink({
-    amountPaise: getConsultationFeePaise(true, {}),
-    reference: 'oppay_emerg_2',
-    patientName: 'Ravi Kumar',
-    tokenNumber: 2,
-  })
-  assert.match(emergencyUpi, /pa=q374832599@ybl/)
-  assert.match(emergencyUpi, /pn=SAI%20srinivasa%20automobiles/)
-  assert.match(emergencyUpi, /am=5\.00/)
-  assert.doesNotMatch(emergencyUpi, /(?:[?&]tr=|%40|%23|#|\+)/)
-
-  const openAmountUpi = buildUpiIntentLink({
-    amountPaise: getConsultationFeePaise(false, {}),
-    tokenNumber: 1,
-    includeAmount: false,
-  })
-  assert.equal(openAmountUpi, 'upi://pay?pa=q374832599@ybl&pn=SAI%20srinivasa%20automobiles&cu=INR')
+  assert.equal(defaultIntent, '')
 })
 
 test('Production payment webhook fails closed without secret and paid hook generates OP confirmation & WhatsApp receipt', async () => {
@@ -920,8 +901,8 @@ test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejec
       assert.equal(pubGet.status, 200)
       const pubData = await pubGet.json()
       assert.equal(pubData.appointment.tokenNumber, 7)
-      assert.match(pubData.payment.upiIntentUrl, /^upi:\/\/pay\?pa=q374832599@ybl&pn=SAI%20srinivasa%20automobiles/)
-      assert.equal(pubData.payment.openAmountUpiUrl, 'upi://pay?pa=q374832599@ybl&pn=SAI%20srinivasa%20automobiles&cu=INR')
+      assert.equal(pubData.payment.upiIntentUrl, '')
+      assert.equal(pubData.payment.openAmountUpiUrl, '')
 
       const pubConfirm = await fetch(`${pubBaseUrl}/api/payments/public/${publicApptId}/confirm-upi`, {
         method: 'POST',

@@ -51,10 +51,6 @@ services:
         sync: false
       - key: RAZORPAY_WEBHOOK_SECRET
         sync: false
-      - key: CLINIC_UPI_VPA
-        value: "q374832599@ybl"
-      - key: CLINIC_UPI_PAYEE_NAME
-        value: "SAI srinivasa automobiles"
       - key: CLINIC_CONSULTATION_FEE_PAISE
         value: "200"
       - key: CLINIC_EMERGENCY_FEE_PAISE

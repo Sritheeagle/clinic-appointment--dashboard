@@ -7,9 +7,6 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [details, setDetails] = useState(null)
-  const [utrDraft, setUtrDraft] = useState('')
-  const [confirmBusy, setConfirmBusy] = useState(false)
-  const [copied, setCopied] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -37,48 +34,6 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
     }
   }, [appointmentId, sig])
 
-  async function handleConfirmUtr() {
-    const cleanUtr = utrDraft.trim()
-    if (!/^[A-Za-z0-9]{12,32}$/.test(cleanUtr)) {
-      setError('Enter the valid 12-digit UPI UTR / transaction reference from PhonePe, GPay, or Paytm.')
-      return
-    }
-    setError('')
-    setNotice('')
-    setConfirmBusy(true)
-    try {
-      const result = await api(`/api/payments/public/${encodeURIComponent(appointmentId)}/confirm-upi`, {
-        method: 'POST',
-        body: JSON.stringify({ sig, utr: cleanUtr }),
-      })
-      setDetails((prev) => {
-        if (!prev) return prev
-        return {
-          ...prev,
-          appointment: {
-            ...prev.appointment,
-            status: result.appointment?.status || 'CONFIRMED',
-          },
-          payment: result.payment
-            ? {
-              ...prev.payment,
-              ...result.payment,
-            }
-            : {
-              ...prev.payment,
-              status: 'CAPTURED',
-              transactionId: cleanUtr,
-            },
-        }
-      })
-      setNotice(result.message || 'Payment confirmed & OP Token approved automatically!')
-    } catch (err) {
-      setError(err.message || 'Could not confirm UPI payment.')
-    } finally {
-      setConfirmBusy(false)
-    }
-  }
-
   const appointment = details?.appointment
   const payment = details?.payment
   const feePaise = payment?.amountPaise ?? appointment?.consultationFeePaise ?? 200
@@ -91,9 +46,9 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
       <section className="portal-card" style={{ maxWidth: '720px', margin: '0 auto', width: '100%' }}>
         <header className="portal-heading" style={{ marginBottom: '16px' }}>
           <div>
-            <p className="eyebrow">CAREPOINT CLINIC · EXPRESS UPI CHECKOUT</p>
+            <p className="eyebrow">CAREPOINT CLINIC · RAZORPAY EXPRESS CHECKOUT</p>
             <h1>OP Consultation Payment</h1>
-            <p>Scan the QR code below and enter your 12-digit UPI UTR to approve your OP token immediately — no portal login required.</p>
+            <p>Pay securely with PhonePe, Paytm, Google Pay, Card, or Online Banking via Razorpay to confirm your OP token immediately — no login required.</p>
           </div>
           <button
             type="button"
@@ -133,7 +88,7 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
               <div className="portal-notice" style={{ display: 'grid', gap: '6px' }}>
                 <strong>OP Token #{appointment.tokenNumber} is CONFIRMED!</strong>
                 <span>
-                  Payment Reference / UTR: <code>{payment?.transactionId || utrDraft}</code>
+                  Payment Reference: <code>{payment?.transactionId || payment?.id}</code>
                 </span>
                 <span>Please arrive 10 minutes before your slot ({appointment.slotLabel}).</span>
               </div>
@@ -145,17 +100,11 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
                 tokenNumber={appointment.tokenNumber}
                 patientName={appointment.patientName}
                 payRecord={payment}
-                upiId={details?.clinicUpiVpa || 'q374832599@ybl'}
-                upiPayeeName={details?.clinicUpiPayeeName || 'SAI srinivasa automobiles'}
                 feePaise={feePaise}
                 feeRupeeLabel={feeRupeeLabel}
                 feeTypeLabel={feeTypeLabel}
-                isRazorpay={Boolean(details?.razorpayConfigured || payment?.provider === 'RAZORPAY')}
                 razorpayEnabled={Boolean(details?.razorpayConfigured)}
                 razorpayKeyId={details?.razorpayKeyId || ''}
-                utrValue={utrDraft}
-                onUtrChange={setUtrDraft}
-                onConfirmUtr={handleConfirmUtr}
                 onRazorpaySuccess={(verified) => {
                   setDetails((prev) => {
                     if (!prev) return prev
@@ -174,12 +123,6 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
                 }}
                 onRazorpayError={(msg) => setError(msg)}
                 onRazorpayNotice={(msg) => setNotice(msg)}
-                busy={confirmBusy}
-                copied={copied}
-                onCopyUpi={() => {
-                  setCopied(true)
-                  setTimeout(() => setCopied(false), 2000)
-                }}
               />
             )}
           </div>

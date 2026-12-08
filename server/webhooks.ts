@@ -13,7 +13,6 @@ import {
 } from './notifications/meta-whatsapp.js'
 import {
   buildPublicCheckoutUrl,
-  buildUpiIntentLink,
   checkWhatsAppPaymentStatusByPhone,
   confirmPendingUpiByPhoneAndUtr,
   formatAmountInr,
@@ -1317,12 +1316,7 @@ async function finalizeWhatsAppBooking(
     }).catch(() => null)
     const initiatedPayment = payInit && 'payment' in payInit ? payInit.payment : null
     const checkoutUrl = buildPublicCheckoutUrl(result.appointment.id)
-    const paymentLinkUrl = initiatedPayment?.paymentLinkUrl ?? buildUpiIntentLink({
-      amountPaise: feePaise,
-      reference: `oppay_${result.appointment.id}`,
-      patientName,
-      tokenNumber: result.appointment.tokenNumber,
-    })
+    const paymentLinkUrl = initiatedPayment?.paymentLinkUrl || checkoutUrl
     const paymentDetailsBlock = `\n${formatWhatsAppUpiPaymentBlock({
       amountPaise: initiatedPayment?.amountPaise ?? feePaise,
       tokenNumber: result.appointment.tokenNumber,
@@ -1334,7 +1328,7 @@ async function finalizeWhatsAppBooking(
     if (bookingStatus === AppointmentStatus.PENDING) {
       const paymentLinkNote = paymentRequired
         ? (paymentLinkUrl
-          ? `Pay INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via UPI QR (or enter UTR) to confirm your slot immediately:${paymentDetailsBlock}`
+          ? `Complete INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via Razorpay (PhonePe / Paytm / GPay / Online Banking) to confirm your slot automatically:${paymentDetailsBlock}`
           : `Clinic verification is in progress for ${patientMobile}.`)
         : `Clinic verification is in progress for ${patientMobile}.${paymentDetailsBlock}`
 
@@ -2072,7 +2066,9 @@ export function createWebhookRouter(prisma: PrismaClient) {
 
       await notifyWhatsAppReply(
         phone,
-        `Payment Pending (Not Verified Yet)\nOP Token #${appt.tokenNumber} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\n1. Pay & submit UTR (No Login): ${statusCheck.checkoutUrl}\n2. UPI ID: ${statusCheck.upiVpa}\n3. Or reply *UTR <12-digit reference>* here after paying.`,
+        statusCheck.upiVpa
+          ? `Payment Pending (Not Verified Yet)\nOP Token #${appt.tokenNumber} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\n1. Pay via Razorpay / UPI: ${statusCheck.checkoutUrl}\n2. UPI ID: ${statusCheck.upiVpa}\n3. Or reply *UTR <12-digit reference>* here after paying.`
+          : `Payment Pending (Not Verified Yet)\nOP Token #${appt.tokenNumber} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\nPay online (PhonePe / Paytm / GPay / Online Banking via Razorpay): ${statusCheck.checkoutUrl}`,
       )
       response.status(200).json({ status: 'payment_pending', appointmentId: appt.id })
       return

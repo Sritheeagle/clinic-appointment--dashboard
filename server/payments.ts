@@ -18,8 +18,8 @@ import { formatClinicTime, getClinicDateKey } from './time.js'
 
 const defaultFeePaise = 200
 const defaultEmergencyFeePaise = 500
-const defaultUpiVpa = 'q374832599@ybl'
-const defaultUpiPayeeName = 'SAI srinivasa automobiles'
+const defaultUpiVpa = ''
+const defaultUpiPayeeName = 'Carepoint Clinic'
 const tls13Agent = new https.Agent({ minVersion: 'TLSv1.3', keepAlive: true })
 
 export function getClinicUpiVpa(environment = process.env) {
@@ -122,6 +122,10 @@ export function formatWhatsAppUpiPaymentBlock({
 }) {
   const upiVpa = getClinicUpiVpa()
   const label = isEmergency ? 'Emergency OP Fee' : 'OP Consultation Fee'
+  const payUrl = checkoutUrl || paymentLinkUrl
+  if (!upiVpa) {
+    return `${label}: INR ${formatAmountInr(amountPaise)} (Token #${tokenNumber})\nPay via Razorpay (PhonePe / Paytm / GPay / Online Banking): ${payUrl}`
+  }
   const linkLine = checkoutUrl
     ? `Scan QR & Confirm UTR (No Login): ${checkoutUrl}`
     : `Pay via UPI App: ${paymentLinkUrl}`
@@ -142,10 +146,11 @@ export function buildUpiIntentLink({
   includeAmount?: boolean
 }) {
   const vpa = getClinicUpiVpa()
+  if (!vpa) {
+    return ''
+  }
   const payeeName = getClinicUpiPayeeName()
 
-  // Strict NPCI UPI URI format: keep literal '@' in VPA, avoid merchant 'tr=' and '#' or '+'
-  // so both verified merchant VPAs (q374832599@ybl) and personal P2P fallback work cleanly.
   const parts = [
     `pa=${vpa}`,
     `pn=${encodeURIComponent(payeeName)}`,
@@ -363,9 +368,9 @@ export async function initiateAppointmentPayment(
     tokenNumber: appointment.tokenNumber,
   })
 
-  let provider = 'DEMO_UPI'
-  let providerOrderId = `order_demo_${randomUUID().slice(0, 12)}`
-  let paymentLinkUrl = upiIntentUrl
+  let provider = config.configured ? 'RAZORPAY' : 'RAZORPAY_PENDING'
+  let providerOrderId = `order_pending_${randomUUID().slice(0, 12)}`
+  let paymentLinkUrl = upiIntentUrl || buildPublicCheckoutUrl(appointmentId)
 
   if (config.configured && process.env.RAZORPAY_USE_PAYMENT_LINKS === 'true') {
     provider = 'RAZORPAY'
@@ -392,14 +397,13 @@ export async function initiateAppointmentPayment(
         },
       })
       providerOrderId = razorpayResponse.id
-      paymentLinkUrl = razorpayResponse.short_url || upiIntentUrl
+      paymentLinkUrl = razorpayResponse.short_url || paymentLinkUrl
     } catch {
-      // Keep fast UPI QR + Standard Checkout order creation available even if Payment Links API fails
-      provider = 'DEMO_UPI'
+      // Keep Razorpay Standard Checkout link ready even if Payment Links API is skipped
     }
   }
 
-  const paymentMethod = provider === 'RAZORPAY' ? 'RAZORPAY_UPI' : 'UPI'
+  const paymentMethod = config.configured ? 'RAZORPAY_CHECKOUT' : 'RAZORPAY_PENDING'
 
   if (typeof prisma.payment?.create !== 'function') {
     return {

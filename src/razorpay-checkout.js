@@ -49,6 +49,7 @@ export async function startRazorpayStandardCheckout({
   patientEmail,
   patientPhone,
   razorpayKeyId,
+  preferredMethod,
   onSuccess,
   onError,
   onDismiss,
@@ -68,6 +69,34 @@ export async function startRazorpayStandardCheckout({
   }
 
   const RazorpayConstructor = await loadRazorpayCheckoutScript()
+
+  const displayConfig = preferredMethod === 'upi'
+    ? {
+      display: {
+        blocks: {
+          upi: {
+            name: 'PhonePe / Paytm / Google Pay (UPI)',
+            instruments: [{ method: 'upi' }],
+          },
+        },
+        sequence: ['block.upi'],
+        preferences: { show_default_blocks: true },
+      },
+    }
+    : preferredMethod === 'netbanking'
+      ? {
+        display: {
+          blocks: {
+            banking: {
+              name: 'Online Banking & Cards',
+              instruments: [{ method: 'netbanking' }, { method: 'card' }],
+            },
+          },
+          sequence: ['block.banking'],
+          preferences: { show_default_blocks: true },
+        },
+      }
+      : undefined
 
   return new Promise((resolve) => {
     let settled = false
@@ -90,6 +119,7 @@ export async function startRazorpayStandardCheckout({
         ...(patientEmail && !patientEmail.endsWith('.local') ? { email: patientEmail } : {}),
         ...(patientPhone ? { contact: patientPhone } : {}),
       },
+      ...(displayConfig ? { config: displayConfig } : {}),
       theme: {
         color: '#166534',
       },

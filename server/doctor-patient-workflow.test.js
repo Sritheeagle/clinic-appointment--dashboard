@@ -605,8 +605,9 @@ if (process.env.SKIP_WORKFLOW_TEST !== '1') {
     assert.equal(bookRes.status, 201)
     const bookPayload = await bookRes.json()
     const bookedId = bookPayload.appointment.id
-    assert.match(bookPayload.payment?.upiIntentUrl || '', /^upi:\/\/pay\?.*pa=q374832599@ybl/)
-    assert.match(bookPayload.payment?.upiIntentUrl || '', /am=2\.00/)
+    assert.match(bookPayload.payment?.paymentLinkUrl || '', /\/pay\//)
+    assert.equal(bookPayload.payment?.upiIntentUrl || '', '')
+    assert.equal(bookPayload.payment?.amountPaise, 200)
 
     // Calling initiate idempotently reuses the auto-initiated UPI payment without duplicating it
     const payInitRes = await fetch(`${baseUrl}/api/payments/initiate`, {
@@ -618,7 +619,8 @@ if (process.env.SKIP_WORKFLOW_TEST !== '1') {
     const payInitJson = await payInitRes.json()
     assert.equal(payInitJson.reused, true)
     const payOrder = payInitJson.payment
-    assert.match(payOrder.upiIntentUrl, /^upi:\/\/pay\?/)
+    assert.equal(payOrder.upiIntentUrl, '')
+    assert.match(payOrder.paymentLinkUrl, /\/pay\//)
 
     const webhookBody = JSON.stringify({
       event: 'payment_link.paid',

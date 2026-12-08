@@ -92,11 +92,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [depForm, setDepForm] = useState({ fullName: '', relationship: 'Son', gender: 'Male', age: '' })
   const [depBusy, setDepBusy] = useState(false)
   const [paymentsByAppointmentId, setPaymentsByAppointmentId] = useState({})
-  const [clinicUpiVpa, setClinicUpiVpa] = useState('q374832599@ybl')
-  const [clinicUpiPayeeName, setClinicUpiPayeeName] = useState('SAI srinivasa automobiles')
   const [razorpayConfig, setRazorpayConfig] = useState({ configured: false, keyId: '' })
-  const [copiedPaymentId, setCopiedPaymentId] = useState('')
-  const [utrDrafts, setUtrDrafts] = useState({})
   const [paymentBusyId, setPaymentBusyId] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -108,8 +104,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const data = await api('/api/appointments', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
     const nextAppointments = data.appointments ?? []
     setAppointments(nextAppointments)
-    if (data.upiVpa) setClinicUpiVpa(data.upiVpa)
-    if (data.upiPayeeName) setClinicUpiPayeeName(data.upiPayeeName)
     if (data.razorpayConfigured !== undefined) {
       setRazorpayConfig({ configured: Boolean(data.razorpayConfigured), keyId: data.razorpayKeyId || '' })
     }
@@ -422,8 +416,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
         return
       }
       const confirmedAppointment = result.appointment
-      if (result.upiVpa) setClinicUpiVpa(result.upiVpa)
-      if (result.upiPayeeName) setClinicUpiPayeeName(result.upiPayeeName)
       if (result.razorpayConfigured !== undefined) {
         setRazorpayConfig({ configured: Boolean(result.razorpayConfigured), keyId: result.razorpayKeyId || '' })
       }
@@ -556,41 +548,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       } else if (data.status === 'FAILED') {
         setError(data.payment?.failureReason || 'Payment failed or expired. Retry without losing your slot.')
       } else {
-        setNotice(data.message || 'Payment still pending at UPI provider. Your OP slot remains held.')
+        setNotice(data.message || 'Payment still pending at Razorpay. Your OP slot remains held.')
       }
-    } catch (requestError) {
-      setError(requestError.message)
-    } finally {
-      setPaymentBusyId('')
-    }
-  }
-
-  async function submitUtrReference(appointment, paymentRecord) {
-    const utr = (utrDrafts[appointment.id] || '').trim()
-    if (!/^[A-Za-z0-9]{12,32}$/.test(utr)) {
-      setError('Enter the valid 12-digit UPI UTR (or 12–32 character bank reference ID) from PhonePe, Paytm, or GPay.')
-      return
-    }
-    setPaymentBusyId(appointment.id)
-    setError('')
-    setNotice('')
-    try {
-      const data = await api('/api/payments/confirm-upi', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...(paymentRecord?.id ? { paymentId: paymentRecord.id } : {}),
-          appointmentId: appointment.id,
-          utr,
-        }),
-      })
-      if (data.payment) {
-        setPaymentsByAppointmentId((current) => ({
-          ...current,
-          [appointment.id]: data.payment,
-        }))
-      }
-      setNotice(data.message || `Payment confirmed for Token #${appointment.tokenNumber}! Your OP booking is CONFIRMED.`)
-      await refreshAppointments()
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -618,15 +577,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     return appointment.status === 'IN_QUEUE' && appointment.paymentStatus !== 'CAPTURED'
   }
 
-  function extractUpiId(url) {
-    if (!url || !url.includes('?')) return ''
-    try {
-      return new URLSearchParams(url.split('?')[1]).get('pa') || ''
-    } catch {
-      return ''
-    }
-  }
-
   function renderAppointmentPaymentBox(appointment) {
     const payRecord = paymentsByAppointmentId[appointment.id]
     const isPaid = appointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
@@ -634,7 +584,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || (appointment.isEmergency ? 500 : 200)
     const feeAmountLabel = `INR ${(feePaise / 100).toFixed(0)}`
     const feeRupeeLabel = `₹${(feePaise / 100).toFixed(0)}`
-    const upiId = extractUpiId(payRecord?.upiIntentUrl || payRecord?.paymentLinkUrl) || clinicUpiVpa
     const feeTypeLabel = appointment.isEmergency ? 'Emergency OP' : appointment.dependant ? 'Family OP' : 'Normal OP'
     const isRazorpay = payRecord?.provider === 'RAZORPAY'
     const badgeLabel = isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'PENDING')
@@ -666,17 +615,11 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               patientEmail={user?.email || ''}
               patientPhone={user?.phone || ''}
               payRecord={payRecord}
-              upiId={upiId}
-              upiPayeeName={clinicUpiPayeeName}
               feePaise={feePaise}
               feeRupeeLabel={feeRupeeLabel}
               feeTypeLabel={feeTypeLabel}
-              isRazorpay={isRazorpay}
               razorpayEnabled={razorpayConfig.configured}
               razorpayKeyId={razorpayConfig.keyId}
-              utrValue={utrDrafts[appointment.id] ?? ''}
-              onUtrChange={(value) => setUtrDrafts((curr) => ({ ...curr, [appointment.id]: value }))}
-              onConfirmUtr={() => submitUtrReference(appointment, payRecord)}
               onRazorpaySuccess={(verified) => {
                 if (verified?.payment) {
                   setPaymentsByAppointmentId((current) => ({ ...current, [appointment.id]: verified.payment }))
@@ -687,11 +630,6 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               onRazorpayError={(msg) => setError(msg)}
               onRazorpayNotice={(msg) => setNotice(msg)}
               busy={payBusy}
-              copied={copiedPaymentId === appointment.id}
-              onCopyUpi={(id) => {
-                setCopiedPaymentId(id)
-                setTimeout(() => setCopiedPaymentId((curr) => (curr === id ? '' : curr)), 2000)
-              }}
             />
           )}
           {payRecord?.failureReason && (
