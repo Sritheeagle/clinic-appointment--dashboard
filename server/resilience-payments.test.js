@@ -646,3 +646,135 @@ test('verifyPaymentsSchemaAndForeignKeys confirms required columns and foreign k
   assert.ok(failReport.errors.some((e) => e.includes('clinic_payments.appointment_id -> clinic_appointments.id')))
   assert.ok(failReport.errors.some((e) => e.includes('clinic_payments.user_id -> clinic_users.id')))
 })
+
+test('Patient can submit PhonePe/Paytm UTR reference, duplicates are rejected, and Admin verify preserves UTR receipt', async () => {
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1ddd'
+  const adminId = 'aaaaaaaa-1111-4111-8111-111111111112'
+  const appointmentId = 'eeeeeeee-1111-4111-8111-111111111111'
+  const otherPaymentId = 'ffffffff-2222-4222-8222-222222222222'
+  const payments = [
+    {
+      id: 'eeeeeeee-2222-4222-8222-222222222221',
+      appointmentId,
+      userId: patientId,
+      transactionId: 'order_demo_111',
+      provider: 'DEMO_UPI',
+      paymentMethod: 'UPI',
+      idempotencyKey: `oppay_${appointmentId}`,
+      providerOrderId: 'order_demo_111',
+      providerPaymentId: null,
+      amountPaise: 200,
+      currency: 'INR',
+      status: 'PENDING',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+    {
+      id: otherPaymentId,
+      appointmentId: 'eeeeeeee-3333-4333-8333-333333333333',
+      userId: '98cbf21d-856c-4c48-b65c-3fcf4bca1eee',
+      transactionId: '412345000001',
+      provider: 'DEMO_UPI',
+      paymentMethod: 'UPI_UTR',
+      idempotencyKey: 'oppay_other',
+      providerOrderId: 'order_demo_other',
+      providerPaymentId: '412345000001',
+      amountPaise: 200,
+      currency: 'INR',
+      status: 'CAPTURED',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ]
+  const outbox = []
+  const appointmentRecord = {
+    id: appointmentId,
+    patientId,
+    doctorId: 'c8cc692b-553b-44e1-b731-6e25b4bde0a8',
+    specialtyId: '00000000-0000-4000-8000-000000000003',
+    appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+    startTime: new Date('2026-12-09T09:00:00.000Z'),
+    status: 'PENDING',
+    tokenNumber: 15,
+    consultationFeePaise: 200,
+    paymentStatus: 'PENDING',
+    patientMobile: '+919876543210',
+    patient: { firstName: 'Ramesh', lastName: 'K', phone: '+919876543210', email: 'ramesh@example.invalid', whatsappConsent: true },
+    dependant: null,
+    doctor: { user: { firstName: 'Maya', lastName: 'Sen' } },
+    specialty: { name: 'Dentistry' },
+  }
+
+  const prisma = {
+    appointment: {
+      findUnique: async ({ where }) => (where.id === appointmentId ? { ...appointmentRecord } : null),
+      update: async ({ data }) => {
+        Object.assign(appointmentRecord, data)
+        return { ...appointmentRecord }
+      },
+    },
+    payment: {
+      findUnique: async ({ where }) => payments.find((p) => (
+        (where.id && p.id === where.id)
+        || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)
+      )) ?? null,
+      findFirst: async ({ where }) => payments.find((p) => (
+        (!where.appointmentId || p.appointmentId === where.appointmentId)
+        && (!where.id?.not || p.id !== where.id.not)
+        && (!where.OR || where.OR.some((clause) => (
+          (clause.transactionId && p.transactionId === clause.transactionId)
+          || (clause.providerPaymentId && p.providerPaymentId === clause.providerPaymentId)
+        )))
+      )) ?? null,
+      update: async ({ where, data }) => {
+        const found = payments.find((p) => p.id === where.id)
+        Object.assign(found, data)
+        return found
+      },
+    },
+    notificationOutbox: {
+      createMany: async ({ data }) => {
+        outbox.push(...data)
+        return { count: data.length }
+      },
+    },
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const patientToken = jwt.sign({ role: 'PATIENT' }, process.env.JWT_SECRET, { subject: patientId, issuer: 'clinic-api', audience: 'clinic-web' })
+  const adminToken = jwt.sign({ role: 'ADMIN' }, process.env.JWT_SECRET, { subject: adminId, issuer: 'clinic-api', audience: 'clinic-web' })
+
+  await withApp(prisma, async (baseUrl) => {
+    const dupRes = await fetch(`${baseUrl}/api/payments/${payments[0].id}/submit-utr`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ utr: '412345000001' }),
+    })
+    assert.equal(dupRes.status, 409)
+
+    const submitRes = await fetch(`${baseUrl}/api/payments/${payments[0].id}/submit-utr`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${patientToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ utr: '498765432109' }),
+    })
+    assert.equal(submitRes.status, 200)
+    const submitJson = await submitRes.json()
+    assert.equal(submitJson.status, 'PENDING_VERIFICATION')
+    assert.equal(submitJson.payment.transactionId, '498765432109')
+    assert.equal(submitJson.payment.paymentMethod, 'UPI_UTR')
+    assert.equal(appointmentRecord.status, 'PENDING')
+
+    const verifyRes = await fetch(`${baseUrl}/api/payments/appointment/${appointmentId}/verify`, {
+      method: 'POST',
+      headers: { Cookie: `clinic_session=${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    assert.equal(verifyRes.status, 200)
+    const verifyJson = await verifyRes.json()
+    assert.equal(verifyJson.status, 'CAPTURED')
+    assert.equal(verifyJson.payment.providerPaymentId, '498765432109')
+    assert.equal(verifyJson.payment.transactionId, '498765432109')
+    assert.equal(appointmentRecord.status, 'CONFIRMED')
+    assert.equal(appointmentRecord.paymentStatus, 'CAPTURED')
+  })
+})

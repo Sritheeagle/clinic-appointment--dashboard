@@ -535,13 +535,21 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     if (appointment.paymentStatus === 'CAPTURED') {
       return <span className="status-badge status-confirmed">Fee Paid</span>
     }
+    const submittedUtr = appointment.latestPayment?.paymentMethod === 'UPI_UTR'
+      ? appointment.latestPayment?.transactionId
+      : null
     if (appointment.paymentStatus === 'FAILED') {
       return <span className="status-badge status-cancelled">Payment Failed</span>
     }
     if (appointment.paymentStatus === 'PENDING') {
-      return <span className="status-badge status-pending">Payment Pending</span>
+      return (
+        <>
+          <span className="status-badge status-pending">Payment Pending</span>
+          {submittedUtr && <span className="status-badge status-pending">UTR: {submittedUtr}</span>}
+        </>
+      )
     }
-    return null
+    return submittedUtr ? <span className="status-badge status-pending">UTR: {submittedUtr}</span> : null
   }
 
   function renderVerifyPaymentAction(appointment) {

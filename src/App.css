@@ -3492,6 +3492,66 @@ button {
   gap: var(--space-1);
 }
 
+.upi-app-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.upi-app-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #166534;
+  text-decoration: none;
+}
+
+.upi-app-btn:hover {
+  background: #ecfdf5;
+  border-color: #166534;
+}
+
+.upi-app-btn-primary {
+  background: #166534;
+  border-color: #166534;
+  color: #ffffff;
+}
+
+.upi-app-btn-primary:hover {
+  background: #14532d;
+}
+
+.upi-qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px dashed #94a3b8;
+  background: #ffffff;
+}
+
+.utr-submit-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.utr-submit-row input {
+  min-width: 240px;
+  flex: 1;
+}
+
 @media (max-width: 768px) {
   .topbar {
     padding: 0 var(--space-2);

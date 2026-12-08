@@ -386,11 +386,18 @@ export function createStatefulClinicPrisma() {
         || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)
       )) ?? null,
       findFirst: async ({ where }) => payments.find((p) => (
-        p.appointmentId === where.appointmentId
+        (!where.appointmentId || p.appointmentId === where.appointmentId)
+        && (!where.id?.not || p.id !== where.id.not)
         && (!where.status?.in || where.status.in.includes(p.status))
+        && (!where.OR || where.OR.some((clause) => (
+          (clause.transactionId && p.transactionId === clause.transactionId)
+          || (clause.providerPaymentId && p.providerPaymentId === clause.providerPaymentId)
+        )))
       )) ?? null,
       findMany: async ({ where } = {}) => payments.filter((p) => (
-        (!where?.appointmentId || p.appointmentId === where.appointmentId)
+        (!where?.appointmentId || (Array.isArray(where.appointmentId?.in)
+          ? where.appointmentId.in.includes(p.appointmentId)
+          : p.appointmentId === where.appointmentId))
         && (!where?.userId || p.userId === where.userId)
       )),
       create: async ({ data }) => {

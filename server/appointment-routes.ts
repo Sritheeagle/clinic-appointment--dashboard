@@ -1497,16 +1497,59 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         ? Math.max(0, Math.ceil((appointment.estimatedStartTime.getTime() - now.getTime()) / 60_000))
         : appointment.status === AppointmentStatus.IN_QUEUE ? 0 : null,
     }))
-    const upcomingQueue = upcomingAppointments.map((appointment) => ({
+    const upcomingQueueBase = upcomingAppointments.map((appointment) => ({
       ...appointment,
       waitMinutes: null,
     }))
 
+    const latestPaymentByAppointmentId = new Map<string, {
+      id: string
+      transactionId: string | null
+      providerPaymentId: string | null
+      paymentMethod: string
+      status: string
+      lastReconciledAt: Date | null
+    }>()
+    const allQueueIds = [...queue, ...upcomingQueueBase].map((entry) => entry.id)
+    if (allQueueIds.length > 0 && typeof prisma.payment?.findMany === 'function') {
+      const paymentRows = await prisma.payment.findMany({
+        where: { appointmentId: { in: allQueueIds } },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          appointmentId: true,
+          transactionId: true,
+          providerPaymentId: true,
+          paymentMethod: true,
+          status: true,
+          lastReconciledAt: true,
+        },
+      })
+      for (const payRow of paymentRows) {
+        if (!latestPaymentByAppointmentId.has(payRow.appointmentId)) {
+          latestPaymentByAppointmentId.set(payRow.appointmentId, {
+            id: payRow.id,
+            transactionId: payRow.transactionId ?? null,
+            providerPaymentId: payRow.providerPaymentId ?? null,
+            paymentMethod: payRow.paymentMethod,
+            status: payRow.status,
+            lastReconciledAt: payRow.lastReconciledAt ?? null,
+          })
+        }
+      }
+    }
+
     response.json({
       date,
-      queue,
+      queue: queue.map((entry) => ({
+        ...entry,
+        latestPayment: latestPaymentByAppointmentId.get(entry.id) ?? null,
+      })),
       completedVisits,
-      upcomingQueue,
+      upcomingQueue: upcomingQueueBase.map((entry) => ({
+        ...entry,
+        latestPayment: latestPaymentByAppointmentId.get(entry.id) ?? null,
+      })),
       refreshedAt: now.toISOString(),
       timeZone,
     })

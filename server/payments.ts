@@ -766,6 +766,69 @@ export function createPaymentRouter(prisma: PrismaClient) {
     })
   })
 
+  router.post('/:id/submit-utr', authenticate, paymentLimiter, async (request: Request, response: Response) => {
+    const authUser = requireAuthUser(request)
+
+    const parsedId = z.string().uuid().safeParse(request.params.id)
+    const parsedBody = z.object({
+      utr: z.string().trim().regex(
+        /^[A-Za-z0-9_-]{6,64}$/,
+        'Enter a valid 6–64 character UPI / NetBanking UTR reference ID.',
+      ),
+    }).safeParse(request.body)
+
+    if (!parsedId.success || !parsedBody.success) {
+      response.status(400).json({
+        error: parsedBody.success ? 'Invalid payment id.' : (parsedBody.error.issues[0]?.message ?? 'Invalid UTR reference.'),
+      })
+      return
+    }
+
+    const payment = await prisma.payment.findUnique({ where: { id: parsedId.data } })
+    if (!payment || payment.userId !== authUser.id) {
+      response.status(404).json({ error: 'Payment record not found.' })
+      return
+    }
+
+    if (payment.status === PaymentStatus.CAPTURED) {
+      response.status(409).json({ error: 'This payment is already captured.' })
+      return
+    }
+
+    const cleanUtr = sanitizePlainText(parsedBody.data.utr, 64)
+    const duplicate = await prisma.payment.findFirst({
+      where: {
+        id: { not: payment.id },
+        OR: [
+          { transactionId: cleanUtr },
+          { providerPaymentId: cleanUtr },
+        ],
+      },
+      select: { id: true },
+    })
+    if (duplicate) {
+      response.status(409).json({ error: 'That UTR / transaction reference is already linked to another payment.' })
+      return
+    }
+
+    const updated = await prisma.payment.update({
+      where: { id: payment.id },
+      data: {
+        transactionId: cleanUtr,
+        providerPaymentId: cleanUtr,
+        paymentMethod: 'UPI_UTR',
+        failureReason: null,
+        lastReconciledAt: new Date(),
+      },
+    })
+
+    response.json({
+      status: 'PENDING_VERIFICATION',
+      payment: updated,
+      message: 'UPI / Bank UTR submitted. Admin / Staff can now verify and update your OP receipt.',
+    })
+  })
+
   router.post('/:id/reconcile', authenticate, paymentLimiter, async (request: Request, response: Response) => {
     const authUser = requireAuthUser(request)
 
