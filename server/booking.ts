@@ -3,6 +3,7 @@ import {
   Prisma,
   type PrismaClient,
 } from './generated/prisma/client.js'
+import { getConsultationFeePaise } from './payments.js'
 import { enqueueBookingConfirmation } from './queue.js'
 import { sanitizePlainText } from './security.js'
 import { appointmentDateValue, generateAvailableSlots } from './slots.js'
@@ -140,6 +141,7 @@ export async function createConfirmedAppointment(
         patientMobile: cleanMobile,
         healthIssue: cleanIssue,
         vitals: cleanVitals,
+        consultationFeePaise: getConsultationFeePaise(isEmergency),
       },
       select: {
         id: true,
@@ -159,6 +161,8 @@ export async function createConfirmedAppointment(
         healthIssue: true,
         vitals: true,
         estimatedStartTime: true,
+        consultationFeePaise: true,
+        paymentStatus: true,
         patient: { select: { id: true, firstName: true, lastName: true, phone: true, whatsappConsent: true } },
         dependant: { select: { id: true, fullName: true, relationship: true, age: true, gender: true } },
         doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },

@@ -711,6 +711,8 @@ test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency
     })
     const emBookPayload = await emBookRes.json()
     assert.equal(emBookPayload.status, 'booked')
+    assert.match(emBookPayload.paymentLinkUrl || '', /pa=9182030946-2%40axl/)
+    assert.match(emBookPayload.paymentLinkUrl || '', /am=5\.00/)
     assert.equal(prisma.appointments[1].isEmergency, true)
     assert.equal(prisma.appointments[1].vitals, 'BP 165/95, High fever 103F')
 
@@ -790,7 +792,10 @@ test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(buildTextWebhook('Toothache')),
     })
-    assert.equal((await depBookedRes.json()).status, 'booked')
+    const depBookedPayload = await depBookedRes.json()
+    assert.equal(depBookedPayload.status, 'booked')
+    assert.match(depBookedPayload.paymentLinkUrl || '', /pa=9182030946-2%40axl/)
+    assert.match(depBookedPayload.paymentLinkUrl || '', /am=2\.00/)
     assert.equal(prisma.appointments[2].dependantId, prisma.dependants[0].id)
 
     // 4. Help Desk fallback halts bot flow & logs ticket

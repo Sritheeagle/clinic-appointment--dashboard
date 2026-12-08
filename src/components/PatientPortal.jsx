@@ -91,6 +91,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [depForm, setDepForm] = useState({ fullName: '', relationship: 'Son', gender: 'Male', age: '' })
   const [depBusy, setDepBusy] = useState(false)
   const [paymentsByAppointmentId, setPaymentsByAppointmentId] = useState({})
+  const [clinicUpiVpa, setClinicUpiVpa] = useState('9182030946-2@axl')
+  const [copiedPaymentId, setCopiedPaymentId] = useState('')
   const [paymentBusyId, setPaymentBusyId] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -102,11 +104,15 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const data = await api('/api/appointments', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
     const nextAppointments = data.appointments ?? []
     setAppointments(nextAppointments)
+    if (data.upiVpa) setClinicUpiVpa(data.upiVpa)
     setTimeZone(data.timeZone)
     lastAppointmentsRefreshRef.current = Date.now()
 
     const payable = nextAppointments.filter(
-      (entry) => ['PENDING', 'CONFIRMED'].includes(entry.status) && ['PENDING', 'FAILED'].includes(entry.paymentStatus),
+      (entry) => (
+        ['PENDING', 'CONFIRMED', 'IN_QUEUE'].includes(entry.status)
+        && ['PENDING', 'FAILED'].includes(entry.paymentStatus)
+      ),
     )
     if (payable.length > 0) {
       Promise.all(
@@ -408,6 +414,13 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
         return
       }
       const confirmedAppointment = result.appointment
+      if (result.upiVpa) setClinicUpiVpa(result.upiVpa)
+      if (result.payment && confirmedAppointment?.id) {
+        setPaymentsByAppointmentId((current) => ({
+          ...current,
+          [confirmedAppointment.id]: result.payment,
+        }))
+      }
       const tokenLabel = confirmedAppointment?.tokenNumber ? ` Token #${confirmedAppointment.tokenNumber}.` : ''
       const forWhom = selectedDependant ? ` Patient: ${selectedDependant.fullName} (${selectedDependant.relationship}).` : ''
       setSelectedSlot(null)
@@ -554,27 +567,60 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     }
   }
 
+  function shouldShowPaymentBox(appointment) {
+    if (!appointment) return false
+    if (['PENDING', 'CONFIRMED'].includes(appointment.status)) return true
+    return appointment.status === 'IN_QUEUE' && appointment.paymentStatus !== 'CAPTURED'
+  }
+
+  function extractUpiId(url) {
+    if (!url || !url.includes('?')) return ''
+    try {
+      return new URLSearchParams(url.split('?')[1]).get('pa') || ''
+    } catch {
+      return ''
+    }
+  }
+
   function renderAppointmentPaymentBox(appointment) {
     const payRecord = paymentsByAppointmentId[appointment.id]
     const isPaid = appointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
     const payBusy = paymentBusyId === appointment.id
-    const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || 0
-    const feeText = feePaise > 0 ? ` (INR ${(feePaise / 100).toFixed(0)})` : ''
+    const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || (appointment.isEmergency ? 500 : 200)
+    const feeAmountLabel = `INR ${(feePaise / 100).toFixed(0)}`
+    const upiId = extractUpiId(payRecord?.upiIntentUrl || payRecord?.paymentLinkUrl) || clinicUpiVpa
+    const feeTypeLabel = appointment.isEmergency ? 'Emergency OP' : appointment.dependant ? 'Family OP' : 'Normal OP'
     return (
       <div className="payment-inline-box">
         <div className="payment-inline-copy">
           <strong>
-            Consultation payment{feeText}{' '}
+            Consultation payment ({feeAmountLabel} · {feeTypeLabel}){' '}
             <span className={`status-badge ${isPaid ? 'status-confirmed' : payRecord?.status === 'FAILED' ? 'status-cancelled' : 'status-pending'}`}>
-              {isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'OPTIONAL / PAY AT CLINIC')}
+              {isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'PENDING')}
             </span>
           </strong>
-          {payRecord?.paymentLinkUrl && !isPaid && (
+          {!isPaid && (
             <span className="payment-link-note">
-              UPI Reference ready —{' '}
-              <a href={payRecord.paymentLinkUrl} target="_blank" rel="noreferrer">
-                Open UPI / Payment Link
-              </a>
+              UPI ID: <code>{upiId}</code>{' '}
+              <button
+                type="button"
+                className="specialty-choice"
+                onClick={() => {
+                  navigator.clipboard?.writeText(upiId).catch(() => undefined)
+                  setCopiedPaymentId(appointment.id)
+                  setTimeout(() => setCopiedPaymentId((curr) => (curr === appointment.id ? '' : curr)), 2000)
+                }}
+              >
+                {copiedPaymentId === appointment.id ? 'Copied UPI ID' : 'Copy UPI ID'}
+              </button>
+              {payRecord?.paymentLinkUrl && (
+                <>
+                  {' · '}
+                  <a href={payRecord.paymentLinkUrl} target="_blank" rel="noreferrer">
+                    Open UPI / Payment Link ({feeAmountLabel})
+                  </a>
+                </>
+              )}
             </span>
           )}
           {payRecord?.failureReason && (
@@ -609,7 +655,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 disabled={payBusy}
                 onClick={() => initiatePayment(appointment)}
               >
-                {payBusy ? 'Preparing UPI…' : 'Pay OP Fee (UPI)'}
+                {payBusy ? 'Preparing UPI…' : `Pay OP Fee (${feeAmountLabel} UPI)`}
               </button>
             )}
           </div>
@@ -748,7 +794,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                       </span>
                       {appointment.healthIssue && <small>Reported issue: {appointment.healthIssue}</small>}
                       {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
-                      {['PENDING', 'CONFIRMED'].includes(appointment.status) && renderAppointmentPaymentBox(appointment)}
+                      {shouldShowPaymentBox(appointment) && renderAppointmentPaymentBox(appointment)}
                       {appointment.medicalHistory && (
                         <div className="consultation-sync-note">
                           <strong>Consultation notes ({appointment.medicalHistory.diagnosis})</strong>
@@ -889,27 +935,29 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
             <div className="token-progress-track" aria-hidden="true">
               <div className="token-progress-fill" style={{ width: `${progressPercent}%` }} />
             </div>
-            {['PENDING', 'CONFIRMED'].includes(activeTokenAppointment.status) && (
+            {shouldShowPaymentBox(activeTokenAppointment) && (
               <>
                 {renderAppointmentPaymentBox(activeTokenAppointment)}
-                <div className="booking-confirm-actions">
-                  <button
-                    type="button"
-                    className="portal-secondary-button touch-target"
-                    disabled={cancellingId === activeTokenAppointment.id}
-                    onClick={() => startReschedule(activeTokenAppointment)}
-                  >
-                    Reschedule
-                  </button>
-                  <button
-                    type="button"
-                    className="portal-danger-button touch-target"
-                    disabled={cancellingId === activeTokenAppointment.id}
-                    onClick={() => cancelAppointment(activeTokenAppointment)}
-                  >
-                    {cancellingId === activeTokenAppointment.id ? 'Cancelling…' : 'Cancel'}
-                  </button>
-                </div>
+                {['PENDING', 'CONFIRMED'].includes(activeTokenAppointment.status) && (
+                  <div className="booking-confirm-actions">
+                    <button
+                      type="button"
+                      className="portal-secondary-button touch-target"
+                      disabled={cancellingId === activeTokenAppointment.id}
+                      onClick={() => startReschedule(activeTokenAppointment)}
+                    >
+                      Reschedule
+                    </button>
+                    <button
+                      type="button"
+                      className="portal-danger-button touch-target"
+                      disabled={cancellingId === activeTokenAppointment.id}
+                      onClick={() => cancelAppointment(activeTokenAppointment)}
+                    >
+                      {cancellingId === activeTokenAppointment.id ? 'Cancelling…' : 'Cancel'}
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </>

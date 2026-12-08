@@ -417,3 +417,28 @@ test('Staff/Admin can verify OP payment in-clinic, promote PENDING appointment, 
     }
   }
 })
+
+test('Default UPI ID 9182030946-2@axl charges INR 2 for Normal/Family OP and INR 5 for Emergency OP', async () => {
+  const { buildUpiIntentLink, getClinicUpiVpa, getConsultationFeePaise } = await import('./payments.ts')
+  assert.equal(getClinicUpiVpa({}), '9182030946-2@axl')
+  assert.equal(getConsultationFeePaise(false, {}), 200)
+  assert.equal(getConsultationFeePaise(true, {}), 500)
+
+  const normalUpi = buildUpiIntentLink({
+    amountPaise: getConsultationFeePaise(false, {}),
+    reference: 'oppay_normal_1',
+    patientName: 'Ravi Kumar',
+    tokenNumber: 1,
+  })
+  assert.match(normalUpi, /pa=9182030946-2%40axl/)
+  assert.match(normalUpi, /am=2\.00/)
+
+  const emergencyUpi = buildUpiIntentLink({
+    amountPaise: getConsultationFeePaise(true, {}),
+    reference: 'oppay_emerg_2',
+    patientName: 'Ravi Kumar',
+    tokenNumber: 2,
+  })
+  assert.match(emergencyUpi, /pa=9182030946-2%40axl/)
+  assert.match(emergencyUpi, /am=5\.00/)
+})

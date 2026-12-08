@@ -12,6 +12,7 @@ import {
   requireAuthUser,
 } from './auth.js'
 import { createConfirmedAppointment } from './booking.js'
+import { getClinicUpiVpa, initiateAppointmentPayment } from './payments.js'
 import {
   appointmentDateValue,
   generateAvailableSlots,
@@ -318,8 +319,21 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         return
       }
 
+      const payInit = await initiateAppointmentPayment(prisma, {
+        appointmentId: result.appointment.id,
+        userId: user.id,
+        amountPaise: result.appointment.consultationFeePaise,
+        sendWhatsAppLink: true,
+      }).catch(() => null)
+      const initiatedPayment = payInit && 'payment' in payInit ? payInit.payment : null
+      if (initiatedPayment && typeof result.appointment === 'object' && result.appointment) {
+        result.appointment.paymentStatus = initiatedPayment.status
+      }
+
       response.status(201).json({
         appointment: result.appointment,
+        payment: initiatedPayment,
+        upiVpa: getClinicUpiVpa(),
         notificationQueued: result.notificationQueued,
         timeZone,
       })
@@ -613,7 +627,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     })
 
     if (user.role !== UserRole.PATIENT || appointments.length === 0) {
-      response.json({ appointments, timeZone })
+      response.json({ appointments, upiVpa: getClinicUpiVpa(), timeZone })
       return
     }
 
@@ -627,6 +641,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     if (activeEntries.length === 0) {
       response.json({
         appointments: appointments.map((entry) => ({ ...entry, servingTokenNumber: null })),
+        upiVpa: getClinicUpiVpa(),
         timeZone,
       })
       return
@@ -676,6 +691,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
             : null,
         }
       }),
+      upiVpa: getClinicUpiVpa(),
       timeZone,
     })
   })

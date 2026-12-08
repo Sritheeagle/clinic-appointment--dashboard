@@ -15,15 +15,30 @@ import { paymentCircuitBreaker, withExponentialBackoff } from './resilience.js'
 import { createRateLimiters, sanitizePlainText, verifyHmacSha256Signature } from './security.js'
 import { formatClinicTime, getClinicDateKey } from './time.js'
 
-const defaultFeePaise = 50_000
+const defaultFeePaise = 200
+const defaultEmergencyFeePaise = 500
+const defaultUpiVpa = '9182030946-2@axl'
 const tls13Agent = new https.Agent({ minVersion: 'TLSv1.3', keepAlive: true })
+
+export function getClinicUpiVpa(environment = process.env) {
+  return environment.CLINIC_UPI_VPA?.trim() || defaultUpiVpa
+}
+
+export function getConsultationFeePaise(isEmergency = false, environment = process.env) {
+  if (isEmergency) {
+    const emergencyRaw = Number(environment.CLINIC_EMERGENCY_FEE_PAISE ?? defaultEmergencyFeePaise)
+    return Number.isInteger(emergencyRaw) && emergencyRaw > 0 ? emergencyRaw : defaultEmergencyFeePaise
+  }
+  const feeRaw = Number(environment.CLINIC_CONSULTATION_FEE_PAISE ?? defaultFeePaise)
+  return Number.isInteger(feeRaw) && feeRaw > 0 ? feeRaw : defaultFeePaise
+}
 
 export function getRazorpayConfig(environment = process.env) {
   const keyId = environment.RAZORPAY_KEY_ID?.trim() ?? ''
   const keySecret = environment.RAZORPAY_KEY_SECRET?.trim() ?? ''
   const webhookSecret = environment.RAZORPAY_WEBHOOK_SECRET?.trim() || keySecret
-  const feePaiseRaw = Number(environment.CLINIC_CONSULTATION_FEE_PAISE ?? defaultFeePaise)
-  const feePaise = Number.isInteger(feePaiseRaw) && feePaiseRaw > 0 ? feePaiseRaw : defaultFeePaise
+  const feePaise = getConsultationFeePaise(false, environment)
+  const emergencyFeePaise = getConsultationFeePaise(true, environment)
 
   return {
     configured: Boolean(keyId && keySecret),
@@ -31,11 +46,29 @@ export function getRazorpayConfig(environment = process.env) {
     keySecret,
     webhookSecret,
     feePaise,
+    emergencyFeePaise,
+    upiVpa: getClinicUpiVpa(environment),
   }
 }
 
 export function formatAmountInr(amountPaise: number) {
   return (amountPaise / 100).toFixed(2)
+}
+
+export function formatWhatsAppUpiPaymentBlock({
+  amountPaise,
+  tokenNumber,
+  paymentLinkUrl,
+  isEmergency = false,
+}: {
+  amountPaise: number
+  tokenNumber: number
+  paymentLinkUrl: string
+  isEmergency?: boolean
+}) {
+  const upiVpa = getClinicUpiVpa()
+  const label = isEmergency ? 'Emergency OP Fee' : 'OP Consultation Fee'
+  return `${label}: INR ${formatAmountInr(amountPaise)} (Token #${tokenNumber})\nUPI ID: ${upiVpa}\nPay via UPI App: ${paymentLinkUrl}`
 }
 
 export function buildUpiIntentLink({
@@ -49,7 +82,7 @@ export function buildUpiIntentLink({
   patientName: string
   tokenNumber: number
 }) {
-  const vpa = process.env.CLINIC_UPI_VPA?.trim() || 'carepointclinic@upi'
+  const vpa = getClinicUpiVpa()
   const payeeName = process.env.CLINIC_NAME?.trim() || 'Carepoint Clinic'
   const params = new URLSearchParams({
     pa: vpa,
@@ -145,11 +178,12 @@ export async function initiateAppointmentPayment(
       id: true,
       patientId: true,
       status: true,
+      isEmergency: true,
       tokenNumber: true,
       consultationFeePaise: true,
       paymentStatus: true,
       patientMobile: true,
-      patient: { select: { firstName: true, lastName: true, phone: true, email: true } },
+      patient: { select: { firstName: true, lastName: true, phone: true, email: true, whatsappConsent: true } },
       dependant: { select: { fullName: true } },
       doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
     },
@@ -182,7 +216,11 @@ export async function initiateAppointmentPayment(
   }
 
   const config = getRazorpayConfig()
-  const chargePaise = amountPaise ?? (appointment.consultationFeePaise > 0 ? appointment.consultationFeePaise : config.feePaise)
+  const chargePaise = amountPaise ?? (
+    appointment.consultationFeePaise > 0
+      ? appointment.consultationFeePaise
+      : getConsultationFeePaise(appointment.isEmergency)
+  )
   const patientName = appointment.dependant?.fullName || `${appointment.patient.firstName} ${appointment.patient.lastName}`.trim()
   const customerPhone = appointment.patientMobile || appointment.patient.phone || undefined
   const upiIntentUrl = buildUpiIntentLink({
@@ -223,6 +261,25 @@ export async function initiateAppointmentPayment(
     paymentLinkUrl = razorpayResponse.short_url || upiIntentUrl
   }
 
+  if (typeof prisma.payment?.create !== 'function') {
+    return {
+      payment: {
+        id: randomUUID(),
+        appointmentId,
+        userId,
+        provider,
+        idempotencyKey: effectiveKey,
+        providerOrderId,
+        amountPaise: chargePaise,
+        currency: 'INR',
+        paymentLinkUrl,
+        upiIntentUrl,
+        status: PaymentStatus.PENDING,
+      },
+      reused: false,
+    }
+  }
+
   const payment = await prisma.$transaction(async (tx) => {
     const created = await tx.payment.create({
       data: {
@@ -250,13 +307,19 @@ export async function initiateAppointmentPayment(
     return created
   })
 
-  if (sendWhatsAppLink && customerPhone) {
+  if (sendWhatsAppLink && customerPhone && (appointment.patient.whatsappConsent || appointment.patientMobile)) {
     const meta = getMetaConfiguration()
     if (meta) {
+      const paymentLines = formatWhatsAppUpiPaymentBlock({
+        amountPaise: chargePaise,
+        tokenNumber: appointment.tokenNumber,
+        paymentLinkUrl,
+        isEmergency: appointment.isEmergency,
+      })
       await sendWhatsAppTextMessage(
         meta,
         customerPhone,
-        `Complete your Carepoint OP payment (INR ${formatAmountInr(chargePaise)}) for Token #${appointment.tokenNumber}:\n${paymentLinkUrl}\nYour booking confirms automatically as soon as payment succeeds.`,
+        `Complete your Carepoint OP payment:\n${paymentLines}\nYour slot is safely reserved.`,
       ).catch(() => undefined)
     }
   }
@@ -499,6 +562,7 @@ export async function verifyAppointmentPaymentByStaff(
       id: true,
       patientId: true,
       status: true,
+      isEmergency: true,
       paymentStatus: true,
       consultationFeePaise: true,
     },
@@ -537,7 +601,7 @@ export async function verifyAppointmentPaymentByStaff(
 
   const chargePaise = appointment.consultationFeePaise > 0
     ? appointment.consultationFeePaise
-    : getRazorpayConfig().feePaise
+    : getConsultationFeePaise(appointment.isEmergency)
   const providerPaymentId = cleanRef || `desk_${randomUUID().slice(0, 12)}`
   const createdResult = await prisma.$transaction(async (tx) => {
     const payment = await tx.payment.create({
@@ -607,7 +671,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
       })
       : []
 
-    response.json({ payments })
+    response.json({ payments, upiVpa: getClinicUpiVpa() })
   })
 
   router.post(
@@ -674,6 +738,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
     response.status(result.reused ? 200 : 201).json({
       payment: result.payment,
       reused: result.reused,
+      upiVpa: getClinicUpiVpa(),
     })
   })
 

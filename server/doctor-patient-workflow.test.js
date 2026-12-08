@@ -596,16 +596,21 @@ if (process.env.SKIP_WORKFLOW_TEST !== '1') {
       }),
     })
     assert.equal(bookRes.status, 201)
-    const bookedId = (await bookRes.json()).appointment.id
+    const bookPayload = await bookRes.json()
+    const bookedId = bookPayload.appointment.id
+    assert.match(bookPayload.payment?.upiIntentUrl || '', /^upi:\/\/pay\?.*pa=9182030946-2%40axl/)
+    assert.match(bookPayload.payment?.upiIntentUrl || '', /am=2\.00/)
 
-    // Patient initiates UPI payment & signed webhook confirms capture
+    // Calling initiate idempotently reuses the auto-initiated UPI payment without duplicating it
     const payInitRes = await fetch(`${baseUrl}/api/payments/initiate`, {
       method: 'POST',
       headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
       body: JSON.stringify({ appointmentId: bookedId }),
     })
-    assert.equal(payInitRes.status, 201)
-    const payOrder = (await payInitRes.json()).payment
+    assert.equal(payInitRes.status, 200)
+    const payInitJson = await payInitRes.json()
+    assert.equal(payInitJson.reused, true)
+    const payOrder = payInitJson.payment
     assert.match(payOrder.upiIntentUrl, /^upi:\/\/pay\?/)
 
     const webhookBody = JSON.stringify({

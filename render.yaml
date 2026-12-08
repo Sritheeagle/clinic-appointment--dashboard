@@ -51,8 +51,12 @@ services:
         sync: false
       - key: RAZORPAY_WEBHOOK_SECRET
         sync: false
+      - key: CLINIC_UPI_VPA
+        value: "9182030946-2@axl"
       - key: CLINIC_CONSULTATION_FEE_PAISE
-        value: "50000"
+        value: "200"
+      - key: CLINIC_EMERGENCY_FEE_PAISE
+        value: "500"
       - key: CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM
         value: "false"
       - key: NOTIFICATION_WORKER_CONCURRENCY

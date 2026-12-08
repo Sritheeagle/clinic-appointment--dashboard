@@ -11,7 +11,13 @@ import {
   sendWhatsAppInteractiveList,
   sendWhatsAppTextMessage,
 } from './notifications/meta-whatsapp.js'
-import { formatAmountInr, initiateAppointmentPayment } from './payments.js'
+import {
+  buildUpiIntentLink,
+  formatAmountInr,
+  formatWhatsAppUpiPaymentBlock,
+  getConsultationFeePaise,
+  initiateAppointmentPayment,
+} from './payments.js'
 import { sanitizePlainText } from './security.js'
 import { isSlotConflict, listAvailableSlots } from './slots.js'
 import { formatClinicTime, getClinicDateKey } from './time.js'
@@ -1272,20 +1278,33 @@ async function finalizeWhatsAppBooking(
       isEmergency,
     })
 
+    const feePaise = getConsultationFeePaise(isEmergency)
+    const payInit = await initiateAppointmentPayment(prisma, {
+      appointmentId: result.appointment.id,
+      userId: patient.id,
+      amountPaise: feePaise,
+      sendWhatsAppLink: false,
+    }).catch(() => null)
+    const initiatedPayment = payInit && 'payment' in payInit ? payInit.payment : null
+    const paymentLinkUrl = initiatedPayment?.paymentLinkUrl ?? buildUpiIntentLink({
+      amountPaise: feePaise,
+      reference: `oppay_${result.appointment.id}`,
+      patientName,
+      tokenNumber: result.appointment.tokenNumber,
+    })
+    const paymentDetailsBlock = `\n${formatWhatsAppUpiPaymentBlock({
+      amountPaise: initiatedPayment?.amountPaise ?? feePaise,
+      tokenNumber: result.appointment.tokenNumber,
+      paymentLinkUrl,
+      isEmergency,
+    })}`
+
     if (bookingStatus === AppointmentStatus.PENDING) {
-      let paymentLinkNote = `Clinic verification is in progress for ${patientMobile}.`
-      let paymentLinkUrl: string | null = null
-      if (paymentRequired) {
-        const payInit = await initiateAppointmentPayment(prisma, {
-          appointmentId: result.appointment.id,
-          userId: patient.id,
-          sendWhatsAppLink: false,
-        }).catch(() => null)
-        if (payInit && 'payment' in payInit && payInit.payment?.paymentLinkUrl) {
-          paymentLinkUrl = payInit.payment.paymentLinkUrl
-          paymentLinkNote = `Pay INR ${formatAmountInr(payInit.payment.amountPaise)} via UPI to confirm your slot immediately:\n${paymentLinkUrl}`
-        }
-      }
+      const paymentLinkNote = paymentRequired
+        ? (paymentLinkUrl
+          ? `Pay INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via UPI to confirm your slot immediately:${paymentDetailsBlock}`
+          : `Clinic verification is in progress for ${patientMobile}.`)
+        : `Clinic verification is in progress for ${patientMobile}.${paymentDetailsBlock}`
 
       await notifyWhatsAppReply(
         senderPhone,
@@ -1307,7 +1326,7 @@ async function finalizeWhatsAppBooking(
       : 'Status: CONFIRMED'
     await notifyWhatsAppReply(
       senderPhone,
-      `${headerLine}\nPatient: ${patientName}${ageLabel}\nDoctor: Dr. ${doctorDisplayName} (${result.appointment.specialty.name})\nDate & Time: ${appointmentDate} at ${format12HourTime(confirmedTime)}\nOP Token Number: #${result.appointment.tokenNumber}${vitals ? `\nVitals: ${vitals}` : ''}${healthIssue && healthIssue !== vitals ? `\nHealth Issue: ${healthIssue}` : ''}`,
+      `${headerLine}\nPatient: ${patientName}${ageLabel}\nDoctor: Dr. ${doctorDisplayName} (${result.appointment.specialty.name})\nDate & Time: ${appointmentDate} at ${format12HourTime(confirmedTime)}\nOP Token Number: #${result.appointment.tokenNumber}${vitals ? `\nVitals: ${vitals}` : ''}${healthIssue && healthIssue !== vitals ? `\nHealth Issue: ${healthIssue}` : ''}${paymentDetailsBlock}`,
     )
 
     return {
@@ -1318,6 +1337,7 @@ async function finalizeWhatsAppBooking(
       appointmentId: result.appointment.id,
       tokenNumber: result.appointment.tokenNumber,
       notificationQueued: result.notificationQueued,
+      ...(paymentLinkUrl ? { paymentLinkUrl } : {}),
     }
   } catch (error) {
     await clearSession(prisma, senderPhone)
