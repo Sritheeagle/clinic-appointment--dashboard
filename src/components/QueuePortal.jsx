@@ -422,7 +422,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   if (view === 'settings') {
     const weekDays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
     return (
-      <div className="portal-page min-h-screen" id="settings">
+      <div className="portal-page" id="settings">
         <header className="portal-heading">
           <div>
             <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR SETTINGS' : 'STAFF SETTINGS'}</p>
@@ -509,7 +509,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   }
 
   return (
-    <div className="portal-page min-h-screen" id="overview">
+    <div className="portal-page" id="overview">
       <header className="portal-heading">
         <div>
           <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'STAFF PORTAL'}</p>

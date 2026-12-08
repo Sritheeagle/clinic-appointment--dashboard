@@ -628,7 +628,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   }
 
   return (
-    <div className="portal-page min-h-screen" id="overview">
+    <div className="portal-page" id="overview">
       <header className="portal-heading">
         <div>
           <p className="eyebrow">{headingCopy.eyebrow}</p>
@@ -1048,62 +1048,124 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
 
       {view === 'team' && (
         <div className="admin-grid">
-          <section className="portal-card" id="admin-team">
-            <div className="portal-section-heading"><div><h2>Team directory</h2><p>Manage doctor status, availability, and mapped specialties.</p></div></div>
-            <div className="admin-list">
-              {loading && users.length === 0 ? (
-                <>
-                  <div className="portal-skeleton skeleton-row" aria-hidden="true" />
-                  <div className="portal-skeleton skeleton-row" aria-hidden="true" />
-                </>
-              ) : users.map((teamMember) => {
-                const rowBusy = teamMember.doctorProfile && doctorBusyId === teamMember.doctorProfile.id
-                const showForceDelete = teamMember.doctorProfile && forceDeleteDoctorId === teamMember.doctorProfile.id
-                return (
-                  <div className="admin-list-row" key={teamMember.id}>
-                    <div>
-                      <strong>
-                        {teamMember.firstName} {teamMember.lastName}
-                        {' '}
-                        <span className={`status-badge ${teamMember.isActive ? 'status-confirmed' : 'status-cancelled'}`}>
-                          {teamMember.isActive ? 'Active' : 'Inactive'}
-                        </span>
-                      </strong>
-                      <span>{teamMember.role}{teamMember.doctorProfile ? ` · ${teamMember.doctorProfile.specialty.name}` : ''}</span>
-                      {teamMember.doctorProfile && (
-                        <small>
-                          Seen today: {teamMember.doctorProfile.patientsSeenToday ?? 0} · Avg visit: {teamMember.doctorProfile.averageConsultationMinutes} min
-                        </small>
-                      )}
-                      {teamMember.doctorProfile?.schedules.map((schedule) => (
-                        <small key={schedule.id}>{weekDays[schedule.dayOfWeek]} {new Date(schedule.startTime).toISOString().slice(11, 16)}–{new Date(schedule.endTime).toISOString().slice(11, 16)}</small>
-                      ))}
-                    </div>
-                    {teamMember.doctorProfile && (
-                      <div className="admin-row-actions">
-                        <button type="button" className="portal-secondary-button" disabled={rowBusy} onClick={() => toggleAvailability(teamMember)}>
-                          {teamMember.doctorProfile.isAvailable ? 'Set unavailable' : 'Set available'}
-                        </button>
-                        <button type="button" className="portal-secondary-button" disabled={rowBusy} onClick={() => toggleDoctorStatus(teamMember)}>
-                          {teamMember.isActive ? 'Deactivate' : 'Activate'}
-                        </button>
-                        {showForceDelete ? (
-                          <button type="button" className="portal-danger-button" disabled={rowBusy} onClick={() => deleteDoctor(teamMember, true)}>
-                            Force remove &amp; records
-                          </button>
-                        ) : (
-                          <button type="button" className="portal-danger-button" disabled={rowBusy} onClick={() => deleteDoctor(teamMember, false)}>
-                            Delete
-                          </button>
+          <div className="admin-column-stack">
+            <section className="portal-card" id="admin-team">
+              <div className="portal-section-heading"><div><h2>Team directory</h2><p>Manage doctor status, availability, and mapped specialties.</p></div></div>
+              <div className="admin-list">
+                {loading && users.length === 0 ? (
+                  <>
+                    <div className="portal-skeleton skeleton-row" aria-hidden="true" />
+                    <div className="portal-skeleton skeleton-row" aria-hidden="true" />
+                  </>
+                ) : users.map((teamMember) => {
+                  const rowBusy = teamMember.doctorProfile && doctorBusyId === teamMember.doctorProfile.id
+                  const showForceDelete = teamMember.doctorProfile && forceDeleteDoctorId === teamMember.doctorProfile.id
+                  return (
+                    <div className="admin-list-row" key={teamMember.id}>
+                      <div>
+                        <strong>
+                          {teamMember.firstName} {teamMember.lastName}
+                          {' '}
+                          <span className={`status-badge ${teamMember.isActive ? 'status-confirmed' : 'status-cancelled'}`}>
+                            {teamMember.isActive ? 'Active' : 'Inactive'}
+                          </span>
+                        </strong>
+                        <span>{teamMember.role}{teamMember.doctorProfile ? ` · ${teamMember.doctorProfile.specialty.name}` : ''}</span>
+                        {teamMember.doctorProfile && (
+                          <small>
+                            Seen today: {teamMember.doctorProfile.patientsSeenToday ?? 0} · Avg visit: {teamMember.doctorProfile.averageConsultationMinutes} min
+                          </small>
                         )}
+                        {teamMember.doctorProfile?.schedules.map((schedule) => (
+                          <small key={schedule.id}>{weekDays[schedule.dayOfWeek]} {new Date(schedule.startTime).toISOString().slice(11, 16)}–{new Date(schedule.endTime).toISOString().slice(11, 16)}</small>
+                        ))}
                       </div>
-                    )}
+                      {teamMember.doctorProfile && (
+                        <div className="admin-row-actions">
+                          <button type="button" className="portal-secondary-button" disabled={rowBusy} onClick={() => toggleAvailability(teamMember)}>
+                            {teamMember.doctorProfile.isAvailable ? 'Set unavailable' : 'Set available'}
+                          </button>
+                          <button type="button" className="portal-secondary-button" disabled={rowBusy} onClick={() => toggleDoctorStatus(teamMember)}>
+                            {teamMember.isActive ? 'Deactivate' : 'Activate'}
+                          </button>
+                          {showForceDelete ? (
+                            <button type="button" className="portal-danger-button" disabled={rowBusy} onClick={() => deleteDoctor(teamMember, true)}>
+                              Force remove &amp; records
+                            </button>
+                          ) : (
+                            <button type="button" className="portal-danger-button" disabled={rowBusy} onClick={() => deleteDoctor(teamMember, false)}>
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+                {!loading && users.length === 0 && <p className="portal-empty">No team accounts created yet.</p>}
+              </div>
+            </section>
+
+            <section className="portal-card">
+              <div className="portal-section-heading"><div><h2>Doctor schedules</h2><p>Set weekly work hours, breaks, and slot length.</p></div></div>
+              {doctors.length === 0 ? <p className="portal-empty">Create an active doctor account before setting schedules.</p> : (
+                <form className="portal-form" noValidate onSubmit={saveSchedule}>
+                  <label htmlFor="schedule-doctor">
+                    Doctor
+                    <select
+                      id="schedule-doctor"
+                      name="doctorId"
+                      value={selectedScheduleDoctorId}
+                      onChange={(event) => {
+                        setScheduleErrors({})
+                        setSelectedScheduleDoctorIdState(event.target.value)
+                        setScheduleDraft(null)
+                      }}
+                    >
+                      {doctors.map((doctor) => <option key={doctor.doctorProfile.id} value={doctor.doctorProfile.id}>{doctor.firstName} {doctor.lastName}</option>)}
+                    </select>
+                  </label>
+                  <label htmlFor="schedule-day">
+                    Day of week
+                    <select
+                      id="schedule-day"
+                      name="dayOfWeek"
+                      value={selectedScheduleDayOfWeek}
+                      onChange={(event) => {
+                        setScheduleErrors({})
+                        setSelectedScheduleDayOfWeek(Number(event.target.value))
+                        setScheduleDraft(null)
+                      }}
+                    >
+                      {weekDays.map((day, index) => <option key={day} value={index}>{day}</option>)}
+                    </select>
+                  </label>
+                  <div className="portal-form-pair">
+                    <label htmlFor="schedule-start">Start time<input id="schedule-start" name="startTime" type="time" value={scheduleForm.startTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); updateScheduleDraft({ startTime: event.target.value }) }} /></label>
+                    <label htmlFor="schedule-end">End time<input id="schedule-end" name="endTime" type="time" value={scheduleForm.endTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); updateScheduleDraft({ endTime: event.target.value }) }} /></label>
                   </div>
-                )
-              })}
-              {!loading && users.length === 0 && <p className="portal-empty">No team accounts created yet.</p>}
-            </div>
-          </section>
+                  {scheduleErrors.hours && <small className="field-error" role="alert">{scheduleErrors.hours}</small>}
+                  <div className="portal-form-pair">
+                    <label htmlFor="schedule-break-start">Break starts<input id="schedule-break-start" name="breakStart" type="time" value={scheduleForm.breakStart} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); updateScheduleDraft({ breakStart: event.target.value }) }} /></label>
+                    <label htmlFor="schedule-break-end">Break ends<input id="schedule-break-end" name="breakEnd" type="time" value={scheduleForm.breakEnd} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); updateScheduleDraft({ breakEnd: event.target.value }) }} /></label>
+                  </div>
+                  {scheduleErrors.break && <small className="field-error" role="alert">{scheduleErrors.break}</small>}
+                  <label htmlFor="schedule-slot-duration">
+                    Slot length (minutes)
+                    <input id="schedule-slot-duration" name="slotDurationMinutes" type="number" step="5" value={scheduleForm.slotDurationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, slotDurationMinutes: undefined })); updateScheduleDraft({ slotDurationMinutes: event.target.value === '' ? '' : Number(event.target.value) }) }} />
+                    {scheduleErrors.slotDurationMinutes && <small className="field-error" role="alert">{scheduleErrors.slotDurationMinutes}</small>}
+                  </label>
+                  <label htmlFor="schedule-avg-consultation">
+                    Average consultation (minutes)
+                    <input id="schedule-avg-consultation" name="averageConsultationMinutes" type="number" value={scheduleForm.averageConsultationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, averageConsultationMinutes: undefined, submit: undefined })); updateScheduleDraft({ averageConsultationMinutes: event.target.value === '' ? '' : Number(event.target.value) }) }} />
+                    {scheduleErrors.averageConsultationMinutes && <small className="field-error" role="alert">{scheduleErrors.averageConsultationMinutes}</small>}
+                  </label>
+                  {scheduleErrors.submit && <div className="portal-error" role="alert">{scheduleErrors.submit}</div>}
+                  <button type="submit" className="portal-primary-button" disabled={busy}>Save schedule</button>
+                </form>
+              )}
+            </section>
+          </div>
 
           <section className="portal-card">
             <div className="portal-section-heading"><div><h2>Doctor onboarding</h2><p>New doctors receive default Mon–Sat (09:00–17:00) OP hours so they appear in WhatsApp &amp; Web booking right away.</p></div></div>
@@ -1219,66 +1281,6 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 {busy ? 'Creating account…' : (staffForm.role === 'DOCTOR' ? 'Create doctor account' : 'Create staff account')}
               </button>
             </form>
-          </section>
-
-          <section className="portal-card">
-            <div className="portal-section-heading"><div><h2>Doctor schedules</h2><p>Set weekly work hours, breaks, and slot length.</p></div></div>
-            {doctors.length === 0 ? <p className="portal-empty">Create an active doctor account before setting schedules.</p> : (
-              <form className="portal-form" noValidate onSubmit={saveSchedule}>
-                <label htmlFor="schedule-doctor">
-                  Doctor
-                  <select
-                    id="schedule-doctor"
-                    name="doctorId"
-                    value={selectedScheduleDoctorId}
-                    onChange={(event) => {
-                      setScheduleErrors({})
-                      setSelectedScheduleDoctorIdState(event.target.value)
-                      setScheduleDraft(null)
-                    }}
-                  >
-                    {doctors.map((doctor) => <option key={doctor.doctorProfile.id} value={doctor.doctorProfile.id}>{doctor.firstName} {doctor.lastName}</option>)}
-                  </select>
-                </label>
-                <label htmlFor="schedule-day">
-                  Day of week
-                  <select
-                    id="schedule-day"
-                    name="dayOfWeek"
-                    value={selectedScheduleDayOfWeek}
-                    onChange={(event) => {
-                      setScheduleErrors({})
-                      setSelectedScheduleDayOfWeek(Number(event.target.value))
-                      setScheduleDraft(null)
-                    }}
-                  >
-                    {weekDays.map((day, index) => <option key={day} value={index}>{day}</option>)}
-                  </select>
-                </label>
-                <div className="portal-form-pair">
-                  <label htmlFor="schedule-start">Start time<input id="schedule-start" name="startTime" type="time" value={scheduleForm.startTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); updateScheduleDraft({ startTime: event.target.value }) }} /></label>
-                  <label htmlFor="schedule-end">End time<input id="schedule-end" name="endTime" type="time" value={scheduleForm.endTime} onChange={(event) => { setScheduleErrors((c) => ({ ...c, hours: undefined })); updateScheduleDraft({ endTime: event.target.value }) }} /></label>
-                </div>
-                {scheduleErrors.hours && <small className="field-error" role="alert">{scheduleErrors.hours}</small>}
-                <div className="portal-form-pair">
-                  <label htmlFor="schedule-break-start">Break starts<input id="schedule-break-start" name="breakStart" type="time" value={scheduleForm.breakStart} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); updateScheduleDraft({ breakStart: event.target.value }) }} /></label>
-                  <label htmlFor="schedule-break-end">Break ends<input id="schedule-break-end" name="breakEnd" type="time" value={scheduleForm.breakEnd} onChange={(event) => { setScheduleErrors((c) => ({ ...c, break: undefined })); updateScheduleDraft({ breakEnd: event.target.value }) }} /></label>
-                </div>
-                {scheduleErrors.break && <small className="field-error" role="alert">{scheduleErrors.break}</small>}
-                <label htmlFor="schedule-slot-duration">
-                  Slot length (minutes)
-                  <input id="schedule-slot-duration" name="slotDurationMinutes" type="number" step="5" value={scheduleForm.slotDurationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, slotDurationMinutes: undefined })); updateScheduleDraft({ slotDurationMinutes: event.target.value === '' ? '' : Number(event.target.value) }) }} />
-                  {scheduleErrors.slotDurationMinutes && <small className="field-error" role="alert">{scheduleErrors.slotDurationMinutes}</small>}
-                </label>
-                <label htmlFor="schedule-avg-consultation">
-                  Average consultation (minutes)
-                  <input id="schedule-avg-consultation" name="averageConsultationMinutes" type="number" value={scheduleForm.averageConsultationMinutes} onChange={(event) => { setScheduleErrors((c) => ({ ...c, averageConsultationMinutes: undefined, submit: undefined })); updateScheduleDraft({ averageConsultationMinutes: event.target.value === '' ? '' : Number(event.target.value) }) }} />
-                  {scheduleErrors.averageConsultationMinutes && <small className="field-error" role="alert">{scheduleErrors.averageConsultationMinutes}</small>}
-                </label>
-                {scheduleErrors.submit && <div className="portal-error" role="alert">{scheduleErrors.submit}</div>}
-                <button type="submit" className="portal-primary-button" disabled={busy}>Save schedule</button>
-              </form>
-            )}
           </section>
         </div>
       )}

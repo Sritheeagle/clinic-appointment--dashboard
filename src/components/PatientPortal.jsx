@@ -613,7 +613,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
   if (view === 'settings') {
     return (
-      <div className="portal-page min-h-screen" id="settings">
+      <div className="portal-page" id="settings">
         <header className="portal-heading">
           <div>
             <p className="eyebrow">PATIENT SETTINGS</p>
@@ -657,7 +657,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
   if (view === 'history') {
     return (
-      <div className="portal-page min-h-screen" id="appointments">
+      <div className="portal-page" id="appointments">
         <header className="portal-heading">
           <div>
             <p className="eyebrow">APPOINTMENT HISTORY</p>
@@ -807,7 +807,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const hasAnyAvailableSlots = doctors.some((doctor) => doctor.availableSlots.length > 0)
 
   return (
-    <div className="portal-page min-h-screen" id="overview">
+    <div className="portal-page" id="overview">
       <header className="portal-heading">
         <div>
           <p className="eyebrow">PATIENT PORTAL</p>
