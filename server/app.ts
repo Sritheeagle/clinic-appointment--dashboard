@@ -9,7 +9,7 @@ import { createAppointmentRouter } from './appointment-routes.js'
 import { createAuthRouter } from './auth.js'
 import { prisma } from './db.js'
 import { type PaymentSchemaReport, verifyPaymentsSchemaAndForeignKeys } from './db-verify.js'
-import { createPaymentRouter, createPaymentWebhookRouter } from './payments.js'
+import { createPaymentRouter, createPaymentWebhookRouter, createRazorpayCheckoutRouter } from './payments.js'
 import { getResilienceStatus } from './resilience.js'
 import { createRateLimiters, requireMetaWebhookSignature } from './security.js'
 import { createWebhookRouter } from './webhooks.js'
@@ -22,7 +22,17 @@ export function createApp(database: PrismaClient = prisma) {
   }
 
   app.disable('x-powered-by')
-  app.use(helmet())
+  app.use(helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", 'https://checkout.razorpay.com'],
+        frameSrc: ["'self'", 'https://api.razorpay.com', 'https://checkout.razorpay.com'],
+        connectSrc: ["'self'", 'https://api.razorpay.com', 'https://lumberjack.razorpay.com'],
+        imgSrc: ["'self'", 'data:', 'https:'],
+      },
+    },
+  }))
   app.use(compression())
   app.use('/api/webhooks', webhookLimiter, express.json({ limit: '100kb', type: 'application/json', verify: captureRawBody }))
   app.use(express.json({ limit: '20kb', type: 'application/json' }))
@@ -63,6 +73,7 @@ export function createApp(database: PrismaClient = prisma) {
   app.use('/api/auth', createAuthRouter(database))
   app.use('/api/admin', apiLimiter, createAdminRouter(database))
   app.use('/api/payments', apiLimiter, createPaymentRouter(database))
+  app.use('/api', apiLimiter, createRazorpayCheckoutRouter(database))
   app.use('/api', apiLimiter, createAppointmentRouter(database))
   app.use('/api', (_request, response) => {
     response.status(404).json({ error: 'API route not found.' })

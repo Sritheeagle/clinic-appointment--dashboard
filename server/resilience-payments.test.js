@@ -1082,3 +1082,169 @@ test('Direct UPI UTR confirmation auto-captures payment, auto-approves OP, rejec
     }
   }
 })
+
+test('Razorpay Standard Checkout /api/create-order and /api/verify-payment enforce amount, auth, HMAC, and OP confirmation', async () => {
+  const prevEnv = {
+    RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID,
+    RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+    RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
+  }
+  const { setRazorpayOrderCreatorForTest, buildPublicPaymentSignature } = await import('./payments.ts')
+  const { createStatefulClinicPrisma } = await import('./doctor-patient-workflow.test.js')
+  const prevSkip = process.env.SKIP_WORKFLOW_TEST
+  process.env.SKIP_WORKFLOW_TEST = '1'
+  const prisma = createStatefulClinicPrisma()
+  if (prevSkip === undefined) delete process.env.SKIP_WORKFLOW_TEST
+  else process.env.SKIP_WORKFLOW_TEST = prevSkip
+
+  const pat = await prisma.user.create({
+    data: {
+      email: 'rzp.pat@example.com',
+      passwordHash: 'hash',
+      firstName: 'Kavya',
+      lastName: 'Reddy',
+      phone: '+919876501111',
+      role: 'PATIENT',
+      whatsappConsent: true,
+    },
+  })
+  const doc = await prisma.user.create({
+    data: {
+      email: 'rzp.doc@example.com',
+      passwordHash: 'hash',
+      firstName: 'Priya',
+      lastName: 'Nair',
+      role: 'DOCTOR',
+      doctorProfile: { create: { specialtyId: prisma.specialties[0].id } },
+    },
+  })
+  const appt = await prisma.appointment.create({
+    data: {
+      patientId: pat.id,
+      doctorId: doc.doctorProfile.id,
+      specialtyId: prisma.specialties[0].id,
+      appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+      startTime: new Date('2026-12-09T04:00:00.000Z'),
+      endTime: new Date('2026-12-09T04:15:00.000Z'),
+      status: 'PENDING',
+      tokenNumber: 8,
+      consultationFeePaise: 200,
+      paymentStatus: 'PENDING',
+    },
+  })
+
+  try {
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_unit_key'
+    process.env.RAZORPAY_KEY_SECRET = 'unit_secret_32_bytes_for_razorpay'
+
+    await withApp(prisma, async (baseUrl) => {
+      // 1. Amount < 100 paise rejected with 400
+      const lowAmt = await fetch(`${baseUrl}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: 50, currency: 'INR', receipt: 'rcpt_low' }),
+      })
+      assert.equal(lowAmt.status, 400)
+
+      // 2. Razorpay auth failure returns 401; generic API failure returns 500
+      setRazorpayOrderCreatorForTest(async () => {
+        const err = new Error('Authentication failed')
+        err.statusCode = 401
+        throw err
+      })
+      const authFail = await fetch(`${baseUrl}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: 200, currency: 'INR', receipt: 'rcpt_auth_fail' }),
+      })
+      assert.equal(authFail.status, 401)
+
+      setRazorpayOrderCreatorForTest(async () => {
+        throw new Error('Upstream gateway timeout')
+      })
+      const apiFail = await fetch(`${baseUrl}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: 200, currency: 'INR', receipt: 'rcpt_500' }),
+      })
+      assert.equal(apiFail.status, 500)
+
+      // 3. Valid order creation with appointmentId + sig binds order_id to clinic_payments
+      setRazorpayOrderCreatorForTest(async (_cfg, params) => ({
+        id: 'order_test_std_808',
+        amount: params.amount,
+        currency: params.currency,
+      }))
+      const badApptAuth = await fetch(`${baseUrl}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId: appt.id }),
+      })
+      assert.equal(badApptAuth.status, 401)
+
+      const sig = buildPublicPaymentSignature(appt.id)
+      const orderRes = await fetch(`${baseUrl}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId: appt.id, sig }),
+      })
+      assert.equal(orderRes.status, 200)
+      const orderJson = await orderRes.json()
+      assert.equal(orderJson.order_id, 'order_test_std_808')
+      assert.equal(orderJson.amount, 200)
+      assert.equal(orderJson.currency, 'INR')
+      assert.equal(orderJson.key_id, 'rzp_test_unit_key')
+      assert.equal(prisma.payments[0].providerOrderId, 'order_test_std_808')
+      assert.equal(prisma.payments[0].provider, 'RAZORPAY')
+
+      // 4. Verify signature rejects missing fields (400) & mismatch (400) without marking paid
+      const missingRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ razorpay_order_id: 'order_test_std_808' }),
+      })
+      assert.equal(missingRes.status, 400)
+
+      const mismatchRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: 'order_test_std_808',
+          razorpay_payment_id: 'pay_test_std_808',
+          razorpay_signature: '00000000000000000000000000000000',
+        }),
+      })
+      assert.equal(mismatchRes.status, 400)
+      assert.equal(prisma.payments[0].status, 'PENDING')
+      assert.equal(prisma.appointments[0].status, 'PENDING')
+
+      // 5. Valid HMAC-SHA256 signature captures payment & confirms OP automatically
+      const goodSignature = createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .update('order_test_std_808|pay_test_std_808')
+        .digest('hex')
+      const verifiedRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: 'order_test_std_808',
+          razorpay_payment_id: 'pay_test_std_808',
+          razorpay_signature: goodSignature,
+        }),
+      })
+      assert.equal(verifiedRes.status, 200)
+      const verifiedJson = await verifiedRes.json()
+      assert.equal(verifiedJson.verified, true)
+      assert.equal(verifiedJson.status, 'CAPTURED')
+      assert.equal(prisma.payments[0].status, 'CAPTURED')
+      assert.equal(prisma.payments[0].providerPaymentId, 'pay_test_std_808')
+      assert.equal(prisma.appointments[0].status, 'CONFIRMED')
+      assert.equal(prisma.appointments[0].paymentStatus, 'CAPTURED')
+    })
+  } finally {
+    setRazorpayOrderCreatorForTest(null)
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
+import { startRazorpayStandardCheckout } from '../razorpay-checkout.js'
 
 export function buildCleanUpiQrTargets({
   payRecord,
@@ -78,7 +79,12 @@ export function UpiQrImage({ upiUrl, tokenNumber }) {
 
 export default function UpiQrCheckoutCard({
   idKey,
+  appointmentId,
+  sig,
   tokenNumber,
+  patientName,
+  patientEmail,
+  patientPhone,
   payRecord,
   upiId = 'q374832599@ybl',
   upiPayeeName = 'SAI srinivasa automobiles',
@@ -86,14 +92,20 @@ export default function UpiQrCheckoutCard({
   feeRupeeLabel,
   feeTypeLabel,
   isRazorpay = false,
+  razorpayEnabled = false,
+  razorpayKeyId = '',
   utrValue = '',
   onUtrChange,
   onConfirmUtr,
+  onRazorpaySuccess,
+  onRazorpayError,
+  onRazorpayNotice,
   busy = false,
   copied = false,
   onCopyUpi,
 }) {
   const [qrMode, setQrMode] = useState('preset')
+  const [razorpayBusy, setRazorpayBusy] = useState(false)
   const appLinks = buildCleanUpiQrTargets({
     payRecord,
     upiId,
@@ -102,9 +114,54 @@ export default function UpiQrCheckoutCard({
     tokenNumber,
   })
   const activeQrUrl = qrMode === 'open' ? appLinks.openAmountUpiUrl : appLinks.standardUpiUrl
+  const effectiveRazorpayKey = razorpayKeyId || import.meta.env.VITE_RAZORPAY_KEY_ID || ''
+  const showRazorpayButton = Boolean(razorpayEnabled || isRazorpay || effectiveRazorpayKey)
+
+  async function handleRazorpayClick() {
+    setRazorpayBusy(true)
+    onRazorpayError?.('')
+    onRazorpayNotice?.('')
+    try {
+      await startRazorpayStandardCheckout({
+        appointmentId: appointmentId || idKey,
+        sig,
+        amountPaise: feePaise,
+        tokenNumber,
+        patientName,
+        patientEmail,
+        patientPhone,
+        razorpayKeyId: effectiveRazorpayKey,
+        onSuccess: (verified) => {
+          onRazorpaySuccess?.(verified)
+        },
+        onError: (message) => {
+          onRazorpayError?.(message)
+        },
+        onDismiss: (message) => {
+          onRazorpayNotice?.(message)
+        },
+      })
+    } catch (err) {
+      onRazorpayError?.(err?.message || 'Unable to launch Razorpay checkout.')
+    } finally {
+      setRazorpayBusy(false)
+    }
+  }
 
   return (
     <>
+      {showRazorpayButton && (
+        <div className="razorpay-action-row" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '6px' }}>
+          <button
+            type="button"
+            className="portal-primary-button razorpay-checkout-button"
+            disabled={busy || razorpayBusy}
+            onClick={handleRazorpayClick}
+          >
+            {razorpayBusy ? 'Opening Razorpay…' : `Pay ${feeRupeeLabel} Online (Razorpay · UPI / Card / NetBanking)`}
+          </button>
+        </div>
+      )}
       <div className="upi-qr-card" data-qr-mode={qrMode}>
         <UpiQrImage upiUrl={activeQrUrl} tokenNumber={tokenNumber} />
         <div className="upi-qr-details">
@@ -157,7 +214,7 @@ export default function UpiQrCheckoutCard({
           </span>
         </div>
       </div>
-      {!isRazorpay && (
+      {!payRecord?.providerOrderId?.startsWith('plink_') && (
         <div className="utr-submit-row">
           <input
             type="text"

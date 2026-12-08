@@ -140,17 +140,40 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
             ) : (
               <UpiQrCheckoutCard
                 idKey={appointment.id}
+                appointmentId={appointment.id}
+                sig={sig}
                 tokenNumber={appointment.tokenNumber}
+                patientName={appointment.patientName}
                 payRecord={payment}
                 upiId={details?.clinicUpiVpa || 'q374832599@ybl'}
                 upiPayeeName={details?.clinicUpiPayeeName || 'SAI srinivasa automobiles'}
                 feePaise={feePaise}
                 feeRupeeLabel={feeRupeeLabel}
                 feeTypeLabel={feeTypeLabel}
-                isRazorpay={Boolean(details?.razorpayConfigured && payment?.provider === 'RAZORPAY')}
+                isRazorpay={Boolean(details?.razorpayConfigured || payment?.provider === 'RAZORPAY')}
+                razorpayEnabled={Boolean(details?.razorpayConfigured)}
+                razorpayKeyId={details?.razorpayKeyId || ''}
                 utrValue={utrDraft}
                 onUtrChange={setUtrDraft}
                 onConfirmUtr={handleConfirmUtr}
+                onRazorpaySuccess={(verified) => {
+                  setDetails((prev) => {
+                    if (!prev) return prev
+                    return {
+                      ...prev,
+                      appointment: {
+                        ...prev.appointment,
+                        status: verified?.appointment?.status || 'CONFIRMED',
+                      },
+                      payment: verified?.payment
+                        ? { ...prev.payment, ...verified.payment }
+                        : { ...prev.payment, status: 'CAPTURED' },
+                    }
+                  })
+                  setNotice(verified?.message || 'Payment verified & OP Token approved automatically!')
+                }}
+                onRazorpayError={(msg) => setError(msg)}
+                onRazorpayNotice={(msg) => setNotice(msg)}
                 busy={confirmBusy}
                 copied={copied}
                 onCopyUpi={() => {

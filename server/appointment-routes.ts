@@ -12,7 +12,7 @@ import {
   requireAuthUser,
 } from './auth.js'
 import { createConfirmedAppointment } from './booking.js'
-import { getClinicUpiPayeeName, getClinicUpiVpa, initiateAppointmentPayment, isPaymentRequiredBeforeConfirm } from './payments.js'
+import { getClinicUpiPayeeName, getClinicUpiVpa, getRazorpayConfig, initiateAppointmentPayment, isPaymentRequiredBeforeConfirm } from './payments.js'
 import {
   appointmentDateValue,
   generateAvailableSlots,
@@ -332,11 +332,14 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         result.appointment.paymentStatus = initiatedPayment.status
       }
 
+      const rzpConfig = getRazorpayConfig()
       response.status(201).json({
         appointment: result.appointment,
         payment: initiatedPayment,
         upiVpa: getClinicUpiVpa(),
         upiPayeeName: getClinicUpiPayeeName(),
+        razorpayConfigured: rzpConfig.configured,
+        razorpayKeyId: rzpConfig.configured ? rzpConfig.keyId : null,
         notificationQueued: result.notificationQueued,
         timeZone,
       })
@@ -629,11 +632,14 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       orderBy: [{ appointmentDate: 'asc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
     })
 
+    const rzpConfig = getRazorpayConfig()
     if (user.role !== UserRole.PATIENT || appointments.length === 0) {
       response.json({
         appointments,
         upiVpa: getClinicUpiVpa(),
         upiPayeeName: getClinicUpiPayeeName(),
+        razorpayConfigured: rzpConfig.configured,
+        razorpayKeyId: rzpConfig.configured ? rzpConfig.keyId : null,
         timeZone,
       })
       return
@@ -651,6 +657,8 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         appointments: appointments.map((entry) => ({ ...entry, servingTokenNumber: null })),
         upiVpa: getClinicUpiVpa(),
         upiPayeeName: getClinicUpiPayeeName(),
+        razorpayConfigured: rzpConfig.configured,
+        razorpayKeyId: rzpConfig.configured ? rzpConfig.keyId : null,
         timeZone,
       })
       return
@@ -702,6 +710,8 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       }),
       upiVpa: getClinicUpiVpa(),
       upiPayeeName: getClinicUpiPayeeName(),
+      razorpayConfigured: rzpConfig.configured,
+      razorpayKeyId: rzpConfig.configured ? rzpConfig.keyId : null,
       timeZone,
     })
   })

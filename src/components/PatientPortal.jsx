@@ -94,6 +94,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [paymentsByAppointmentId, setPaymentsByAppointmentId] = useState({})
   const [clinicUpiVpa, setClinicUpiVpa] = useState('q374832599@ybl')
   const [clinicUpiPayeeName, setClinicUpiPayeeName] = useState('SAI srinivasa automobiles')
+  const [razorpayConfig, setRazorpayConfig] = useState({ configured: false, keyId: '' })
   const [copiedPaymentId, setCopiedPaymentId] = useState('')
   const [utrDrafts, setUtrDrafts] = useState({})
   const [paymentBusyId, setPaymentBusyId] = useState('')
@@ -109,6 +110,9 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     setAppointments(nextAppointments)
     if (data.upiVpa) setClinicUpiVpa(data.upiVpa)
     if (data.upiPayeeName) setClinicUpiPayeeName(data.upiPayeeName)
+    if (data.razorpayConfigured !== undefined) {
+      setRazorpayConfig({ configured: Boolean(data.razorpayConfigured), keyId: data.razorpayKeyId || '' })
+    }
     setTimeZone(data.timeZone)
     lastAppointmentsRefreshRef.current = Date.now()
 
@@ -420,6 +424,9 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       const confirmedAppointment = result.appointment
       if (result.upiVpa) setClinicUpiVpa(result.upiVpa)
       if (result.upiPayeeName) setClinicUpiPayeeName(result.upiPayeeName)
+      if (result.razorpayConfigured !== undefined) {
+        setRazorpayConfig({ configured: Boolean(result.razorpayConfigured), keyId: result.razorpayKeyId || '' })
+      }
       if (result.payment && confirmedAppointment?.id) {
         setPaymentsByAppointmentId((current) => ({
           ...current,
@@ -653,7 +660,11 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           {!isPaid && (
             <UpiQrCheckoutCard
               idKey={appointment.id}
+              appointmentId={appointment.id}
               tokenNumber={appointment.tokenNumber}
+              patientName={`${user?.firstName || ''} ${user?.lastName || ''}`.trim() || 'Clinic Patient'}
+              patientEmail={user?.email || ''}
+              patientPhone={user?.phone || ''}
               payRecord={payRecord}
               upiId={upiId}
               upiPayeeName={clinicUpiPayeeName}
@@ -661,9 +672,20 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               feeRupeeLabel={feeRupeeLabel}
               feeTypeLabel={feeTypeLabel}
               isRazorpay={isRazorpay}
+              razorpayEnabled={razorpayConfig.configured}
+              razorpayKeyId={razorpayConfig.keyId}
               utrValue={utrDrafts[appointment.id] ?? ''}
               onUtrChange={(value) => setUtrDrafts((curr) => ({ ...curr, [appointment.id]: value }))}
               onConfirmUtr={() => submitUtrReference(appointment, payRecord)}
+              onRazorpaySuccess={(verified) => {
+                if (verified?.payment) {
+                  setPaymentsByAppointmentId((current) => ({ ...current, [appointment.id]: verified.payment }))
+                }
+                setNotice(verified?.message || `Payment verified for Token #${appointment.tokenNumber}! Your OP booking is CONFIRMED.`)
+                void refreshAppointments()
+              }}
+              onRazorpayError={(msg) => setError(msg)}
+              onRazorpayNotice={(msg) => setNotice(msg)}
               busy={payBusy}
               copied={copiedPaymentId === appointment.id}
               onCopyUpi={(id) => {

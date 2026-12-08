@@ -122,6 +122,10 @@ function verifySessionToken(token: unknown): AuthUser | null {
   }
 }
 
+export function getOptionalAuthUser(request: Request): AuthUser | null {
+  return verifySessionToken(request.cookies?.[cookieName])
+}
+
 export function authenticate(request: Request, response: Response, next: NextFunction) {
   const token = request.cookies?.[cookieName]
 

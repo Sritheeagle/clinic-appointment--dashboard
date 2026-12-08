@@ -1,5 +1,6 @@
 import https from 'node:https'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import Razorpay from 'razorpay'
 import {
   AppointmentStatus,
   PaymentStatus,
@@ -8,7 +9,7 @@ import {
 } from './generated/prisma/client.js'
 import { Router, type Request, type Response } from 'express'
 import { z } from 'zod'
-import { authenticate, authorize, requireAuthUser } from './auth.js'
+import { authenticate, authorize, getOptionalAuthUser, requireAuthUser } from './auth.js'
 import { getMetaConfiguration, sendWhatsAppTextMessage } from './notifications/meta-whatsapp.js'
 import { enqueueBookingConfirmation } from './queue.js'
 import { paymentCircuitBreaker, withExponentialBackoff } from './resilience.js'
@@ -161,6 +162,72 @@ export function buildUpiIntentLink({
   return `upi://pay?${parts.join('&')}`
 }
 
+type RazorpayOrderCreator = (
+  config: { keyId: string; keySecret: string },
+  params: { amount: number; currency: string; receipt: string; notes?: Record<string, string> },
+) => Promise<{ id: string; amount: number | string; currency: string }>
+
+const defaultRazorpayOrderCreator: RazorpayOrderCreator = async (config, params) => {
+  const client = new Razorpay({
+    key_id: config.keyId,
+    key_secret: config.keySecret,
+  })
+  return client.orders.create(params) as Promise<{ id: string; amount: number | string; currency: string }>
+}
+
+let activeRazorpayOrderCreator: RazorpayOrderCreator = defaultRazorpayOrderCreator
+
+export function setRazorpayOrderCreatorForTest(creator?: RazorpayOrderCreator | null) {
+  activeRazorpayOrderCreator = creator ?? defaultRazorpayOrderCreator
+}
+
+export async function createRazorpayStandardOrder({
+  amountPaise,
+  currency = 'INR',
+  receipt,
+  notes,
+}: {
+  amountPaise: number
+  currency?: string
+  receipt: string
+  notes?: Record<string, string>
+}) {
+  const config = getRazorpayConfig()
+  if (!config.configured) {
+    return { statusCode: 503 as const, error: 'Razorpay credentials are not configured.' }
+  }
+  if (!Number.isInteger(amountPaise) || amountPaise < 100) {
+    return { statusCode: 400 as const, error: 'Minimum Razorpay order amount is 100 paise (INR 1.00).' }
+  }
+
+  try {
+    const order = await paymentCircuitBreaker.execute(() => activeRazorpayOrderCreator(config, {
+      amount: amountPaise,
+      currency: currency.toUpperCase(),
+      receipt: sanitizePlainText(receipt, 40) || `op_rcpt_${Date.now()}`,
+      ...(notes ? { notes } : {}),
+    }))
+    return {
+      statusCode: 200 as const,
+      order: {
+        order_id: order.id,
+        amount: Number(order.amount ?? amountPaise),
+        currency: order.currency || currency.toUpperCase(),
+        key_id: config.keyId,
+      },
+    }
+  } catch (error) {
+    const statusCode = (error as { statusCode?: number; status?: number })?.statusCode
+      ?? (error as { status?: number })?.status
+    const message = (error as { error?: { description?: string }; message?: string })?.error?.description
+      || (error instanceof Error ? error.message : 'Unable to create Razorpay order.')
+    if (statusCode === 401) {
+      return { statusCode: 401 as const, error: `Razorpay authentication failed: ${message}` }
+    }
+    return { statusCode: 500 as const, error: message }
+  }
+}
+
 async function razorpayTls13Request<T>(
   config: { keyId: string; keySecret: string },
   method: 'GET' | 'POST',
@@ -300,34 +367,39 @@ export async function initiateAppointmentPayment(
   let providerOrderId = `order_demo_${randomUUID().slice(0, 12)}`
   let paymentLinkUrl = upiIntentUrl
 
-  if (config.configured) {
+  if (config.configured && process.env.RAZORPAY_USE_PAYMENT_LINKS === 'true') {
     provider = 'RAZORPAY'
-    const razorpayResponse = await razorpayTls13Request<{
-      id: string
-      short_url?: string
-    }>(config, 'POST', '/v1/payment_links', {
-      amount: chargePaise,
-      currency: 'INR',
-      reference_id: appointmentId,
-      description: `Carepoint OP Token #${appointment.tokenNumber}`,
-      customer: {
-        name: patientName,
-        ...(customerPhone ? { contact: customerPhone } : {}),
-        ...(appointment.patient.email && !appointment.patient.email.endsWith('.local')
-          ? { email: appointment.patient.email }
-          : {}),
-      },
-      upi_link: true,
-      notes: {
-        appointmentId,
-        idempotencyKey: effectiveKey,
-      },
-    })
-    providerOrderId = razorpayResponse.id
-    paymentLinkUrl = razorpayResponse.short_url || upiIntentUrl
+    try {
+      const razorpayResponse = await razorpayTls13Request<{
+        id: string
+        short_url?: string
+      }>(config, 'POST', '/v1/payment_links', {
+        amount: chargePaise,
+        currency: 'INR',
+        reference_id: appointmentId,
+        description: `Carepoint OP Token #${appointment.tokenNumber}`,
+        customer: {
+          name: patientName,
+          ...(customerPhone ? { contact: customerPhone } : {}),
+          ...(appointment.patient.email && !appointment.patient.email.endsWith('.local')
+            ? { email: appointment.patient.email }
+            : {}),
+        },
+        upi_link: true,
+        notes: {
+          appointmentId,
+          idempotencyKey: effectiveKey,
+        },
+      })
+      providerOrderId = razorpayResponse.id
+      paymentLinkUrl = razorpayResponse.short_url || upiIntentUrl
+    } catch {
+      // Keep fast UPI QR + Standard Checkout order creation available even if Payment Links API fails
+      provider = 'DEMO_UPI'
+    }
   }
 
-  const paymentMethod = config.configured ? 'RAZORPAY_UPI' : 'UPI'
+  const paymentMethod = provider === 'RAZORPAY' ? 'RAZORPAY_UPI' : 'UPI'
 
   if (typeof prisma.payment?.create !== 'function') {
     return {
@@ -850,10 +922,10 @@ export async function confirmDirectUpiByRecord(
   }
 
   const config = getRazorpayConfig()
-  if (config.configured && payment.provider === 'RAZORPAY') {
+  if (config.configured && payment.provider === 'RAZORPAY' && (payment as { providerOrderId?: string | null }).providerOrderId?.startsWith('plink_')) {
     return {
       statusCode: 400,
-      error: 'Razorpay gateway is active — complete checkout or click Verify Payment Status to confirm automatically.',
+      error: 'Razorpay payment link is active — complete checkout or click Verify Payment Status to confirm automatically.',
     }
   }
 
@@ -1152,6 +1224,8 @@ export function createPaymentRouter(prisma: PrismaClient) {
       payments,
       upiVpa: getClinicUpiVpa(),
       upiPayeeName: getClinicUpiPayeeName(),
+      razorpayConfigured: getRazorpayConfig().configured,
+      razorpayKeyId: getRazorpayConfig().configured ? getRazorpayConfig().keyId : null,
     })
   })
 
@@ -1221,6 +1295,8 @@ export function createPaymentRouter(prisma: PrismaClient) {
       reused: result.reused,
       upiVpa: getClinicUpiVpa(),
       upiPayeeName: getClinicUpiPayeeName(),
+      razorpayConfigured: getRazorpayConfig().configured,
+      razorpayKeyId: getRazorpayConfig().configured ? getRazorpayConfig().keyId : null,
     })
   })
 
@@ -1385,6 +1461,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
       clinicUpiVpa: upiVpa,
       clinicUpiPayeeName: getClinicUpiPayeeName(),
       razorpayConfigured: getRazorpayConfig().configured,
+      razorpayKeyId: getRazorpayConfig().configured ? getRazorpayConfig().keyId : null,
     })
   })
 
@@ -1536,10 +1613,13 @@ export function createPaymentRouter(prisma: PrismaClient) {
     }
 
     try {
+      const apiPath = payment.providerOrderId.startsWith('order_')
+        ? `/v1/orders/${payment.providerOrderId}`
+        : `/v1/payment_links/${payment.providerOrderId}`
       const gatewayState = await razorpayTls13Request<{
         status?: string
         payments?: Array<{ payment_id?: string }>
-      }>(config, 'GET', `/v1/payment_links/${payment.providerOrderId}`)
+      }>(config, 'GET', apiPath)
 
       if (gatewayState.status === 'paid') {
         const providerPaymentId = gatewayState.payments?.[0]?.payment_id || `pay_${payment.providerOrderId}`
@@ -1547,7 +1627,11 @@ export function createPaymentRouter(prisma: PrismaClient) {
           paymentId: payment.id,
           providerPaymentId,
         })
-        await sendPaymentConfirmedWhatsApp(confirmed?.appointment, confirmed?.payment ?? payment)
+        const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
+          confirmed?.appointment?.patientMobile,
+          confirmed?.appointment?.patient?.phone,
+        ])
+        await sendPaymentConfirmedWhatsApp(confirmed?.appointment, confirmed?.payment ?? payment, extraRecipients)
         response.json({
           status: 'CAPTURED',
           payment: confirmed?.payment ?? payment,
@@ -1580,6 +1664,220 @@ export function createPaymentRouter(prisma: PrismaClient) {
         error: 'Payment gateway is temporarily unreachable; your slot is safe and server reconciliation will retry automatically.',
       })
     }
+  })
+
+  return router
+}
+
+export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
+  const router = Router()
+  const { paymentLimiter } = createRateLimiters()
+
+  const createOrderBodySchema = z.object({
+    appointmentId: z.string().uuid().optional(),
+    sig: z.string().trim().min(16).max(128).optional(),
+    amount: z.number().int().optional(),
+    currency: z.string().trim().min(3).max(8).default('INR'),
+    receipt: z.string().trim().min(1).max(40).optional(),
+  })
+
+  router.post('/create-order', paymentLimiter, async (request: Request, response: Response) => {
+    const parsed = createOrderBodySchema.safeParse(request.body ?? {})
+    if (!parsed.success) {
+      response.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid order payload.' })
+      return
+    }
+
+    const { appointmentId, sig, amount, currency, receipt } = parsed.data
+
+    if (appointmentId) {
+      const authUser = getOptionalAuthUser(request)
+      const validPublicSig = Boolean(sig && verifyPublicPaymentSignature(appointmentId, sig))
+      if (!authUser && !validPublicSig) {
+        response.status(401).json({ error: 'Authentication or valid checkout signature is required.' })
+        return
+      }
+
+      const appointment = await prisma.appointment.findUnique({
+        where: { id: appointmentId },
+        select: {
+          id: true,
+          patientId: true,
+          status: true,
+          isEmergency: true,
+          tokenNumber: true,
+          consultationFeePaise: true,
+        },
+      })
+      if (!appointment) {
+        response.status(404).json({ error: 'Appointment not found.' })
+        return
+      }
+      if (!validPublicSig && authUser && authUser.role === UserRole.PATIENT && appointment.patientId !== authUser.id) {
+        response.status(403).json({ error: 'You cannot pay for another patient appointment.' })
+        return
+      }
+      if (appointment.status === AppointmentStatus.CANCELLED || appointment.status === AppointmentStatus.NO_SHOW) {
+        response.status(400).json({ error: 'Cancelled appointments cannot be paid.' })
+        return
+      }
+
+      let paymentRecord: { id: string; status: PaymentStatus; amountPaise: number } | null =
+        typeof prisma.payment?.findFirst === 'function'
+          ? await prisma.payment.findFirst({
+            where: { appointmentId: appointment.id },
+            orderBy: { createdAt: 'desc' },
+          })
+          : null
+
+      if (!paymentRecord) {
+        const initRes = await initiateAppointmentPayment(prisma, {
+          appointmentId: appointment.id,
+          userId: appointment.patientId,
+          sendWhatsAppLink: false,
+        })
+        if ('error' in initRes) {
+          response.status(initRes.statusCode ?? 400).json({ error: initRes.error })
+          return
+        }
+        paymentRecord = initRes.payment
+      }
+
+      if (paymentRecord.status === PaymentStatus.CAPTURED) {
+        response.status(409).json({ error: 'Payment is already completed for this OP booking.' })
+        return
+      }
+
+      const chargePaise = paymentRecord.amountPaise > 0
+        ? paymentRecord.amountPaise
+        : (appointment.consultationFeePaise > 0
+          ? appointment.consultationFeePaise
+          : getConsultationFeePaise(appointment.isEmergency))
+
+      const orderResult = await createRazorpayStandardOrder({
+        amountPaise: chargePaise,
+        currency,
+        receipt: receipt || `op_${appointment.id.replace(/-/g, '').slice(0, 24)}`,
+        notes: {
+          appointmentId: appointment.id,
+          tokenNumber: String(appointment.tokenNumber),
+        },
+      })
+      if ('error' in orderResult) {
+        response.status(orderResult.statusCode).json({ error: orderResult.error })
+        return
+      }
+
+      if (typeof prisma.payment?.update === 'function') {
+        await prisma.payment.update({
+          where: { id: paymentRecord.id },
+          data: {
+            provider: 'RAZORPAY',
+            paymentMethod: 'RAZORPAY_CHECKOUT',
+            providerOrderId: orderResult.order.order_id,
+            transactionId: orderResult.order.order_id,
+            failureReason: null,
+          },
+        })
+      }
+
+      response.json({
+        ...orderResult.order,
+        paymentId: paymentRecord.id,
+        appointmentId: appointment.id,
+      })
+      return
+    }
+
+    if (amount === undefined || !Number.isInteger(amount) || amount < 100) {
+      response.status(400).json({ error: 'Amount in paise must be an integer >= 100.' })
+      return
+    }
+
+    const orderResult = await createRazorpayStandardOrder({
+      amountPaise: amount,
+      currency,
+      receipt: receipt || `rcpt_${Date.now()}`,
+    })
+    if ('error' in orderResult) {
+      response.status(orderResult.statusCode).json({ error: orderResult.error })
+      return
+    }
+
+    response.json(orderResult.order)
+  })
+
+  router.post('/verify-payment', paymentLimiter, async (request: Request, response: Response) => {
+    const parsed = z.object({
+      razorpay_order_id: z.string().trim().min(1),
+      razorpay_payment_id: z.string().trim().min(1),
+      razorpay_signature: z.string().trim().min(1),
+    }).safeParse(request.body ?? {})
+
+    if (!parsed.success) {
+      response.status(400).json({
+        verified: false,
+        error: 'razorpay_order_id, razorpay_payment_id, and razorpay_signature are required.',
+      })
+      return
+    }
+
+    const config = getRazorpayConfig()
+    if (!config.configured) {
+      response.status(503).json({ verified: false, error: 'Razorpay gateway keys are not configured.' })
+      return
+    }
+
+    const signaturePayload = `${parsed.data.razorpay_order_id}|${parsed.data.razorpay_payment_id}`
+    if (!verifyHmacSha256Signature(signaturePayload, config.keySecret, parsed.data.razorpay_signature)) {
+      response.status(400).json({ verified: false, error: 'Invalid Razorpay payment signature.' })
+      return
+    }
+
+    const existingOrder = typeof prisma.payment?.findUnique === 'function'
+      ? await prisma.payment.findUnique({
+        where: { providerOrderId: parsed.data.razorpay_order_id },
+      })
+      : null
+
+    if (existingOrder) {
+      if (typeof prisma.payment?.update === 'function') {
+        await prisma.payment.update({
+          where: { id: existingOrder.id },
+          data: { paymentMethod: 'RAZORPAY_CHECKOUT' },
+        }).catch(() => undefined)
+      }
+      const confirmed = await confirmCapturedPayment(prisma, {
+        paymentId: existingOrder.id,
+        providerPaymentId: parsed.data.razorpay_payment_id,
+      })
+      if (confirmed && !confirmed.alreadyCaptured) {
+        const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
+          confirmed.appointment?.patientMobile,
+          confirmed.appointment?.patient?.phone,
+        ])
+        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment, extraRecipients)
+      }
+
+      response.json({
+        success: true,
+        verified: true,
+        status: 'CAPTURED',
+        payment: confirmed?.payment ?? existingOrder,
+        appointment: confirmed?.appointment ?? null,
+        message: 'Payment verified & OP Token approved automatically!',
+      })
+      return
+    }
+
+    response.json({
+      success: true,
+      verified: true,
+      status: 'CAPTURED',
+      orderId: parsed.data.razorpay_order_id,
+      paymentId: parsed.data.razorpay_payment_id,
+      message: 'Razorpay signature verified.',
+    })
   })
 
   return router
