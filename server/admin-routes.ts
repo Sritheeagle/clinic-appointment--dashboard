@@ -15,8 +15,13 @@ const staffUserSchema = z.object({
   firstName: z.string().trim().min(1).max(80),
   lastName: z.string().trim().min(1).max(80),
   phone: z.preprocess(
-    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-    z.string().trim().regex(
+    (value) => {
+      if (typeof value !== 'string') return undefined
+      const cleaned = value.trim().replace(/[\s()-]+/g, '')
+      if (!cleaned) return undefined
+      return /^[6-9]\d{9}$/.test(cleaned) ? `+91${cleaned}` : cleaned
+    },
+    z.string().regex(
       /^\+[1-9]\d{7,14}$/,
       'Phone must use international format with a country code.',
     ).optional(),
@@ -505,25 +510,32 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.post('/demo-cleanup', async (request, response) => {
-    const bodySchema = z.object({ includeWhatsAppPatients: z.boolean().optional() }).optional()
+    const bodySchema = z.object({
+      includeWhatsAppPatients: z.boolean().optional(),
+      wipeAllNonAdmin: z.boolean().optional(),
+    }).optional()
     const parsedBody = bodySchema.safeParse(request.body)
     const includeWhatsAppPatients = parsedBody.success ? Boolean(parsedBody.data?.includeWhatsAppPatients) : false
+    const wipeAllNonAdmin = parsedBody.success ? Boolean(parsedBody.data?.wipeAllNonAdmin) : false
 
     const demoUsers = await prisma.user.findMany({
-      where: {
-        role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
-        OR: [
-          { email: { endsWith: '.invalid' } },
-          { email: { endsWith: '@carepoint.example' } },
-          { email: 'doctor.wa.verify@carepoint.local' },
-          { email: { startsWith: 'race.patient.' } },
-          { email: { startsWith: 'whatsapp.1555' } },
-          { firstName: 'WhatsApp', lastName: 'Test', role: UserRole.PATIENT },
-          { email: { contains: 'mxcntnl6' } },
-          { email: { contains: 'mxcprnji' } },
-          ...(includeWhatsAppPatients ? [{ email: { endsWith: '@patients.carepoint.local' } }] : []),
-        ],
-      },
+      where: wipeAllNonAdmin
+        ? { role: { not: UserRole.ADMIN } }
+        : {
+          role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
+          OR: [
+            { email: { endsWith: '.invalid' } },
+            { email: { endsWith: '@carepoint.example' } },
+            { email: { endsWith: '@example.com' } },
+            { email: 'doctor.wa.verify@carepoint.local' },
+            { email: { startsWith: 'race.patient.' } },
+            { email: { startsWith: 'whatsapp.1555' } },
+            { firstName: 'WhatsApp', lastName: 'Test', role: UserRole.PATIENT },
+            { email: { contains: 'mxcntnl6' } },
+            { email: { contains: 'mxcprnji' } },
+            ...(includeWhatsAppPatients ? [{ email: { endsWith: '@patients.carepoint.local' } }] : []),
+          ],
+        },
       select: {
         id: true,
         phone: true,
@@ -571,7 +583,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       }
 
       if (typeof transaction.whatsAppBookingSession?.deleteMany === 'function') {
-        if (includeWhatsAppPatients) {
+        if (includeWhatsAppPatients || wipeAllNonAdmin) {
           const sessionResult = await transaction.whatsAppBookingSession.deleteMany({})
           deletedSessionsCount = sessionResult.count
         } else if (demoPhones.length > 0) {

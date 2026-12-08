@@ -1,5 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api.js'
+
+function normalizePhoneInput(raw) {
+  const cleaned = String(raw || '').trim().replace(/[\s()-]+/g, '')
+  if (!cleaned) return ''
+  if (/^[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned}`
+  return cleaned
+}
 
 const portalDescriptions = {
   patient: {
@@ -34,6 +41,16 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
   const [recoverySuccess, setRecoverySuccess] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [slowConnect, setSlowConnect] = useState(false)
+
+  useEffect(() => {
+    if (!busy) {
+      setSlowConnect(false)
+      return undefined
+    }
+    const timer = setTimeout(() => setSlowConnect(true), 2500)
+    return () => clearTimeout(timer)
+  }, [busy])
 
   function selectPortal(nextPortal) {
     setError('')
@@ -93,7 +110,7 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
           password: form.password,
           firstName: form.firstName,
           lastName: form.lastName,
-          phone: form.phone.trim() || undefined,
+          phone: normalizePhoneInput(form.phone) || undefined,
           whatsappConsent: form.whatsappConsent,
         }
       const data = await api(path, {
@@ -288,6 +305,11 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
               </label>
             )}
             {error && <div className="portal-error" role="alert">{error}</div>}
+            {slowConnect && (
+              <div className="portal-success" role="status">
+                Waking clinic server… first request can take up to 30 seconds on free hosting.
+              </div>
+            )}
             <button className="portal-primary-button" type="submit" disabled={busy}>
               {busy ? (mode === 'login' ? 'Signing in…' : 'Creating account…') : mode === 'login' ? (portal === 'doctor' ? 'Sign in to Doctor Portal' : 'Sign in') : 'Create patient account'}
             </button>

@@ -29,6 +29,13 @@ function formatQueueTime(value, timeZone) {
 const phonePattern = /^\+[1-9]\d{7,14}$/
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+function normalizeOnboardingPhone(raw) {
+  const cleaned = String(raw || '').trim().replace(/[\s()-]+/g, '')
+  if (!cleaned) return ''
+  if (/^[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned}`
+  return cleaned
+}
+
 function scheduleValues(doctor, dayOfWeek) {
   const schedule = doctor?.doctorProfile.schedules.find((entry) => entry.dayOfWeek === dayOfWeek)
   const timeValue = (value) => value ? new Date(value).toISOString().slice(11, 16) : ''
@@ -301,18 +308,21 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     const trimmedFirst = staffForm.firstName.trim()
     const trimmedLast = staffForm.lastName.trim()
     const trimmedEmail = staffForm.email.trim()
-    const trimmedPhone = staffForm.phone.trim()
+    const normalizedPhone = normalizeOnboardingPhone(staffForm.phone)
+    const resolvedSpecialtyId = staffForm.role === 'DOCTOR'
+      ? (staffForm.specialtyId || activeSpecialties[0]?.id || '')
+      : ''
 
     if (!trimmedFirst) nextErrors.firstName = 'Enter a first name.'
     if (!trimmedLast) nextErrors.lastName = 'Enter a last name.'
     if (!trimmedEmail || !emailPattern.test(trimmedEmail)) nextErrors.email = 'Enter a valid email address.'
-    if (staffForm.role === 'DOCTOR' && !trimmedPhone) {
-      nextErrors.phone = 'Enter an international phone number (e.g. +919876543210).'
-    } else if (trimmedPhone && !phonePattern.test(trimmedPhone)) {
+    if (staffForm.role === 'DOCTOR' && !normalizedPhone) {
+      nextErrors.phone = 'Enter a 10-digit Indian mobile or international phone number (e.g. +919876543210).'
+    } else if (normalizedPhone && !phonePattern.test(normalizedPhone)) {
       nextErrors.phone = 'Phone must use international format with a country code (e.g. +919876543210).'
     }
     if (staffForm.password.length < 12) nextErrors.password = 'Password must be at least 12 characters.'
-    if (staffForm.role === 'DOCTOR' && !staffForm.specialtyId) nextErrors.specialtyId = 'Select a specialty.'
+    if (staffForm.role === 'DOCTOR' && !resolvedSpecialtyId) nextErrors.specialtyId = 'Select a specialty.'
 
     if (Object.keys(nextErrors).length > 0) {
       setStaffErrors(nextErrors)
@@ -331,8 +341,8 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
           firstName: trimmedFirst,
           lastName: trimmedLast,
           email: trimmedEmail,
-          phone: trimmedPhone || undefined,
-          specialtyId: staffForm.role === 'DOCTOR' ? staffForm.specialtyId : undefined,
+          phone: normalizedPhone || undefined,
+          specialtyId: staffForm.role === 'DOCTOR' ? resolvedSpecialtyId : undefined,
         }),
       })
       setStaffForm({
@@ -342,10 +352,14 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         lastName: '',
         phone: '',
         role: 'DOCTOR',
-        specialtyId: staffForm.specialtyId,
+        specialtyId: resolvedSpecialtyId,
       })
-      setNotice('Team account created.')
-      await refresh({ silent: true })
+      setNotice(
+        staffForm.role === 'DOCTOR'
+          ? `Dr. ${trimmedFirst} ${trimmedLast} onboarded with Mon–Sat (09:00–17:00) OP hours.`
+          : 'Team account created.',
+      )
+      await refresh({ silent: true, forceAll: true })
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -1082,7 +1096,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                   <select
                     id="staff-specialty"
                     name="specialtyId"
-                    value={staffForm.specialtyId}
+                    value={staffForm.specialtyId || activeSpecialties[0]?.id || ''}
                     onChange={(event) => {
                       setStaffForm({ ...staffForm, specialtyId: event.target.value })
                       if (staffErrors.specialtyId) setStaffErrors((current) => ({ ...current, specialtyId: undefined }))
@@ -1095,7 +1109,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 </label>
               )}
               <button type="submit" className="portal-primary-button" disabled={busy || (staffForm.role === 'DOCTOR' && activeSpecialties.length === 0)}>
-                {staffForm.role === 'DOCTOR' ? 'Create doctor account' : 'Create staff account'}
+                {busy ? 'Creating account…' : (staffForm.role === 'DOCTOR' ? 'Create doctor account' : 'Create staff account')}
               </button>
             </form>
           </section>

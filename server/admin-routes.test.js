@@ -452,6 +452,19 @@ test('admin can force-delete doctor with records and run demo-cleanup', async ()
     assert.equal(cleanupData.deletedAppointmentCount, 2)
     assert.equal(cleanupData.deletedSessionsCount, 1)
     assert.equal(cleanupData.deletedSpecialtiesCount, 1)
+
+    const wipeRes = await fetch(`${baseUrl}/api/admin/demo-cleanup`, {
+      method: 'POST',
+      headers: {
+        Cookie: `clinic_session=${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ wipeAllNonAdmin: true }),
+    })
+    assert.equal(wipeRes.status, 200)
+    const wipeData = await wipeRes.json()
+    assert.equal(wipeData.cleaned, true)
+    assert.equal(wipeData.deletedUsersCount, 2)
   })
 })
 

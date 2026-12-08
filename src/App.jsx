@@ -56,10 +56,52 @@ function preloadDashboardChunk(role, path = '') {
   return loadPatientPortal()
 }
 
-function LoadingView() {
+const sessionStorageKey = 'carepoint_session_user'
+
+function readStoredSessionUser() {
+  try {
+    const raw = window.localStorage.getItem(sessionStorageKey)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (
+      parsed
+      && typeof parsed.id === 'string'
+      && typeof parsed.firstName === 'string'
+      && typeof parsed.lastName === 'string'
+      && typeof parsed.role === 'string'
+    ) {
+      return parsed
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function writeStoredSessionUser(sessionUser) {
+  try {
+    if (!sessionUser) {
+      window.localStorage.removeItem(sessionStorageKey)
+      return
+    }
+    window.localStorage.setItem(sessionStorageKey, JSON.stringify({
+      id: sessionUser.id,
+      email: sessionUser.email,
+      firstName: sessionUser.firstName,
+      lastName: sessionUser.lastName,
+      role: sessionUser.role,
+      whatsappConsent: Boolean(sessionUser.whatsappConsent),
+    }))
+  } catch {
+    // Ignore storage quota or private mode restrictions.
+  }
+}
+
+function LoadingView({ label = 'Loading Carepoint…' }) {
   return (
-    <div className="auth-loading" role="status" aria-label="Loading workspace">
+    <div className="auth-loading" role="status" aria-label={label}>
       <div className="portal-skeleton skeleton-chip" />
+      <p style={{ margin: '8px 0 12px', color: 'var(--ink-soft, #4b5563)', fontSize: '0.92rem' }}>{label}</p>
       <div className="portal-skeleton skeleton-card" />
     </div>
   )
@@ -81,9 +123,8 @@ function getAuthenticatedPath(role, currentPath) {
 }
 
 function App() {
-  const [user, setUser] = useState(null)
+  const [user, setUser] = useState(() => readStoredSessionUser())
   const [currentPath, setCurrentPath] = useState(() => window.location.pathname)
-  const [checkingSession, setCheckingSession] = useState(true)
   const [sessionError, setSessionError] = useState('')
 
   function navigate(path, { replace = false } = {}) {
@@ -107,6 +148,7 @@ function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       invalidateApiCache()
+      writeStoredSessionUser(null)
       setUser(null)
       setSessionError('Your session expired or was signed out. Please sign in again.')
     })
@@ -121,20 +163,28 @@ function App() {
 
   useEffect(() => {
     let active = true
+    const storedUser = readStoredSessionUser()
     const path = window.location.pathname
-    if (path.startsWith('/admin')) {
-      void loadAdminPortal()
-    } else if (path.startsWith('/doctor')) {
-      void loadDoctorDashboard()
-    } else if (path.startsWith('/queue')) {
-      void loadQueuePortal()
-    } else if (path.startsWith('/appointments') || path === '/dashboard') {
-      void loadPatientPortal()
+    if (storedUser) {
+      const targetPath = getAuthenticatedPath(storedUser.role, path)
+      void preloadDashboardChunk(storedUser.role, targetPath)
+    } else {
+      void loadAuthScreen()
+      if (path.startsWith('/admin')) {
+        void loadAdminPortal()
+      } else if (path.startsWith('/doctor')) {
+        void loadDoctorDashboard()
+      } else if (path.startsWith('/queue')) {
+        void loadQueuePortal()
+      } else if (path.startsWith('/appointments') || path === '/dashboard') {
+        void loadPatientPortal()
+      }
     }
 
     api('/api/auth/me')
       .then(({ user: sessionUser }) => {
         if (active) {
+          writeStoredSessionUser(sessionUser)
           const targetPath = getAuthenticatedPath(sessionUser.role, window.location.pathname)
           void preloadDashboardChunk(sessionUser.role, targetPath)
           if (window.location.pathname !== targetPath) {
@@ -146,12 +196,12 @@ function App() {
       })
       .catch((error) => {
         if (!active) return
-        if (!(error instanceof ApiError) || error.status !== 401) {
+        if (error instanceof ApiError && error.status === 401) {
+          writeStoredSessionUser(null)
+          setUser(null)
+        } else if (!storedUser) {
           setSessionError(error.message)
         }
-      })
-      .finally(() => {
-        if (active) setCheckingSession(false)
       })
 
     return () => { active = false }
@@ -160,16 +210,13 @@ function App() {
   async function logout() {
     try {
       await api('/api/auth/logout', { method: 'POST' })
+      writeStoredSessionUser(null)
       setUser(null)
       setSessionError('')
       navigate('/', { replace: true })
     } catch (error) {
       setSessionError(error.message)
     }
-  }
-
-  if (checkingSession) {
-    return <main className="auth-page"><LoadingView /></main>
   }
 
   if (!user) {
@@ -209,6 +256,7 @@ function App() {
           }}
           onAuthenticated={(authenticatedUser) => {
             setSessionError('')
+            writeStoredSessionUser(authenticatedUser)
             const targetPath = navigateToRoleHome(authenticatedUser)
             void preloadDashboardChunk(authenticatedUser.role, targetPath)
             setUser(authenticatedUser)
