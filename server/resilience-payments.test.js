@@ -442,3 +442,149 @@ test('Default UPI ID 9182030946-2@axl charges INR 2 for Normal/Family OP and INR
   assert.match(emergencyUpi, /pa=9182030946-2%40axl/)
   assert.match(emergencyUpi, /am=5\.00/)
 })
+
+test('Production payment webhook fails closed without secret and paid hook generates OP confirmation & WhatsApp receipt', async () => {
+  const patientId = '98cbf21d-856c-4c48-b65c-3fcf4bca1ccc'
+  const appointmentId = 'cccccccc-1111-4111-8111-111111111111'
+  const payments = [{
+    id: 'dddddddd-1111-4111-8111-111111111111',
+    appointmentId,
+    userId: patientId,
+    provider: 'RAZORPAY',
+    idempotencyKey: `oppay_${appointmentId}`,
+    providerOrderId: 'plink_stage_001',
+    providerPaymentId: null,
+    amountPaise: 200,
+    currency: 'INR',
+    status: 'PENDING',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  }]
+  const outbox = []
+  const whatsappPayloads = []
+  const appointmentRecord = {
+    id: appointmentId,
+    patientId,
+    doctorId: 'c8cc692b-553b-44e1-b731-6e25b4bde0a8',
+    specialtyId: '00000000-0000-4000-8000-000000000003',
+    appointmentDate: new Date('2026-12-09T00:00:00.000Z'),
+    startTime: new Date('2026-12-09T09:00:00.000Z'),
+    status: 'PENDING',
+    tokenNumber: 12,
+    consultationFeePaise: 200,
+    paymentStatus: 'PENDING',
+    patientMobile: '+919876543210',
+    patient: { firstName: 'Sita', lastName: 'Devi', phone: '+919876543210', email: 'sita@example.invalid', whatsappConsent: true },
+    dependant: null,
+    doctor: { user: { firstName: 'Maya', lastName: 'Sen' } },
+    specialty: { name: 'Dentistry' },
+  }
+
+  const prisma = {
+    appointment: {
+      findUnique: async ({ where }) => (where.id === appointmentId ? { ...appointmentRecord } : null),
+      update: async ({ data }) => {
+        Object.assign(appointmentRecord, data)
+        return { ...appointmentRecord }
+      },
+    },
+    payment: {
+      findUnique: async ({ where }) => payments.find((p) => (
+        (where.id && p.id === where.id)
+        || (where.providerOrderId && p.providerOrderId === where.providerOrderId)
+        || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)
+      )) ?? null,
+      update: async ({ where, data }) => {
+        const found = payments.find((p) => p.id === where.id)
+        Object.assign(found, data)
+        return found
+      },
+    },
+    notificationOutbox: {
+      createMany: async ({ data }) => {
+        outbox.push(...data)
+        return { count: data.length }
+      },
+    },
+    $transaction: async (callback) => callback(prisma),
+  }
+
+  const prevEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET,
+    RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+    META_ACCESS_TOKEN: process.env.META_ACCESS_TOKEN,
+    META_PHONE_NUMBER_ID: process.env.META_PHONE_NUMBER_ID,
+    META_GRAPH_API_VERSION: process.env.META_GRAPH_API_VERSION,
+    META_TEMPLATE_BOOKING: process.env.META_TEMPLATE_BOOKING,
+    META_TEMPLATE_QUEUE_READY: process.env.META_TEMPLATE_QUEUE_READY,
+    META_TEMPLATE_DELAY_ALERT: process.env.META_TEMPLATE_DELAY_ALERT,
+  }
+  const origFetch = globalThis.fetch
+
+  try {
+    process.env.NODE_ENV = 'production'
+    delete process.env.RAZORPAY_WEBHOOK_SECRET
+    delete process.env.RAZORPAY_KEY_SECRET
+
+    await withApp(prisma, async (baseUrl) => {
+      const blockedNoSecret = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'payment_link.paid' }),
+      })
+      assert.equal(blockedNoSecret.status, 503)
+
+      process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp_prod_wh_secret_123'
+      process.env.META_ACCESS_TOKEN = 'test-token'
+      process.env.META_PHONE_NUMBER_ID = '1515757541601430'
+      process.env.META_GRAPH_API_VERSION = 'v27.0'
+      process.env.META_TEMPLATE_BOOKING = 'carepoint_booking_confirmed'
+      process.env.META_TEMPLATE_QUEUE_READY = 'carepoint_queue_ready'
+      process.env.META_TEMPLATE_DELAY_ALERT = 'carepoint_delay_alert'
+
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes('graph.facebook.com')) {
+          whatsappPayloads.push(JSON.parse(String(init.body)))
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.receipt.1' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return origFetch(url, init)
+      }
+
+      const paidEvent = JSON.stringify({
+        event: 'payment_link.paid',
+        payload: {
+          payment_link: { entity: { id: 'plink_stage_001', reference_id: appointmentId } },
+          payment: { entity: { id: 'pay_live_receipt_777', order_id: 'plink_stage_001' } },
+        },
+      })
+      const sig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(paidEvent).digest('hex')
+      const hookRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': sig },
+        body: paidEvent,
+      })
+      assert.equal(hookRes.status, 200)
+      assert.equal((await hookRes.json()).status, 'confirmed')
+      assert.equal(appointmentRecord.status, 'CONFIRMED')
+      assert.equal(appointmentRecord.paymentStatus, 'CAPTURED')
+      assert.equal(payments[0].providerPaymentId, 'pay_live_receipt_777')
+      assert.ok(payments[0].lastReconciledAt instanceof Date)
+      assert.equal(outbox.length, 1)
+      assert.equal(whatsappPayloads.length, 1)
+      assert.match(whatsappPayloads[0].text.body, /Payment Receipt/)
+      assert.match(whatsappPayloads[0].text.body, /OP Token Number: #12/)
+      assert.match(whatsappPayloads[0].text.body, /Amount Paid: INR 2\.00/)
+      assert.match(whatsappPayloads[0].text.body, /Payment Ref: pay_live_receipt_777/)
+    })
+  } finally {
+    globalThis.fetch = origFetch
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

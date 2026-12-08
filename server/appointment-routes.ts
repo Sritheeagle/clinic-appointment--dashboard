@@ -298,6 +298,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
 
     try {
+      const requirePaymentBeforeConfirm = process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM === 'true'
       const result = await createConfirmedAppointment(prisma, {
         patientId: user.id,
         doctorId,
@@ -305,6 +306,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         appointmentDate,
         requestedStart,
         timeZone,
+        status: requirePaymentBeforeConfirm ? AppointmentStatus.PENDING : AppointmentStatus.CONFIRMED,
         ...(dependantDetails
           ? {
             dependantId: dependantDetails.id,

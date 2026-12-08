@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, getCachedApi } from '../api.js'
 
-const activeStatuses = ['IN_CONSULTATION', 'IN_QUEUE', 'CONFIRMED']
+const activeStatuses = ['IN_CONSULTATION', 'IN_QUEUE', 'CONFIRMED', 'PENDING']
 
 function localDateKey(date) {
   const year = date.getFullYear()
@@ -111,7 +111,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const payable = nextAppointments.filter(
       (entry) => (
         ['PENDING', 'CONFIRMED', 'IN_QUEUE'].includes(entry.status)
-        && ['PENDING', 'FAILED'].includes(entry.paymentStatus)
+        && ['PENDING', 'FAILED', 'CAPTURED'].includes(entry.paymentStatus)
       ),
     )
     if (payable.length > 0) {
@@ -295,7 +295,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const activeList = appointments.filter((entry) => activeStatuses.includes(entry.status))
     if (activeList.length === 0) return null
 
-    const priority = { IN_CONSULTATION: 0, IN_QUEUE: 1, CONFIRMED: 2 }
+    const priority = { IN_CONSULTATION: 0, IN_QUEUE: 1, CONFIRMED: 2, PENDING: 3 }
     return [...activeList].sort((a, b) => {
       const rankDiff = (priority[a.status] ?? 9) - (priority[b.status] ?? 9)
       if (rankDiff !== 0) return rankDiff
@@ -599,6 +599,14 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               {isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'PENDING')}
             </span>
           </strong>
+          {isPaid && (payRecord?.providerPaymentId || payRecord?.lastReconciledAt) && (
+            <span className="payment-link-note">
+              {payRecord.providerPaymentId ? `Receipt Ref: ${payRecord.providerPaymentId}` : 'Payment confirmed'}
+              {payRecord.lastReconciledAt
+                ? ` · ${formatTime(payRecord.lastReconciledAt, timeZone)}`
+                : ''}
+            </span>
+          )}
           {!isPaid && (
             <span className="payment-link-note">
               UPI ID: <code>{upiId}</code>{' '}

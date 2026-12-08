@@ -498,7 +498,7 @@ export async function reconcilePendingPayments(prisma: PrismaClient) {
         })
         if (result && !result.alreadyCaptured) {
           captured += 1
-          await sendPaymentConfirmedWhatsApp(result.appointment)
+          await sendPaymentConfirmedWhatsApp(result.appointment, result.payment)
         }
       } else if (gatewayState.status === 'cancelled' || gatewayState.status === 'expired') {
         await markPaymentFailed(prisma, {
@@ -525,11 +525,18 @@ async function sendPaymentConfirmedWhatsApp(
     tokenNumber: number
     startTime: Date
     appointmentDate: Date
+    consultationFeePaise?: number | null
     patientMobile?: string | null
     patient: { firstName: string; phone: string | null }
     doctor: { user: { firstName: string; lastName: string } }
     specialty: { name: string }
   } | null | undefined,
+  payment?: {
+    id?: string
+    providerPaymentId?: string | null
+    amountPaise?: number | null
+    lastReconciledAt?: Date | null
+  } | null,
 ) {
   if (!appointment) return
   const recipient = appointment.patientMobile || appointment.patient.phone
@@ -539,10 +546,19 @@ async function sendPaymentConfirmedWhatsApp(
   const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
   const dateStr = getClinicDateKey(appointment.appointmentDate, 'UTC')
   const timeStr = formatClinicTime(appointment.startTime, timeZone)
+  const paidPaise = payment?.amountPaise ?? appointment.consultationFeePaise ?? 0
+  const paymentRef = payment?.providerPaymentId || payment?.id || ''
+  const paidAt = formatClinicTime(payment?.lastReconciledAt ?? new Date(), timeZone)
+  const receiptDetails = [
+    paidPaise > 0 ? `Amount Paid: INR ${formatAmountInr(paidPaise)}` : null,
+    paymentRef ? `Payment Ref: ${paymentRef}` : null,
+    `Time: ${paidAt}`,
+  ].filter(Boolean).join('\n')
+
   await sendWhatsAppTextMessage(
     meta,
     recipient,
-    `Payment received! Your Carepoint OP appointment with Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name}) on ${dateStr} at ${timeStr} is now CONFIRMED.\nOP Token Number: #${appointment.tokenNumber}`,
+    `Payment Receipt · Carepoint Clinic\nStatus: PAID & OP CONFIRMED\nOP Token Number: #${appointment.tokenNumber}\nDoctor: Dr. ${appointment.doctor.user.firstName} ${appointment.doctor.user.lastName} (${appointment.specialty.name})\nSchedule: ${dateStr} at ${timeStr}${receiptDetails ? `\n${receiptDetails}` : ''}`,
   ).catch(() => undefined)
 }
 
@@ -590,7 +606,7 @@ export async function verifyAppointmentPaymentByStaff(
       providerPaymentId: existing.providerPaymentId || cleanRef || `desk_${randomUUID().slice(0, 12)}`,
     })
     if (confirmed && !confirmed.alreadyCaptured) {
-      await sendPaymentConfirmedWhatsApp(confirmed.appointment)
+      await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
     }
     return {
       payment: confirmed?.payment ?? existing,
@@ -642,7 +658,7 @@ export async function verifyAppointmentPaymentByStaff(
     return { payment, appointment: promotedAppointment }
   })
 
-  await sendPaymentConfirmedWhatsApp(createdResult.appointment)
+  await sendPaymentConfirmedWhatsApp(createdResult.appointment, createdResult.payment)
   return {
     payment: createdResult.payment,
     appointment: createdResult.appointment,
@@ -790,7 +806,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
           paymentId: payment.id,
           providerPaymentId,
         })
-        await sendPaymentConfirmedWhatsApp(confirmed?.appointment)
+        await sendPaymentConfirmedWhatsApp(confirmed?.appointment, confirmed?.payment ?? payment)
         response.json({
           status: 'CAPTURED',
           payment: confirmed?.payment ?? payment,
@@ -836,6 +852,11 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
     const signature = request.get('x-razorpay-signature')
     const rawBody = request.rawBody ?? Buffer.from(JSON.stringify(request.body ?? {}))
 
+    if (process.env.NODE_ENV === 'production' && !config.webhookSecret) {
+      response.status(503).json({ error: 'Payment webhook secret is not configured in production.' })
+      return
+    }
+
     if (config.webhookSecret) {
       if (!verifyHmacSha256Signature(rawBody, config.webhookSecret, signature)) {
         response.status(401).json({ error: 'Invalid payment webhook signature.' })
@@ -865,7 +886,7 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
         appointmentId,
       })
       if (confirmed && !confirmed.alreadyCaptured) {
-        await sendPaymentConfirmedWhatsApp(confirmed.appointment)
+        await sendPaymentConfirmedWhatsApp(confirmed.appointment, confirmed.payment)
       }
       response.json({ status: confirmed?.alreadyCaptured ? 'idempotent_duplicate' : 'confirmed' })
       return
