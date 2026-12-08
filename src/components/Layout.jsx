@@ -202,10 +202,24 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb">
-            <span>{sectionLabel}</span>
-            <Icon name="chevron" />
-            <strong>{activeNavLabel}</strong>
+          <div className="topbar-left">
+            <a
+              className="brand mobile-topbar-brand"
+              href={homePath}
+              aria-label="Carepoint home"
+              onClick={(event) => navigateTo(event, homePath)}
+            >
+              <span className="brand-mark" aria-hidden="true">
+                <span />
+                <span />
+              </span>
+              <span>carepoint<span className="brand-period">.</span></span>
+            </a>
+            <div className="breadcrumb">
+              <span>{sectionLabel}</span>
+              <Icon name="chevron" />
+              <strong>{activeNavLabel}</strong>
+            </div>
           </div>
           <div className="topbar-actions">
             {!isOnline && (
@@ -218,6 +232,27 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
             <button type="button" className="topbar-signout" onClick={onLogout}>Sign out</button>
           </div>
         </header>
+        <nav className="mobile-portal-nav" aria-label="Mobile workspace navigation">
+          {navigation.map((item) => (
+            <a
+              className={`mobile-nav-pill${item.active ? ' active' : ''}`}
+              href={item.path}
+              key={item.path}
+              aria-current={item.active ? 'page' : undefined}
+              onClick={(event) => navigateTo(event, item.path)}
+            >
+              {item.label}
+            </a>
+          ))}
+          <a
+            className={`mobile-nav-pill${settingsActive ? ' active' : ''}`}
+            href={settingsPath}
+            aria-current={settingsActive ? 'page' : undefined}
+            onClick={(event) => navigateTo(event, settingsPath)}
+          >
+            {settingsLabel}
+          </a>
+        </nav>
         {(!isOnline || queuedCount > 0 || syncNotice) && (
           <div className={`offline-sync-banner${!isOnline ? ' is-offline' : ''}`} role="status">
             <span>
