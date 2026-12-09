@@ -101,7 +101,7 @@ export function verifyPublicPaymentSignature(appointmentId: string, sig: string,
 export function buildPublicCheckoutUrl(appointmentId: string, environment = process.env) {
   const baseUrl = (
     environment.APP_PUBLIC_URL?.trim()
-    || 'https://clinic-appointment-dashboard-sable.vercel.app'
+    || 'https://clinic.srivoratech.in'
   ).replace(/\/+$/, '')
   const sig = buildPublicPaymentSignature(appointmentId, environment)
   return `${baseUrl}/pay/${appointmentId}?sig=${sig}`

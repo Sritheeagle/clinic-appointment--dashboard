@@ -1,4 +1,4 @@
-const ASSET_CACHE = 'carepoint-assets-v2'
+const ASSET_CACHE = 'carepoint-assets-v3'
 const API_CACHE = 'carepoint-api-v2'
 const CACHEABLE_GET_APIS = [
   '/api/specialties',

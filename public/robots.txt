@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin/
+Disallow: /doctor/
+Disallow: /pay/
+
+Sitemap: https://clinic.srivoratech.in/sitemap.xml

@@ -163,6 +163,21 @@ function App() {
   }, [])
 
   useEffect(() => {
+    const pageTitle = currentPath.startsWith('/admin')
+      ? 'Admin Operations | Carepoint Clinic'
+      : currentPath.startsWith('/doctor')
+        ? 'Doctor Portal | Carepoint Clinic'
+        : currentPath.startsWith('/queue')
+          ? 'Live Clinic Queue | Carepoint Clinic'
+          : currentPath.startsWith('/pay/')
+            ? 'OP Payment Checkout | Carepoint Clinic'
+            : currentPath.startsWith('/appointments') || currentPath === '/dashboard'
+              ? 'Patient OP Portal | Carepoint Clinic'
+              : 'Carepoint Clinic | Online OP Booking & Live Queue'
+    document.title = pageTitle
+  }, [currentPath])
+
+  useEffect(() => {
     let active = true
     const storedUser = readStoredSessionUser()
     const path = window.location.pathname
