@@ -160,6 +160,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     setPreferredDoctorId('')
     setSlotsStatus('loading')
     setSpecialtyId(nextSpecialtyId)
+    setSlotsRefreshTick((count) => count + 1)
   }
 
   function handleDateChange(nextDate, nextPreferredDoctorId = preferredDoctorId) {
@@ -167,6 +168,9 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     setPreferredDoctorId(nextPreferredDoctorId)
     setSlotsStatus(specialtyId && nextDate ? 'loading' : 'idle')
     setDate(nextDate)
+    if (specialtyId && nextDate) {
+      setSlotsRefreshTick((count) => count + 1)
+    }
   }
 
   useEffect(() => {
@@ -347,6 +351,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     setSpecialtyId(appointment.specialty?.id ?? specialtyId)
     setDate(nextDate)
     setSlotsStatus('loading')
+    setSlotsRefreshTick((count) => count + 1)
     onNavigate?.('/appointments')
   }
 
@@ -429,12 +434,15 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
       const forWhom = selectedDependant ? ` Patient: ${selectedDependant.fullName} (${selectedDependant.relationship}).` : ''
       setSelectedSlot(null)
       setRescheduleTarget(null)
+      const isPendingPayment = confirmedAppointment?.status === 'PENDING'
       setNotice(
         isRescheduling
           ? `Appointment rescheduled!${tokenLabel} Doctor: Dr. ${selectedSlot.doctorName}.`
-          : result.notificationQueued
-            ? `OP booking confirmed!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}. WhatsApp confirmation is queued.`
-            : `OP booking confirmed!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}.`,
+          : isPendingPayment
+            ? `OP slot held!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}. Complete Razorpay payment below to confirm your token.`
+            : result.notificationQueued
+              ? `OP booking confirmed!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}. WhatsApp confirmation is queued.`
+              : `OP booking confirmed!${tokenLabel}${forWhom} Doctor: Dr. ${selectedSlot.doctorName}.`,
       )
       await refreshAppointments()
       setSlotsRefreshTick((count) => count + 1)
@@ -979,6 +987,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               onClick={() => {
                 setRescheduleTarget(null)
                 setSelectedSlot(null)
+                setSlotsRefreshTick((count) => count + 1)
               }}
             >
               Cancel reschedule

@@ -132,7 +132,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     }
     if (user.role === 'DOCTOR') {
       initialRequests.push(
-        api('/api/doctors/me', { cacheTtlMs: 30_000 }).then((data) => {
+        api('/api/doctors/me', { force: true }).then((data) => {
           if (active) setDoctor(data.doctor)
         }),
       )

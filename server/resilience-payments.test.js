@@ -1578,3 +1578,54 @@ test('Public payment link safely falls back to working Vercel host until custom 
     }
   }
 })
+
+test('reconcilePendingPayments skips order_pending placeholders without tripping payment-gateway circuit breaker', async () => {
+  const prevEnv = {
+    RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID,
+    RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+  }
+  const { reconcilePendingPayments } = await import('./payments.ts')
+  const { paymentCircuitBreaker } = await import('./resilience.ts')
+  paymentCircuitBreaker.reset()
+  process.env.RAZORPAY_KEY_ID = 'rzp_test_reconcile_key'
+  process.env.RAZORPAY_KEY_SECRET = 'reconcile_secret_32_bytes_for_rzp'
+
+  let updateCalled = false
+  const prisma = {
+    payment: {
+      findMany: async () => [
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          appointmentId: '22222222-2222-4222-8222-222222222222',
+          provider: 'RAZORPAY',
+          providerOrderId: 'order_pending_abcdef123456',
+          status: 'PENDING',
+        },
+        {
+          id: '33333333-3333-4333-8333-333333333333',
+          appointmentId: '44444444-4444-4444-8444-444444444444',
+          provider: 'RAZORPAY',
+          providerOrderId: 'desk_ord_123456',
+          status: 'PENDING',
+        },
+      ],
+      update: async () => {
+        updateCalled = true
+      },
+    },
+  }
+
+  try {
+    const result = await reconcilePendingPayments(prisma)
+    assert.deepEqual(result, { checked: 0, captured: 0, failed: 0 })
+    assert.equal(updateCalled, false)
+    assert.equal(paymentCircuitBreaker.getSnapshot().state, 'CLOSED')
+    assert.equal(paymentCircuitBreaker.getSnapshot().consecutiveFailures, 0)
+  } finally {
+    paymentCircuitBreaker.reset()
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

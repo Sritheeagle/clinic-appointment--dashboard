@@ -44,6 +44,13 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
   const [slowConnect, setSlowConnect] = useState(false)
 
   useEffect(() => {
+    setPortal(initialPortal)
+    setMode('login')
+    setError('')
+    setRecoverySuccess('')
+  }, [initialPortal])
+
+  useEffect(() => {
     if (!busy) {
       setSlowConnect(false)
       return undefined
@@ -317,21 +324,34 @@ function AuthScreen({ initialPortal = 'patient', onAuthenticated, onSignInIntent
         )}
 
         <div className="auth-footer-links">
-          <div className="auth-switch-row">
-            <span>{mode === 'login' ? 'New patient?' : 'Already registered?'}</span>
-            <button
-              type="button"
-              className="portal-secondary-button"
-              onClick={() => {
-                setError('')
-                setRecoverySuccess('')
-                setMode(mode === 'login' ? 'register' : 'login')
-              }}
-            >
-              {mode === 'login' ? 'Create an account' : 'Back to sign in'}
-            </button>
-          </div>
-          {portal !== 'doctor' && (
+          {(portal === 'patient' || mode === 'register') ? (
+            <div className="auth-switch-row">
+              <span>{mode === 'login' ? 'New patient?' : 'Already registered?'}</span>
+              <button
+                type="button"
+                className="portal-secondary-button"
+                onClick={() => {
+                  setError('')
+                  setRecoverySuccess('')
+                  setMode(mode === 'login' ? 'register' : 'login')
+                }}
+              >
+                {mode === 'login' ? 'Create an account' : 'Back to sign in'}
+              </button>
+            </div>
+          ) : (
+            <div className="auth-switch-row">
+              <span>Booking an OP visit?</span>
+              <button
+                type="button"
+                className="portal-secondary-button"
+                onClick={() => selectPortal('patient')}
+              >
+                Patient Login
+              </button>
+            </div>
+          )}
+          {portal === 'patient' && (
             <div className="auth-switch-row">
               <span>Medical practitioner?</span>
               <button

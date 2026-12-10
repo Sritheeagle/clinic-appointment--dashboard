@@ -258,9 +258,11 @@ function App() {
   }
 
   if (!user) {
-    const initialPortal = currentPath === '/doctor/login' || currentPath === '/doctor/dashboard'
+    const initialPortal = currentPath.startsWith('/doctor')
       ? 'doctor'
-      : 'patient'
+      : currentPath.startsWith('/admin')
+        ? 'admin'
+        : 'patient'
 
     return (
       <Suspense fallback={<main className="auth-page"><LoadingView /></main>}>
@@ -271,13 +273,12 @@ function App() {
             if (portal === 'doctor') {
               void loadDoctorDashboard()
               navigate('/doctor/login', { replace: true })
+            } else if (portal === 'admin') {
+              void loadAdminPortal()
+              navigate('/admin/login', { replace: true })
             } else {
-              if (portal === 'admin') {
-                void loadAdminPortal()
-              } else {
-                void loadPatientPortal()
-              }
-              if (window.location.pathname === '/doctor/login') {
+              void loadPatientPortal()
+              if (window.location.pathname !== '/') {
                 navigate('/', { replace: true })
               }
             }

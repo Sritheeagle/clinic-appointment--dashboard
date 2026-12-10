@@ -274,13 +274,36 @@ export async function createRazorpayStandardOrder({
   }
 }
 
+function resolveRazorpayStatusEndpoint(providerOrderId?: string | null) {
+  if (!providerOrderId) return null
+  if (providerOrderId.startsWith('order_pending_') || providerOrderId.startsWith('desk_')) {
+    return null
+  }
+  if (providerOrderId.startsWith('order_')) {
+    return { apiPath: `/v1/orders/${providerOrderId}`, isOrder: true as const }
+  }
+  if (providerOrderId.startsWith('plink_')) {
+    return { apiPath: `/v1/payment_links/${providerOrderId}`, isOrder: false as const }
+  }
+  return null
+}
+
+class RazorpayClientHttpError extends Error {
+  readonly statusCode: number
+  constructor(statusCode: number, message: string) {
+    super(message)
+    this.name = 'RazorpayClientHttpError'
+    this.statusCode = statusCode
+  }
+}
+
 async function razorpayTls13Request<T>(
   config: { keyId: string; keySecret: string },
   method: 'GET' | 'POST',
   path: string,
   payload?: Record<string, unknown>,
 ): Promise<T> {
-  return paymentCircuitBreaker.execute(() => withExponentialBackoff(() => new Promise<T>((resolve, reject) => {
+  const sendOnce = () => new Promise<T>((resolve, reject) => {
     const body = payload ? JSON.stringify(payload) : undefined
     const auth = Buffer.from(`${config.keyId}:${config.keySecret}`).toString('base64')
     const req = https.request(
@@ -309,6 +332,8 @@ async function razorpayTls13Request<T>(
             } catch {
               reject(new Error('Invalid JSON response from Razorpay API.'))
             }
+          } else if (status >= 400 && status < 500) {
+            reject(new RazorpayClientHttpError(status, `Razorpay API returned HTTP ${status}: ${text.slice(0, 240)}`))
           } else {
             reject(new Error(`Razorpay API failed with HTTP ${status}: ${text.slice(0, 240)}`))
           }
@@ -323,7 +348,17 @@ async function razorpayTls13Request<T>(
 
     if (body) req.write(body)
     req.end()
-  }), { maxRetries: 2, baseDelayMs: 200 }))
+  })
+
+  return paymentCircuitBreaker.execute(() => withExponentialBackoff(sendOnce, {
+    maxRetries: 2,
+    baseDelayMs: 200,
+  })).catch((err) => {
+    if (err instanceof RazorpayClientHttpError) {
+      paymentCircuitBreaker.reset()
+    }
+    throw err
+  })
 }
 
 export async function initiateAppointmentPayment(
@@ -704,19 +739,31 @@ export async function reconcilePendingPayments(prisma: PrismaClient) {
     orderBy: { createdAt: 'asc' },
   })
 
+  let checked = 0
   let captured = 0
   let failed = 0
 
   for (const payment of pendingList) {
-    if (!payment.providerOrderId) continue
+    const endpoint = resolveRazorpayStatusEndpoint(payment.providerOrderId)
+    if (!endpoint) continue
+    checked += 1
     try {
       const gatewayState = await razorpayTls13Request<{
         status?: string
         payments?: Array<{ payment_id?: string; status?: string }>
-      }>(config, 'GET', `/v1/payment_links/${payment.providerOrderId}`)
+      }>(config, 'GET', endpoint.apiPath)
 
       if (gatewayState.status === 'paid') {
-        const providerPaymentId = gatewayState.payments?.[0]?.payment_id || `pay_${payment.providerOrderId}`
+        let providerPaymentId = gatewayState.payments?.[0]?.payment_id || ''
+        if (!providerPaymentId && endpoint.isOrder && payment.providerOrderId) {
+          const orderPayments = await razorpayTls13Request<{
+            items?: Array<{ id?: string; status?: string }>
+          }>(config, 'GET', `/v1/orders/${payment.providerOrderId}/payments`).catch(() => null)
+          providerPaymentId = orderPayments?.items?.find((p) => p.status === 'captured')?.id
+            || orderPayments?.items?.[0]?.id
+            || ''
+        }
+        providerPaymentId = providerPaymentId || `pay_${payment.providerOrderId}`
         const result = await confirmCapturedPayment(prisma, {
           paymentId: payment.id,
           providerPaymentId,
@@ -747,7 +794,7 @@ export async function reconcilePendingPayments(prisma: PrismaClient) {
     }
   }
 
-  return { checked: pendingList.length, captured, failed }
+  return { checked, captured, failed }
 }
 
 export function expandPhoneCandidates(rawPhones: Array<string | null | undefined>) {
@@ -1700,8 +1747,9 @@ export function createPaymentRouter(prisma: PrismaClient) {
     }
 
     const config = getRazorpayConfig()
-    if (!config.configured || payment.provider !== 'RAZORPAY' || !payment.providerOrderId) {
-      // Never trust client claim alone; require configured server gateway to verify external capture
+    const statusTarget = resolveRazorpayStatusEndpoint(payment.providerOrderId)
+    if (!config.configured || payment.provider !== 'RAZORPAY' || !statusTarget) {
+      // Never trust client claim alone; require configured server gateway & live Razorpay ID to verify capture
       await prisma.payment.update({
         where: { id: payment.id },
         data: { lastReconciledAt: new Date() },
@@ -1710,31 +1758,40 @@ export function createPaymentRouter(prisma: PrismaClient) {
         status: payment.status,
         payment,
         verifiedServerSide: false,
-        message: 'Waiting for gateway webhook confirmation. Your OP slot remains held.',
+        message: statusTarget
+          ? 'Waiting for gateway webhook confirmation. Your OP slot remains held.'
+          : 'Click PhonePe / Paytm / GPay or Online Banking above to complete payment.',
       })
       return
     }
 
     try {
-      const apiPath = payment.providerOrderId.startsWith('order_')
-        ? `/v1/orders/${payment.providerOrderId}`
-        : `/v1/payment_links/${payment.providerOrderId}`
       const gatewayState = await razorpayTls13Request<{
         status?: string
         payments?: Array<{ payment_id?: string }>
-      }>(config, 'GET', apiPath)
+      }>(config, 'GET', statusTarget.apiPath)
 
       if (gatewayState.status === 'paid') {
-        const providerPaymentId = gatewayState.payments?.[0]?.payment_id || `pay_${payment.providerOrderId}`
+        let providerPaymentId = gatewayState.payments?.[0]?.payment_id || ''
+        if (!providerPaymentId && statusTarget.isOrder && payment.providerOrderId) {
+          const orderPayments = await razorpayTls13Request<{
+            items?: Array<{ id?: string; status?: string }>
+          }>(config, 'GET', `/v1/orders/${payment.providerOrderId}/payments`).catch(() => null)
+          providerPaymentId = orderPayments?.items?.find((p) => p.status === 'captured')?.id
+            || orderPayments?.items?.[0]?.id
+            || ''
+        }
+        providerPaymentId = providerPaymentId || `pay_${payment.providerOrderId}`
         const confirmed = await confirmCapturedPayment(prisma, {
           paymentId: payment.id,
           providerPaymentId,
+          verificationSource: 'RAZORPAY_RECONCILE',
         })
         const extraRecipients = await resolveWhatsAppSessionPhonesForAppointment(prisma, [
           confirmed?.appointment?.patientMobile,
           confirmed?.appointment?.patient?.phone,
         ])
-        await sendPaymentConfirmedWhatsApp(confirmed?.appointment, confirmed?.payment ?? payment, extraRecipients)
+        await sendPaymentConfirmedWhatsApp(confirmed?.appointment, confirmed?.payment ?? payment, extraRecipients, prisma)
         response.json({
           status: 'CAPTURED',
           payment: confirmed?.payment ?? payment,
