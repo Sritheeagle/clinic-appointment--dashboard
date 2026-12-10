@@ -4,7 +4,7 @@ import { PrismaPg } from '@prisma/adapter-pg'
 import { PrismaClient } from '../server/generated/prisma/client.js'
 import { verifyPaymentsSchemaAndForeignKeys } from '../server/db-verify.js'
 
-const deployUrl = (process.env.DEPLOY_URL || 'https://clinic.srivoratech.in').replace(/\/$/, '')
+const deployUrl = (process.env.DEPLOY_URL || 'https://clinic-appointment-dashboard-sable.vercel.app').replace(/\/$/, '')
 const checkDb = process.env.VERIFY_DB === 'true'
 const checkRemote = process.env.VERIFY_REMOTE !== 'false'
 

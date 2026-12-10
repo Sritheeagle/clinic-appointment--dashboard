@@ -1,6 +1,6 @@
 import { AppointmentStatus, NotificationStatus, NotificationType, Prisma, type PrismaClient } from '../generated/prisma/client.js'
 import { prisma } from '../db.js'
-import { reconcilePendingPayments } from '../payments.js'
+import { probeCustomCheckoutDomain, reconcilePendingPayments } from '../payments.js'
 import { formatClinicTime, getClinicDateKey } from '../time.js'
 import {
   formatWhatsAppNotificationFallbackText,
@@ -267,12 +267,19 @@ export function startNotificationWorker() {
     }, 5_000)
     : null
 
+  if (process.env.NODE_ENV === 'production') {
+    void probeCustomCheckoutDomain().catch(() => undefined)
+  }
+
   const maintenanceTimer = setInterval(async () => {
     if (runningMaintenance) return
     runningMaintenance = true
     try {
       await scanUpcomingAppointmentReminders(prisma)
       await reconcilePendingPayments(prisma)
+      if (process.env.NODE_ENV === 'production') {
+        await probeCustomCheckoutDomain()
+      }
     } catch (error) {
       console.error('Scheduled reminder/payment reconciliation worker failed:', error)
     } finally {

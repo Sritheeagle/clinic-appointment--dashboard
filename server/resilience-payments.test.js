@@ -1533,3 +1533,48 @@ test('Payment retry after FAILED resets status, expires stale siblings on captur
     }
   }
 })
+
+test('Public payment link safely falls back to working Vercel host until custom domain healthz passes', async () => {
+  const prevEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    APP_PUBLIC_URL: process.env.APP_PUBLIC_URL,
+  }
+  const origFetch = globalThis.fetch
+  const {
+    buildPublicCheckoutUrl,
+    probeCustomCheckoutDomain,
+    setVerifiedCustomDomainForTest,
+  } = await import('./payments.ts')
+
+  try {
+    process.env.NODE_ENV = 'production'
+    process.env.APP_PUBLIC_URL = 'https://clinic.srivoratech.in'
+    setVerifiedCustomDomainForTest(null)
+
+    globalThis.fetch = async () => new Response('Cloudflare Error 1000', { status: 403 })
+    const failedProbe = await probeCustomCheckoutDomain('https://clinic.srivoratech.in')
+    assert.equal(failedProbe, false)
+    assert.match(
+      buildPublicCheckoutUrl('11111111-1111-4111-8111-111111111111'),
+      /^https:\/\/clinic-appointment-dashboard-sable\.vercel\.app\/pay\/11111111-1111-4111-8111-111111111111\?sig=/,
+    )
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ status: 'ok' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+    const okProbe = await probeCustomCheckoutDomain('https://clinic.srivoratech.in')
+    assert.equal(okProbe, true)
+    assert.match(
+      buildPublicCheckoutUrl('11111111-1111-4111-8111-111111111111'),
+      /^https:\/\/clinic\.srivoratech\.in\/pay\/11111111-1111-4111-8111-111111111111\?sig=/,
+    )
+  } finally {
+    globalThis.fetch = origFetch
+    setVerifiedCustomDomainForTest(null)
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

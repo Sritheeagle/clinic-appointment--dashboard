@@ -98,11 +98,52 @@ export function verifyPublicPaymentSignature(appointmentId: string, sig: string,
   return expectedBuf.length === providedBuf.length && timingSafeEqual(expectedBuf, providedBuf)
 }
 
+const fallbackWorkingCheckoutUrl = 'https://clinic-appointment-dashboard-sable.vercel.app'
+const customClinicCheckoutUrl = 'https://clinic.srivoratech.in'
+let verifiedCustomDomainUrl: string | null = null
+
+export function setVerifiedCustomDomainForTest(url: string | null) {
+  verifiedCustomDomainUrl = url ? url.replace(/\/+$/, '') : null
+}
+
+export async function probeCustomCheckoutDomain(
+  candidateUrl = process.env.APP_PUBLIC_URL?.trim() || customClinicCheckoutUrl,
+) {
+  const normalized = candidateUrl.replace(/\/+$/, '')
+  if (!normalized || normalized === fallbackWorkingCheckoutUrl) {
+    verifiedCustomDomainUrl = null
+    return false
+  }
+  try {
+    const response = await fetch(`${normalized}/api/healthz`, {
+      signal: AbortSignal.timeout(4_000),
+    })
+    if (!response.ok) {
+      verifiedCustomDomainUrl = null
+      return false
+    }
+    const payload = await response.json().catch(() => null) as { status?: string } | null
+    if (payload?.status === 'ok') {
+      verifiedCustomDomainUrl = normalized
+      return true
+    }
+  } catch {
+    // Domain DNS/TLS not ready yet; retain working fallback URL
+  }
+  verifiedCustomDomainUrl = null
+  return false
+}
+
 export function buildPublicCheckoutUrl(appointmentId: string, environment = process.env) {
-  const baseUrl = (
-    environment.APP_PUBLIC_URL?.trim()
-    || 'https://clinic.srivoratech.in'
-  ).replace(/\/+$/, '')
+  const explicitUrl = environment.APP_PUBLIC_URL?.trim().replace(/\/+$/, '')
+  let baseUrl = explicitUrl || fallbackWorkingCheckoutUrl
+  if (
+    environment === process.env
+    && process.env.NODE_ENV === 'production'
+    && (!explicitUrl || explicitUrl === customClinicCheckoutUrl)
+  ) {
+    baseUrl = verifiedCustomDomainUrl || fallbackWorkingCheckoutUrl
+  }
   const sig = buildPublicPaymentSignature(appointmentId, environment)
   return `${baseUrl}/pay/${appointmentId}?sig=${sig}`
 }
