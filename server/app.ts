@@ -129,6 +129,11 @@ export function createApp(database: PrismaClient = prisma) {
         return
       }
 
+      if (error.code === 'P2028' || error.code === 'P2034') {
+        response.status(409).json({ error: 'Concurrent queue update timed out. Please retry.' })
+        return
+      }
+
       if (error.code === 'P2025') {
         response.status(404).json({ error: 'Record not found.' })
         return

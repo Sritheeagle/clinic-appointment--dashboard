@@ -354,5 +354,5 @@ export async function createConfirmedAppointment(
       : false
 
     return { appointment, reused: false, notificationQueued }
-  })
+  }, { maxWait: 10_000, timeout: 15_000 })
 }

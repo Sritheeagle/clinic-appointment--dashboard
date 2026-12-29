@@ -169,17 +169,15 @@ export async function getDoctorSessionSnapshot(
     doctorQueueDay?: { findUnique?: (args: unknown) => Promise<{ delayBufferMinutes: number } | null> }
   }).doctorQueueDay
 
-  const [schedule, session, queueDay] = await Promise.all([
-    typeof scheduleClient?.findUnique === 'function'
-      ? scheduleClient.findUnique({ where: { doctorId_dayOfWeek: { doctorId, dayOfWeek: weekday } } }).catch(() => null)
-      : Promise.resolve(null),
-    typeof sessionClient?.findUnique === 'function'
-      ? sessionClient.findUnique({ where: { doctorId_sessionDate: { doctorId, sessionDate: queueDate } } }).catch(() => null)
-      : Promise.resolve(null),
-    typeof queueDayClient?.findUnique === 'function'
-      ? queueDayClient.findUnique({ where: { doctorId_queueDate: { doctorId, queueDate } }, select: { delayBufferMinutes: true } }).catch(() => null)
-      : Promise.resolve(null),
-  ])
+  const schedule = typeof scheduleClient?.findUnique === 'function'
+    ? await scheduleClient.findUnique({ where: { doctorId_dayOfWeek: { doctorId, dayOfWeek: weekday } } }).catch(() => null)
+    : null
+  const session = typeof sessionClient?.findUnique === 'function'
+    ? await sessionClient.findUnique({ where: { doctorId_sessionDate: { doctorId, sessionDate: queueDate } } }).catch(() => null)
+    : null
+  const queueDay = typeof queueDayClient?.findUnique === 'function'
+    ? await queueDayClient.findUnique({ where: { doctorId_queueDate: { doctorId, queueDate } }, select: { delayBufferMinutes: true } }).catch(() => null)
+    : null
 
   let scheduledStartAt: Date | null = session?.scheduledStartAt ?? null
   if (!scheduledStartAt && schedule?.startTime) {

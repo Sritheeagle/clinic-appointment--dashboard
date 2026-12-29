@@ -28,6 +28,10 @@ function configuredDatabase() {
 const databaseConfig = configuredDatabase()
 
 export const prisma = globalForPrisma.clinicPrisma ?? new PrismaClient({
+  transactionOptions: {
+    maxWait: 10_000,
+    timeout: 15_000,
+  },
   adapter: new PrismaPg({
     connectionString: databaseConfig.connectionString,
     ssl: databaseConfig.ssl,
