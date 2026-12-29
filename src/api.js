@@ -4,7 +4,34 @@ const responseCache = new Map()
 const inFlightGets = new Map()
 const maxCacheEntries = 100
 const offlineQueueStorageKey = 'carepoint_offline_queue_v1'
+const lastSyncStorageKey = 'carepoint_last_sync_at'
 const queueListeners = new Set()
+const syncListeners = new Set()
+let lastSyncAt = (typeof window !== 'undefined' && window.localStorage?.getItem(lastSyncStorageKey)) || ''
+
+function recordLastSyncAt() {
+  lastSyncAt = new Date().toISOString()
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(lastSyncStorageKey, lastSyncAt)
+    } catch {
+      // Ignore storage limits
+    }
+  }
+  for (const listener of syncListeners) {
+    listener(lastSyncAt)
+  }
+}
+
+export function getLastSyncAt() {
+  return lastSyncAt
+}
+
+export function subscribeLastSyncAt(listener) {
+  syncListeners.add(listener)
+  listener(lastSyncAt)
+  return () => syncListeners.delete(listener)
+}
 
 function readOfflineQueue() {
   if (typeof window === 'undefined' || !window.localStorage) return []
@@ -200,6 +227,7 @@ export async function api(path, options = {}) {
     }
 
     const payload = response.status === 204 ? null : await response.json()
+    recordLastSyncAt()
 
     if (!response.ok) {
       if (

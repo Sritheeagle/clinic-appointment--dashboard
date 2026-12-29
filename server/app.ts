@@ -7,9 +7,11 @@ import { Prisma, type PrismaClient } from './generated/prisma/client.js'
 import { createAdminRouter } from './admin-routes.js'
 import { createAppointmentRouter } from './appointment-routes.js'
 import { createAuthRouter } from './auth.js'
+import { getRedactedConfigInventory } from './config.js'
 import { prisma } from './db.js'
 import { type PaymentSchemaReport, verifyPaymentsSchemaAndForeignKeys } from './db-verify.js'
 import { createPaymentRouter, createPaymentWebhookRouter, createRazorpayCheckoutRouter } from './payments.js'
+import { createReceptionRouter } from './reception-routes.js'
 import { getResilienceStatus } from './resilience.js'
 import { createRateLimiters, requireMetaWebhookSignature } from './security.js'
 import { createWebhookRouter } from './webhooks.js'
@@ -61,8 +63,13 @@ export function createApp(database: PrismaClient = prisma) {
       }
     }
 
+    const cfg = getRedactedConfigInventory()
     response.json({
       status: 'ok',
+      releaseVersion: cfg.releaseVersion,
+      clinicSlug: cfg.clinicSlug,
+      whatsappMode: cfg.whatsappMode,
+      razorpayMode: cfg.razorpayMode,
       resilience: getResilienceStatus(),
       ...(databaseReport ? { database: databaseReport } : {}),
     })
@@ -72,6 +79,7 @@ export function createApp(database: PrismaClient = prisma) {
   app.use('/api/webhooks', requireMetaWebhookSignature, createWebhookRouter(database))
   app.use('/api/auth', createAuthRouter(database))
   app.use('/api/admin', apiLimiter, createAdminRouter(database))
+  app.use('/api/reception', apiLimiter, createReceptionRouter(database))
   app.use('/api/payments', apiLimiter, createPaymentRouter(database))
   app.use('/api', apiLimiter, createRazorpayCheckoutRouter(database))
   app.use('/api', apiLimiter, createAppointmentRouter(database))

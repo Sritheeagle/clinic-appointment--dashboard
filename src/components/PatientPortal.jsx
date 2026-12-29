@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, getCachedApi } from '../api.js'
+import { getSavedLanguage, t } from '../i18n.js'
 import UpiQrCheckoutCard from './UpiQrCheckoutCard.jsx'
 
 const activeStatuses = ['IN_CONSULTATION', 'IN_QUEUE', 'CONFIRMED', 'PENDING']
@@ -97,8 +98,25 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [now, setNow] = useState(() => Date.now())
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
+  const [lang, setLang] = useState(() => getSavedLanguage())
+  const [receiptData, setReceiptData] = useState(null)
   const slotsRequestIdRef = useRef(0)
   const lastAppointmentsRefreshRef = useRef(0)
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true)
+    const onOffline = () => setIsOnline(false)
+    const onLang = (ev) => setLang(ev.detail || getSavedLanguage())
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('carepoint:lang', onLang)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('carepoint:lang', onLang)
+    }
+  }, [])
 
   const refreshAppointments = useCallback(async ({ usePrefetchCache = false } = {}) => {
     const data = await api('/api/appointments', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined)
@@ -565,6 +583,80 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     }
   }
 
+  async function openPrintableReceipt(appointment) {
+    setError('')
+    try {
+      const res = await api(`/api/payments/receipt/${appointment.id}`)
+      setReceiptData(res.receipt)
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function requestDisruptionRefund(appointment) {
+    setCancellingId(appointment.id)
+    setError('')
+    setNotice('')
+    try {
+      await api(`/api/appointments/${appointment.id}/disruption-choice`, {
+        method: 'POST',
+        body: JSON.stringify({
+          choice: 'REFUND',
+          reason: 'Patient selected refund after doctor session cancellation',
+        }),
+      })
+      setNotice('Refund request created cleanly. Funds return to your original Razorpay payment method (or clinic cash desk).')
+      await refreshAppointments()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setCancellingId('')
+    }
+  }
+
+  async function withdrawAllConsent() {
+    setError('')
+    setNotice('')
+    try {
+      const res = await api('/api/auth/consent/withdraw', { method: 'POST' })
+      onUserUpdate(res.user)
+      setNotice('Messaging consent withdrawn cleanly.')
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function downloadPatientData() {
+    setError('')
+    try {
+      const data = await api('/api/auth/export-data')
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `carepoint-my-data-${today}.json`
+      anchor.click()
+      URL.revokeObjectURL(url)
+      setNotice('Personal booking archive downloaded.')
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  async function toggleDependantHistoryAccess(dep) {
+    setError('')
+    try {
+      const res = await api(`/api/dependants/${dep.id}/authorization`, {
+        method: 'PATCH',
+        body: JSON.stringify({ canViewHistory: !dep.canViewHistory }),
+      })
+      setDependants((curr) => curr.map((d) => (d.id === dep.id ? { ...d, ...res.dependant } : d)))
+      setNotice(`Updated clinical history visibility for ${dep.fullName}.`)
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
   async function updateConsent(event) {
     const consent = event.target.checked
     setError('')
@@ -582,19 +674,20 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   function shouldShowPaymentBox(appointment) {
     if (!appointment) return false
     if (['PENDING', 'CONFIRMED'].includes(appointment.status)) return true
-    return appointment.status === 'IN_QUEUE' && appointment.paymentStatus !== 'CAPTURED'
+    return appointment.status === 'IN_QUEUE' && !['CAPTURED', 'CASH_COLLECTED', 'WAIVED'].includes(appointment.paymentStatus)
   }
 
   function renderAppointmentPaymentBox(appointment) {
     const payRecord = paymentsByAppointmentId[appointment.id]
-    const isPaid = appointment.paymentStatus === 'CAPTURED' || payRecord?.status === 'CAPTURED'
+    const settledStatuses = ['CAPTURED', 'CASH_COLLECTED', 'WAIVED']
+    const isPaid = settledStatuses.includes(appointment.paymentStatus) || settledStatuses.includes(payRecord?.status)
     const payBusy = paymentBusyId === appointment.id
     const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || (appointment.isEmergency ? 500 : 200)
     const feeAmountLabel = `INR ${(feePaise / 100).toFixed(0)}`
     const feeRupeeLabel = `₹${(feePaise / 100).toFixed(0)}`
     const feeTypeLabel = appointment.isEmergency ? 'Emergency OP' : appointment.dependant ? 'Family OP' : 'Normal OP'
     const isRazorpay = payRecord?.provider === 'RAZORPAY'
-    const badgeLabel = isPaid ? 'CAPTURED' : (payRecord?.status || appointment.paymentStatus || 'PENDING')
+    const badgeLabel = appointment.paymentStatus || payRecord?.status || (isPaid ? 'CAPTURED' : 'PENDING')
     return (
       <div className="payment-inline-box">
         <div className="payment-inline-copy" style={{ width: '100%' }}>
@@ -614,7 +707,12 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 : ''}
             </span>
           )}
-          {!isPaid && (
+          {!isPaid && !isOnline && (
+            <div className="portal-error" role="status">
+              Offline mode — online Razorpay checkout requires an active connection.
+            </div>
+          )}
+          {!isPaid && isOnline && (
             <UpiQrCheckoutCard
               idKey={appointment.id}
               appointmentId={appointment.id}
@@ -709,6 +807,31 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                 <input id="patient-consent-settings" name="whatsappConsent" type="checkbox" checked={user.whatsappConsent} onChange={updateConsent} />
                 {user.whatsappConsent ? 'Enabled' : 'Disabled'}
               </label>
+              <div className="admin-list-row">
+                <div>
+                  <strong>Privacy &amp; data portability</strong>
+                  <span>Withdraw all WhatsApp alerts or export your personal booking summary.</span>
+                </div>
+                <div className="admin-row-actions">
+                  <button type="button" className="portal-secondary-button" onClick={downloadPatientData}>
+                    Download My Data
+                  </button>
+                  <button type="button" className="portal-danger-button" onClick={withdrawAllConsent}>
+                    Withdraw Consent
+                  </button>
+                </div>
+              </div>
+              {dependants.map((dep) => (
+                <div className="admin-list-row" key={dep.id}>
+                  <div>
+                    <strong>{dep.fullName} ({dep.relationship})</strong>
+                    <span>Caregiver history access: {dep.canViewHistory ? 'Authorized' : 'Restricted (Booking only)'}</span>
+                  </div>
+                  <button type="button" className="portal-secondary-button" onClick={() => toggleDependantHistoryAccess(dep)}>
+                    {dep.canViewHistory ? 'Restrict History' : 'Authorize History'}
+                  </button>
+                </div>
+              ))}
             </div>
           </div>
         </section>
@@ -784,7 +907,7 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
 
                 return (
                   <article className={`patient-appointment${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
-                    <div className="token-number">#{appointment.tokenNumber}</div>
+                    <div className="token-number">{appointment.tokenNumber ? `#${appointment.tokenNumber}` : 'HOLD'}</div>
                     <div className="patient-appointment-main">
                       <strong>
                         {appointment.specialty.name} · Dr. {appointment.doctor.user.firstName} {appointment.doctor.user.lastName}
@@ -801,6 +924,25 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                       {appointment.healthIssue && <small>Reported issue: {appointment.healthIssue}</small>}
                       {appointment.vitals && <small className="vitals-note">Vitals: {appointment.vitals}</small>}
                       {shouldShowPaymentBox(appointment) && renderAppointmentPaymentBox(appointment)}
+                      {appointment.historyRestrictedByCaregiverPolicy && (
+                        <small className="portal-muted">
+                          Clinical notes hidden — caregiver authorization covers booking only, not adult clinical history.
+                        </small>
+                      )}
+                      {appointment.disruptionStatus === 'DOCTOR_CANCELLED' && (
+                        <div className="portal-error" role="alert" style={{ marginTop: 6 }}>
+                          <strong>Doctor session cancelled</strong>
+                          {appointment.disruptionReason ? `: ${appointment.disruptionReason}` : '.'}
+                          <div className="payment-inline-actions" style={{ marginTop: 6 }}>
+                            <button type="button" className="portal-primary-button" onClick={() => startReschedule(appointment)}>
+                              Move to Next Slot (Reuse Payment)
+                            </button>
+                            <button type="button" className="portal-danger-button" onClick={() => requestDisruptionRefund(appointment)}>
+                              Request Refund
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {appointment.medicalHistory && (
                         <div className="consultation-sync-note">
                           <strong>Consultation notes ({appointment.medicalHistory.diagnosis})</strong>
@@ -816,6 +958,15 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                     <div className="patient-appointment-status">
                       <span className={`status-badge status-${appointment.status.toLowerCase()}`}>{appointment.status.replaceAll('_', ' ')}</span>
                       {isActiveWait && waitMinutes !== null && <span>Est. wait: {waitMinutes} min</span>}
+                      {['CONFIRMED', 'IN_QUEUE', 'IN_CONSULTATION', 'COMPLETED'].includes(appointment.status) && (
+                        <button
+                          type="button"
+                          className="portal-secondary-button touch-target"
+                          onClick={() => openPrintableReceipt(appointment)}
+                        >
+                          {t('printReceipt', lang)}
+                        </button>
+                      )}
                       {canCancel && (
                         <>
                           <button
@@ -848,13 +999,24 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
   }
 
   const targetTimeIso = activeTokenAppointment?.estimatedStartTime ?? activeTokenAppointment?.startTime ?? null
+  const sessionStatus = activeTokenAppointment?.doctorSession?.status ?? null
   const countdownText = activeTokenAppointment
-    ? (activeTokenAppointment.status === 'IN_CONSULTATION'
-      ? 'Now in consultation'
-      : formatCountdown(targetTimeIso, now))
+    ? (!isOnline
+      ? 'Paused (Offline)'
+      : sessionStatus === 'PAUSED'
+        ? t('doctorPaused', lang)
+        : sessionStatus === 'OFFLINE'
+          ? t('doctorOffline', lang)
+          : sessionStatus === 'CANCELLED'
+            ? t('doctorCancelled', lang)
+            : activeTokenAppointment.status === 'IN_CONSULTATION'
+              ? 'Now in consultation'
+              : activeTokenAppointment.status === 'PENDING' && !activeTokenAppointment.tokenNumber
+                ? 'Awaiting Payment'
+                : formatCountdown(targetTimeIso, now))
     : null
   const servingToken = activeTokenAppointment?.servingTokenNumber ?? null
-  const tokensAhead = activeTokenAppointment && servingToken !== null
+  const tokensAhead = activeTokenAppointment && servingToken !== null && activeTokenAppointment.tokenNumber
     ? Math.max(0, activeTokenAppointment.tokenNumber - servingToken)
     : null
   const progressPercent = activeTokenAppointment
@@ -871,8 +1033,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     <div className="portal-page" id="overview">
       <header className="portal-heading">
         <div>
-          <p className="eyebrow">PATIENT PORTAL</p>
-          <h1>Welcome, {user.firstName}</h1>
+          <p className="eyebrow">{t('patientPortalEyebrow', lang)}</p>
+          <h1>{t('welcome', lang)}, {user.firstName}</h1>
           <p>Choose your specialty, date, and doctor time.</p>
         </div>
         <button
@@ -884,11 +1046,41 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
         </button>
       </header>
 
+      {receiptData && (
+        <section className="portal-card" aria-label="OP Consultation Receipt" style={{ borderColor: '#166534' }}>
+          <div className="portal-section-heading">
+            <div>
+              <h2>OP Token &amp; Payment Receipt</h2>
+              <p>Receipt #{receiptData.receiptNumber} · Status: {receiptData.appointmentStatus} · Payment: {receiptData.paymentStatus}</p>
+            </div>
+            <div className="admin-row-actions">
+              <button type="button" className="portal-primary-button" onClick={() => window.print()}>
+                Print
+              </button>
+              <button type="button" className="portal-secondary-button" onClick={() => setReceiptData(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+          <dl className="booking-confirm-details">
+            <div><dt>Token</dt><dd>{receiptData.tokenNumber ? `#${receiptData.tokenNumber}` : 'HOLD'}</dd></div>
+            <div><dt>Patient</dt><dd>{receiptData.patientName}</dd></div>
+            <div><dt>Doctor</dt><dd>{receiptData.doctorName} ({receiptData.specialty})</dd></div>
+            <div><dt>Date &amp; Slot</dt><dd>{receiptData.appointmentDate} · {receiptData.slotTime}</dd></div>
+            <div><dt>Amount Paid</dt><dd>INR {(receiptData.amountPaise / 100).toFixed(2)} ({receiptData.paymentMethod})</dd></div>
+            {receiptData.transactionId && <div><dt>Reference</dt><dd>{receiptData.transactionId}</dd></div>}
+          </dl>
+        </section>
+      )}
+
       <section className="portal-card token-tracker-card" aria-label="Live token tracker">
         <div className="portal-section-heading">
           <div>
-            <h2>Live token tracker</h2>
-            <p>Real-time comparison against the doctor&apos;s active consultation token.</p>
+            <h2>{t('liveTokenTracker', lang)}</h2>
+            <p>
+              Real-time server projection shared across patient, doctor, and clinic desk.
+              {activeTokenAppointment?.etaUpdatedAt ? ` · Last updated ${formatTime(activeTokenAppointment.etaUpdatedAt, timeZone)}` : ''}
+            </p>
           </div>
           {activeTokenAppointment && (
             <span className={`status-badge status-${activeTokenAppointment.status.toLowerCase()}`}>
@@ -905,11 +1097,24 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           </div>
         ) : activeTokenAppointment ? (
           <>
+            {activeTokenAppointment.disruptionStatus === 'DOCTOR_CANCELLED' && (
+              <div className="portal-error" role="alert" style={{ marginBottom: 12 }}>
+                <strong>Doctor session cancelled:</strong> {activeTokenAppointment.disruptionReason || 'Clinic cancelled today\'s session.'}
+                <div className="payment-inline-actions" style={{ marginTop: 8 }}>
+                  <button type="button" className="portal-primary-button" onClick={() => startReschedule(activeTokenAppointment)}>
+                    Move to Next Open Slot (Reuse Payment)
+                  </button>
+                  <button type="button" className="portal-danger-button" onClick={() => requestDisruptionRefund(activeTokenAppointment)}>
+                    Request Refund
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="token-tracker-grid">
               <div className="token-stat-box">
                 <span>Your token</span>
                 <strong>
-                  #{activeTokenAppointment.tokenNumber}
+                  {activeTokenAppointment.tokenNumber ? `#${activeTokenAppointment.tokenNumber}` : 'HOLD'}
                   {activeTokenAppointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
                 </strong>
                 <small>
@@ -919,28 +1124,37 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               </div>
               <div className="token-stat-box">
                 <span>Doctor serving</span>
-                <strong>{servingToken !== null ? `#${servingToken}` : 'Starting soon'}</strong>
+                <strong>{servingToken !== null ? `#${servingToken}` : (sessionStatus === 'ONLINE' ? 'In clinic' : 'Not started')}</strong>
                 <small>
                   {activeTokenAppointment.status === 'IN_CONSULTATION'
                     ? 'You are with the doctor now'
-                    : tokensAhead !== null
-                      ? (tokensAhead === 0 ? 'You are next in line' : `${tokensAhead} token${tokensAhead === 1 ? '' : 's'} ahead`)
+                    : activeTokenAppointment.queuePosition
+                      ? `Queue position #${activeTokenAppointment.queuePosition}${tokensAhead !== null ? ` (${tokensAhead} ahead)` : ''}`
                       : `Scheduled ${formatTime(activeTokenAppointment.startTime, timeZone)}`}
                 </small>
               </div>
               <div className="token-stat-box">
-                <span>Live wait countdown</span>
+                <span>Approximate wait</span>
                 <strong className="countdown-readout">{countdownText ?? '—'}</strong>
                 <small>
-                  {targetTimeIso
-                    ? `Est. start ${formatTime(targetTimeIso, timeZone)}`
-                    : 'Waiting for queue estimate'}
+                  {activeTokenAppointment.etaRangeMin !== undefined && activeTokenAppointment.etaRangeMax !== undefined
+                    ? `Approx. ${activeTokenAppointment.etaRangeMin}–${activeTokenAppointment.etaRangeMax} min${activeTokenAppointment.doctorSession?.delayMinutes > 0 ? ` (includes ${activeTokenAppointment.doctorSession.delayMinutes} min doctor delay)` : ''}`
+                    : targetTimeIso
+                      ? `Scheduled ${formatTime(targetTimeIso, timeZone)}`
+                      : 'Waiting for queue estimate'}
                 </small>
               </div>
             </div>
             <div className="token-progress-track" aria-hidden="true">
               <div className="token-progress-fill" style={{ width: `${progressPercent}%` }} />
             </div>
+            {activeTokenAppointment.tokenNumber && (
+              <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="button" className="portal-secondary-button" onClick={() => openPrintableReceipt(activeTokenAppointment)}>
+                  {t('printReceipt', lang)}
+                </button>
+              </div>
+            )}
             {shouldShowPaymentBox(activeTokenAppointment) && (
               <>
                 {renderAppointmentPaymentBox(activeTokenAppointment)}

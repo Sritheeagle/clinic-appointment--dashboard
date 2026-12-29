@@ -1,20 +1,20 @@
 import { createApp } from './app.js'
+import { validateStartupEnvironment } from './config.js'
 import { prisma } from './db.js'
 import { getMetaConfiguration } from './notifications/meta-whatsapp.js'
 import { startNotificationWorker } from './notifications/worker.js'
 
 const port = Number(process.env.PORT ?? 3001)
-const jwtSecret = process.env.JWT_SECRET
+const startupInventory = validateStartupEnvironment()
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PORT must be an integer between 1 and 65535.')
 }
 
-if (!jwtSecret || Buffer.byteLength(jwtSecret) < 32) {
-  throw new Error('JWT_SECRET must contain at least 32 bytes.')
-}
-
 getMetaConfiguration()
+console.info(
+  `Clinic config validated (${startupInventory.clinicSlug}, release=${startupInventory.releaseVersion}, payment=${startupInventory.razorpayMode}, whatsapp=${startupInventory.whatsappMode}).`,
+)
 
 const app = createApp()
 if (process.env.NODE_ENV === 'production') {

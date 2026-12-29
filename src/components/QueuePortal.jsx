@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, getCachedApi } from '../api.js'
+import { getSavedLanguage, t } from '../i18n.js'
 
 const refreshIntervalMs = 5_000
 const customTemplatesStorageKey = 'clinic_custom_rx_templates'
@@ -71,6 +72,8 @@ function getPatientDisplayName(appointment) {
 
 function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [queue, setQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.queue ?? [])
+  const [pendingHolds, setPendingHolds] = useState(() => getCachedApi('/api/queue/today', 15_000)?.pendingHolds ?? [])
+  const [doctorSessions, setDoctorSessions] = useState(() => getCachedApi('/api/queue/today', 15_000)?.doctorSessions ?? {})
   const [completedVisits, setCompletedVisits] = useState(() => getCachedApi('/api/queue/today', 15_000)?.completedVisits ?? [])
   const [upcomingQueue, setUpcomingQueue] = useState(() => getCachedApi('/api/queue/today', 15_000)?.upcomingQueue ?? [])
   const [helpDeskTickets, setHelpDeskTickets] = useState([])
@@ -91,6 +94,34 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
   const [returningPatientAlert, setReturningPatientAlert] = useState('')
   const [callingNext, setCallingNext] = useState(false)
   const [callNextNotice, setCallNextNotice] = useState('')
+  const [sessionBusy, setSessionBusy] = useState(false)
+  const [lang, setLang] = useState(() => getSavedLanguage())
+  const [elapsedTickMs, setElapsedTickMs] = useState(() => Date.now())
+  const [walkInOpen, setWalkInOpen] = useState(false)
+  const [doctorsCatalog, setDoctorsCatalog] = useState([])
+  const [patientQuery, setPatientQuery] = useState('')
+  const [patientMatches, setPatientMatches] = useState([])
+  const [selectedPatient, setSelectedPatient] = useState(null)
+  const [walkInForm, setWalkInForm] = useState(() => ({
+    firstName: '',
+    lastName: '',
+    phone: '',
+    gender: 'Female',
+    age: '30',
+    doctorId: '',
+    date: new Date().toISOString().slice(0, 10),
+    slotTime: '',
+    useWalkIn: true,
+    source: 'WALKIN',
+    paymentMethod: 'CASH',
+    amountInr: '',
+    waiverReason: '',
+    healthIssue: '',
+  }))
+  const [walkInSlots, setWalkInSlots] = useState([])
+  const [walkInBusy, setWalkInBusy] = useState(false)
+  const [receiptData, setReceiptData] = useState(null)
+  const [outageSheet, setOutageSheet] = useState(null)
   const [customTemplates, setCustomTemplates] = useState(() => loadCustomTemplates())
   const [templateNameDraft, setTemplateNameDraft] = useState('')
   const [dictationField, setDictationField] = useState('symptoms')
@@ -102,20 +133,62 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
 
   const prescriptionTemplates = [...defaultPrescriptionTemplates, ...customTemplates]
 
+  useEffect(() => {
+    const onLang = (event) => setLang(event.detail === 'te' ? 'te' : 'en')
+    window.addEventListener('carepoint:lang', onLang)
+    const tickTimer = setInterval(() => setElapsedTickMs(Date.now()), 15_000)
+    return () => {
+      window.removeEventListener('carepoint:lang', onLang)
+      clearInterval(tickTimer)
+    }
+  }, [])
+
   const refresh = useCallback(async ({ usePrefetchCache = false } = {}) => {
     const requests = [
       api('/api/queue/today', usePrefetchCache ? { cacheTtlMs: 4_000 } : undefined),
       user.role === 'STAFF'
         ? api('/api/help-desk').catch(() => ({ tickets: [] }))
         : Promise.resolve(null),
+      ['STAFF', 'ADMIN'].includes(user.role)
+        ? api('/api/specialties', { cacheTtlMs: 30_000 }).catch(() => null)
+        : Promise.resolve(null),
     ]
-    const [data, helpDeskData] = await Promise.all(requests)
+    const [data, helpDeskData, specialtiesData] = await Promise.all(requests)
     hasQueueDataRef.current = true
     setQueue(data.queue)
+    setPendingHolds(data.pendingHolds ?? [])
+    setDoctorSessions(data.doctorSessions ?? {})
     setCompletedVisits(data.completedVisits ?? [])
     setUpcomingQueue(data.upcomingQueue ?? [])
     if (helpDeskData?.tickets) {
       setHelpDeskTickets(helpDeskData.tickets)
+    }
+    if (specialtiesData?.specialties?.length) {
+      const dateKey = new Date().toISOString().slice(0, 10)
+      const slotGroups = await Promise.all(
+        specialtiesData.specialties.map((spec) =>
+          api(`/api/slots?specialtyId=${encodeURIComponent(spec.id)}&date=${encodeURIComponent(dateKey)}`)
+            .then((res) => (res.doctors ?? []).map((doc) => ({
+              id: doc.doctorId,
+              specialtyId: spec.id,
+              specialtyName: spec.name,
+              user: { firstName: doc.doctorName?.replace(/^Dr\.\s*/i, '') || 'Doctor', lastName: '' },
+              availableSlots: doc.availableSlots ?? [],
+            })))
+            .catch(() => []),
+        ),
+      )
+      const flattened = slotGroups.flat()
+      setDoctorsCatalog(flattened)
+      setWalkInForm((current) => {
+        if (current.doctorId || flattened.length === 0) return current
+        return {
+          ...current,
+          doctorId: flattened[0].id,
+          slotTime: flattened[0].availableSlots[0]?.startTime ?? '',
+        }
+      })
+      setWalkInSlots(flattened[0]?.availableSlots ?? [])
     }
     setRefreshedAt(data.refreshedAt)
     setTimeZone(data.timeZone)
@@ -315,6 +388,181 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     setDictationStatus(`Listening for ${dictationField}…`)
   }
 
+  async function changeDoctorSession(nextStatus) {
+    setSessionBusy(true)
+    setError('')
+    try {
+      await api('/api/doctor/session/status', {
+        method: 'POST',
+        body: JSON.stringify({ status: nextStatus }),
+      })
+      setCallNextNotice(`Doctor session marked ${nextStatus}.`)
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setSessionBusy(false)
+    }
+  }
+
+  async function skipPatient(appointment) {
+    setBusyId(appointment.id)
+    setError('')
+    try {
+      const result = await api(`/api/appointments/${appointment.id}/skip`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Skipped during active OP call' }),
+      })
+      setCallNextNotice(`Skipped #${appointment.tokenNumber} (${getPatientDisplayName(appointment)}) — grace window active until ${result.graceExpiresAt ? formatTime(result.graceExpiresAt, timeZone) : 'clinic threshold'}.`)
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function requeuePatient(appointment) {
+    setBusyId(appointment.id)
+    setError('')
+    try {
+      const result = await api(`/api/appointments/${appointment.id}/requeue`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Patient returned to clinic' }),
+      })
+      setCallNextNotice(
+        result.withinGrace
+          ? `Requeued #${appointment.tokenNumber} within grace period.`
+          : `Requeued #${appointment.tokenNumber} fairly behind checked-in waiting patients.`,
+      )
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function searchWalkInPatients(queryText) {
+    setPatientQuery(queryText)
+    if (queryText.trim().length < 2) {
+      setPatientMatches([])
+      return
+    }
+    try {
+      const res = await api(`/api/reception/patients/search?q=${encodeURIComponent(queryText.trim())}`)
+      setPatientMatches(res.patients ?? [])
+    } catch {
+      setPatientMatches([])
+    }
+  }
+
+  async function loadWalkInSlots(doctorId, date) {
+    const docEntry = doctorsCatalog.find((d) => d.id === doctorId)
+    if (!docEntry?.specialtyId || !date) {
+      setWalkInSlots([])
+      return
+    }
+    try {
+      const data = await api(`/api/slots?specialtyId=${encodeURIComponent(docEntry.specialtyId)}&date=${encodeURIComponent(date)}`)
+      const matchedDoc = (data.doctors ?? []).find((d) => d.doctorId === doctorId)
+      const available = matchedDoc?.availableSlots ?? []
+      setWalkInSlots(available)
+      setWalkInForm((current) => ({ ...current, slotTime: available[0]?.startTime ?? '' }))
+    } catch {
+      setWalkInSlots([])
+    }
+  }
+
+  async function submitWalkInBooking(event) {
+    event.preventDefault()
+    setWalkInBusy(true)
+    setError('')
+    try {
+      const fullName = selectedPatient?.fullName
+        || `${walkInForm.firstName.trim()} ${walkInForm.lastName.trim()}`.trim()
+      if (!selectedPatient && !walkInForm.firstName.trim()) {
+        throw new Error('Enter patient first name or select an existing patient.')
+      }
+      const docEntry = doctorsCatalog.find((d) => d.id === walkInForm.doctorId) ?? doctorsCatalog[0]
+      if (!docEntry?.specialtyId) {
+        throw new Error('Select a doctor before creating a walk-in OP.')
+      }
+
+      const selectedSlot = walkInForm.useWalkIn ? walkInSlots[0]?.startTime : walkInForm.slotTime
+      const booking = await api('/api/reception/bookings', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(selectedPatient?.userId ? { patientUserId: selectedPatient.userId } : {}),
+          ...(selectedPatient?.patientProfileId ? { patientProfileId: selectedPatient.patientProfileId } : {}),
+          fullName,
+          ...(walkInForm.phone.trim() ? { contactPhone: walkInForm.phone.trim() } : {}),
+          gender: walkInForm.gender,
+          age: Number(walkInForm.age) || 30,
+          specialtyId: docEntry.specialtyId,
+          doctorId: docEntry.id,
+          appointmentDate: walkInForm.date,
+          ...(selectedSlot ? { startTime: selectedSlot } : {}),
+          source: walkInForm.source === 'PHONE' ? 'PHONE' : 'WALKIN',
+          paymentMethod: walkInForm.paymentMethod,
+          waiverReason: walkInForm.waiverReason || undefined,
+          healthIssue: walkInForm.healthIssue || 'Walk-in OP consultation',
+          idempotencyKey: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        }),
+      })
+      setCallNextNotice(`Desk booking created: Token #${booking.appointment.tokenNumber ?? 'HOLD'} (${booking.appointment.status}).`)
+      setWalkInOpen(false)
+      setSelectedPatient(null)
+      setPatientQuery('')
+      setPatientMatches([])
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setWalkInBusy(false)
+    }
+  }
+
+  async function collectDeskPayment(appointment, method = 'CASH') {
+    setBusyId(appointment.id)
+    setError('')
+    try {
+      const res = await api(`/api/reception/payments/${appointment.id}/collect`, {
+        method: 'POST',
+        body: JSON.stringify({ method }),
+      })
+      setCallNextNotice(`Recorded ${method.replaceAll('_', ' ')} — Token #${res.appointment.tokenNumber} confirmed (Receipt: ${res.payment.receiptNumber}).`)
+      await refresh()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function openReceipt(appointmentId) {
+    setBusyId(appointmentId)
+    setError('')
+    try {
+      const data = await api(`/api/reception/receipt/${appointmentId}`)
+      setReceiptData(data.receipt)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function loadOutageSheet() {
+    setError('')
+    try {
+      const data = await api('/api/reception/outage-sheet')
+      setOutageSheet(data)
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
   async function changeStatus(appointment, status) {
     setBusyId(appointment.id)
     setError('')
@@ -512,8 +760,8 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     <div className="portal-page" id="overview">
       <header className="portal-heading">
         <div>
-          <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'STAFF PORTAL'}</p>
-          <h1>{view === 'queue' ? 'Active patient queue' : 'Doctor dashboard'}</h1>
+          <p className="eyebrow">{user.role === 'DOCTOR' ? 'DOCTOR PORTAL' : 'RECEPTION & STAFF PORTAL'}</p>
+          <h1>{view === 'queue' ? 'Active patient queue' : user.role === 'DOCTOR' ? 'Doctor dashboard' : 'Reception & Queue Desk'}</h1>
           <p>Queue updates refresh every 5 seconds. Status changes are saved immediately.</p>
         </div>
         <div className="queue-heading-actions">
@@ -522,12 +770,36 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
               <button
                 type="button"
                 className="portal-primary-button"
-                disabled={callingNext || !queue.some((entry) => ['CONFIRMED', 'IN_QUEUE'].includes(entry.status))}
+                disabled={callingNext || inConsultationCount > 0 || !queue.some((entry) => ['CONFIRMED', 'IN_QUEUE'].includes(entry.status))}
                 onClick={callNextPatient}
               >
                 {callingNext ? 'Calling next…' : 'Call Next Patient'}
               </button>
               <a className="portal-secondary-button" href="/api/doctor/export">Export to Excel/CSV</a>
+            </>
+          )}
+          {['STAFF', 'ADMIN'].includes(user.role) && (
+            <>
+              <button
+                type="button"
+                className="portal-primary-button"
+                onClick={() => {
+                  const next = !walkInOpen
+                  setWalkInOpen(next)
+                  if (next && walkInForm.doctorId) {
+                    loadWalkInSlots(walkInForm.doctorId, walkInForm.date)
+                  }
+                }}
+              >
+                {walkInOpen ? 'Close Desk Booking' : t('walkInBooking', lang)}
+              </button>
+              <button
+                type="button"
+                className="portal-secondary-button"
+                onClick={loadOutageSheet}
+              >
+                {t('outageSheet', lang)}
+              </button>
             </>
           )}
           {doctor && (
@@ -538,6 +810,248 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           )}
         </div>
       </header>
+
+      {user.role === 'DOCTOR' && doctor && (() => {
+        const sessionInfo = doctorSessions[doctor.id]
+        const sessionStatus = sessionInfo?.status ?? 'NOT_STARTED'
+        const activeConsult = queue.find((entry) => entry.status === 'IN_CONSULTATION')
+        const nextEligible = queue.find((entry) => ['CONFIRMED', 'IN_QUEUE'].includes(entry.status))
+        return (
+          <section className="portal-card session-attendance-bar" aria-label="Doctor session status & next up">
+            <div className="portal-section-heading">
+              <div>
+                <h2>
+                  Session: <span className={`status-badge status-${sessionStatus === 'ONLINE' ? 'confirmed' : sessionStatus === 'CANCELLED' ? 'cancelled' : 'pending'}`}>{sessionStatus.replaceAll('_', ' ')}</span>
+                  {sessionInfo?.delayMinutes > 0 && <span className="delay-pill">+{sessionInfo.delayMinutes}m delay</span>}
+                </h2>
+                <p>
+                  {sessionInfo?.actualStartAt
+                    ? `Started at ${formatTime(sessionInfo.actualStartAt, timeZone)}`
+                    : sessionInfo?.scheduledStartAt
+                      ? `Scheduled for ${formatTime(sessionInfo.scheduledStartAt, timeZone)} — mark Online when ready`
+                      : 'Start your session online so waiting ETAs sync across dashboards.'}
+                </p>
+              </div>
+              <div className="queue-actions">
+                <button type="button" className="portal-primary-button" disabled={sessionBusy || sessionStatus === 'ONLINE'} onClick={() => changeDoctorSession('ONLINE')}>Start / Online</button>
+                <button type="button" className="portal-secondary-button" disabled={sessionBusy || sessionStatus === 'PAUSED'} onClick={() => changeDoctorSession('PAUSED')}>Pause</button>
+                <button type="button" className="portal-secondary-button" disabled={sessionBusy || sessionStatus === 'OFFLINE'} onClick={() => changeDoctorSession('OFFLINE')}>Offline</button>
+              </div>
+            </div>
+            <div className="now-next-strip">
+              <div className="now-next-box">
+                <small>NOW IN CONSULTATION</small>
+                <strong>{activeConsult ? `#${activeConsult.tokenNumber} ${getPatientDisplayName(activeConsult)}` : 'None'}</strong>
+                {activeConsult?.consultationStartedAt && (
+                  <span>{Math.max(1, Math.round((elapsedTickMs - new Date(activeConsult.consultationStartedAt).getTime()) / 60000))} min elapsed</span>
+                )}
+              </div>
+              <div className="now-next-box">
+                <small>NEXT ELIGIBLE</small>
+                <strong>{nextEligible ? `#${nextEligible.tokenNumber} ${getPatientDisplayName(nextEligible)}` : 'Queue clear'}</strong>
+                {nextEligible && <span>{nextEligible.status.replaceAll('_', ' ')} · {nextEligible.source || 'WEB'}</span>}
+              </div>
+            </div>
+          </section>
+        )
+      })()}
+
+      {walkInOpen && ['STAFF', 'ADMIN'].includes(user.role) && (
+        <section className="portal-card" aria-label="Reception walk-in booking">
+          <div className="portal-section-heading">
+            <div>
+              <h2>{t('walkInBooking', lang)}</h2>
+              <p>Register walk-in or phone OP without requiring patient email or smartphone.</p>
+            </div>
+          </div>
+          <form className="record-form" onSubmit={submitWalkInBooking}>
+            <div className="patient-search-box">
+              <label htmlFor="walkin-search">
+                Search existing patient (name or phone)
+                <input
+                  id="walkin-search"
+                  type="text"
+                  value={patientQuery}
+                  placeholder="Type name or phone number..."
+                  onChange={(event) => searchWalkInPatients(event.target.value)}
+                />
+              </label>
+              {patientMatches.length > 0 && (
+                <div className="patient-match-list">
+                  {patientMatches.map((match) => (
+                    <button
+                      key={match.id}
+                      type="button"
+                      className={`specialty-choice${selectedPatient?.id === match.id ? ' selected' : ''}`}
+                      onClick={() => {
+                        setSelectedPatient(match)
+                        setWalkInForm((curr) => ({
+                          ...curr,
+                          firstName: match.firstName,
+                          lastName: match.lastName,
+                          phone: match.phone || '',
+                        }))
+                      }}
+                    >
+                      {match.fullName} {match.phone ? `(${match.phone})` : '(No phone)'}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {selectedPatient && (
+                <p className="portal-success">
+                  Selected: <strong>{selectedPatient.fullName}</strong>{' '}
+                  <button type="button" className="portal-secondary-button" onClick={() => setSelectedPatient(null)}>Clear</button>
+                </p>
+              )}
+            </div>
+
+            {!selectedPatient && (
+              <div className="form-row-grid">
+                <label>
+                  First name
+                  <input type="text" required value={walkInForm.firstName} onChange={(e) => setWalkInForm((c) => ({ ...c, firstName: e.target.value }))} />
+                </label>
+                <label>
+                  Last name
+                  <input type="text" value={walkInForm.lastName} onChange={(e) => setWalkInForm((c) => ({ ...c, lastName: e.target.value }))} />
+                </label>
+                <label>
+                  Phone (optional)
+                  <input type="text" placeholder="+91..." value={walkInForm.phone} onChange={(e) => setWalkInForm((c) => ({ ...c, phone: e.target.value }))} />
+                </label>
+                <label>
+                  Age
+                  <input type="number" min="1" max="120" value={walkInForm.age} onChange={(e) => setWalkInForm((c) => ({ ...c, age: e.target.value }))} />
+                </label>
+              </div>
+            )}
+
+            <div className="form-row-grid">
+              <label>
+                Doctor
+                <select
+                  value={walkInForm.doctorId}
+                  onChange={(e) => {
+                    const nextDoc = e.target.value
+                    setWalkInForm((c) => ({ ...c, doctorId: nextDoc }))
+                    loadWalkInSlots(nextDoc, walkInForm.date)
+                  }}
+                >
+                  {doctorsCatalog.map((doc) => (
+                    <option key={doc.id} value={doc.id}>Dr. {doc.user.firstName} {doc.user.lastName} ({doc.specialtyName})</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Date
+                <input
+                  type="date"
+                  value={walkInForm.date}
+                  onChange={(e) => {
+                    const nextDate = e.target.value
+                    setWalkInForm((c) => ({ ...c, date: nextDate }))
+                    loadWalkInSlots(walkInForm.doctorId, nextDate)
+                  }}
+                />
+              </label>
+              <label>
+                Source Channel
+                <select value={walkInForm.source} onChange={(e) => setWalkInForm((c) => ({ ...c, source: e.target.value }))}>
+                  <option value="WALKIN">Walk-in Desk</option>
+                  <option value="PHONE">Phone Call</option>
+                </select>
+              </label>
+              <label>
+                Payment Mode
+                <select value={walkInForm.paymentMethod} onChange={(e) => setWalkInForm((c) => ({ ...c, paymentMethod: e.target.value }))}>
+                  <option value="CASH">Cash Collected (Issue Token)</option>
+                  <option value="PAY_AT_CLINIC">Pay at Clinic Hold</option>
+                  <option value="WAIVED">Authorized Fee Waiver</option>
+                </select>
+              </label>
+              <label>
+                Slot ({walkInSlots.length} open)
+                <select value={walkInForm.slotTime} onChange={(e) => setWalkInForm((c) => ({ ...c, slotTime: e.target.value, useWalkIn: false }))}>
+                  {walkInSlots.length === 0 ? (
+                    <option value="">Next available walk-in</option>
+                  ) : walkInSlots.map((slot) => (
+                    <option key={slot.startTime} value={slot.startTime}>{formatTime(slot.startTime, timeZone)}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Brief issue / notes
+                <input type="text" placeholder="Fever / Checkup" value={walkInForm.healthIssue} onChange={(e) => setWalkInForm((c) => ({ ...c, healthIssue: e.target.value }))} />
+              </label>
+            </div>
+
+            {walkInForm.paymentMethod === 'WAIVED' && (
+              <label>
+                Waiver Reason
+                <input type="text" required placeholder="Staff / Senior / Follow-up waiver" value={walkInForm.waiverReason} onChange={(e) => setWalkInForm((c) => ({ ...c, waiverReason: e.target.value }))} />
+              </label>
+            )}
+
+            <div className="queue-actions">
+              <button type="submit" className="portal-primary-button" disabled={walkInBusy}>
+                {walkInBusy ? 'Creating OP Token…' : 'Create Desk Booking'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {receiptData && (
+        <section className="portal-card receipt-print-card" role="dialog" aria-label="OP Token and Receipt">
+          <div className="portal-section-heading">
+            <div>
+              <h2>{receiptData.clinicName} — OP Token Receipt</h2>
+              <p>Receipt #{receiptData.receiptNumber} · Issued {formatTime(receiptData.issuedAt, timeZone)}</p>
+            </div>
+            <div className="queue-actions">
+              <button type="button" className="portal-primary-button" onClick={() => window.print()}>{t('printReceipt', lang)}</button>
+              <button type="button" className="portal-secondary-button" onClick={() => setReceiptData(null)}>Close</button>
+            </div>
+          </div>
+          <div className="receipt-grid">
+            <div><strong>Token Number:</strong> #{receiptData.tokenNumber ?? 'PENDING'}</div>
+            <div><strong>Patient:</strong> {receiptData.patientName}</div>
+            <div><strong>Doctor:</strong> {receiptData.doctorName} ({receiptData.specialty})</div>
+            <div><strong>Appointment Time:</strong> {formatDate(receiptData.appointmentDate)} · {formatTime(receiptData.startTime, timeZone)}</div>
+            <div><strong>Method:</strong> {receiptData.paymentMethod}</div>
+            <div><strong>Amount Paid:</strong> INR {(Number(receiptData.amountPaise || 0) / 100).toFixed(2)}</div>
+            <div><strong>Booking Status:</strong> {receiptData.bookingStatus}</div>
+            <div><strong>Source:</strong> {receiptData.source}</div>
+          </div>
+        </section>
+      )}
+
+      {outageSheet && (
+        <section className="portal-card receipt-print-card" aria-label="Outage fallback sheet">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Paper-First Outage Roster Sheet ({outageSheet.date})</h2>
+              <p>Keep pre-numbered emergency tokens ready if connectivity drops; never record card details on paper.</p>
+            </div>
+            <div className="queue-actions">
+              <button type="button" className="portal-primary-button" onClick={() => window.print()}>Print Roster</button>
+              <button type="button" className="portal-secondary-button" onClick={() => setOutageSheet(null)}>Close</button>
+            </div>
+          </div>
+          <p className="portal-muted">Emergency guidance: {t('emergencyGuidance', lang)}</p>
+          <div className="admin-list">
+            {(outageSheet.roster ?? []).map((row) => (
+              <div className="admin-list-row" key={row.appointmentId}>
+                <div>
+                  <strong>#{row.tokenNumber ?? 'HOLD'} · {row.patientName}</strong>
+                  <span>{row.doctorName} · {formatTime(row.startTime, timeZone)} · {row.status} · {row.paymentStatus}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {error && <div className="portal-error" role="alert">{error}</div>}
       {callNextNotice && (
@@ -619,6 +1133,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 { id: 'all', label: 'All' },
                 { id: 'CONFIRMED', label: 'Confirmed' },
                 { id: 'IN_QUEUE', label: 'Waiting' },
+                { id: 'SKIPPED', label: 'Skipped' },
                 { id: 'IN_CONSULTATION', label: 'In consultation' },
               ].map((tab) => (
                 <button
@@ -653,21 +1168,31 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
               const canCheckIn = status === 'CONFIRMED'
               const canStart = status === 'IN_QUEUE' && user.role === 'DOCTOR'
               const canComplete = status === 'IN_CONSULTATION' && user.role === 'DOCTOR'
-              const canNoShow = ['CONFIRMED', 'IN_QUEUE'].includes(status)
+              const canSkip = ['CONFIRMED', 'IN_QUEUE'].includes(status)
+              const canRequeue = status === 'SKIPPED'
+              const canNoShow = ['CONFIRMED', 'IN_QUEUE', 'SKIPPED'].includes(status)
+              const canCollectCash = ['STAFF', 'ADMIN'].includes(user.role) && ['PENDING', 'PAY_AT_CLINIC'].includes(appointment.paymentStatus)
+              const canPrintReceipt = ['STAFF', 'ADMIN'].includes(user.role) && ['CAPTURED', 'CASH_COLLECTED', 'WAIVED'].includes(appointment.paymentStatus)
               const name = getPatientDisplayName(appointment)
               const patientHistory = historyByPatientId[appointment.patient.id]
 
               return (
                 <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
-                  <div className="token-number">#{appointment.tokenNumber}</div>
+                  <div className="token-number">{appointment.tokenNumber ? `#${appointment.tokenNumber}` : 'HOLD'}</div>
                   <div className="queue-patient">
                     <strong>
                       {name}
                       {appointment.isEmergency && <span className="status-badge status-emergency">EMERGENCY</span>}
                       {appointment.dependant && <span className="family-badge">Family ({appointment.dependant.relationship})</span>}
-                      {appointment.paymentStatus === 'CAPTURED' && <span className="status-badge status-confirmed">Fee Paid</span>}
+                      {appointment.source && <span className="source-badge">{appointment.source}</span>}
+                      {appointment.paymentStatus === 'CAPTURED' && <span className="status-badge status-confirmed">Online Paid</span>}
+                      {appointment.paymentStatus === 'CASH_COLLECTED' && <span className="status-badge status-confirmed">Cash Paid</span>}
+                      {appointment.paymentStatus === 'WAIVED' && <span className="status-badge status-confirmed">Fee Waived</span>}
+                      {appointment.paymentStatus === 'PAY_AT_CLINIC' && <span className="status-badge status-pending">Pay at Clinic</span>}
+                      {appointment.paymentStatus === 'MISMATCH_REVIEW' && <span className="status-badge status-cancelled">Mismatch Review</span>}
                       {appointment.paymentStatus === 'PENDING' && <span className="status-badge status-pending">Fee Pending</span>}
                       {appointment.paymentStatus === 'FAILED' && <span className="status-badge status-cancelled">Fee Failed</span>}
+                      {appointment.skipCount > 0 && <span className="family-badge">Skipped x{appointment.skipCount}</span>}
                       {appointment.patientGender ? ` · ${appointment.patientGender}` : ''}
                       {appointment.patientAge ? ` · Age ${appointment.patientAge}` : ''}
                     </strong>
@@ -678,7 +1203,13 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                   <div className="queue-time">
                     <strong>{formatTime(appointment.startTime, timeZone)}</strong>
                     {!['COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(status) && (
-                      <span>{appointment.waitMinutes === null ? 'Scheduled' : `${appointment.waitMinutes} min estimated wait`}</span>
+                      <span>
+                        {status === 'IN_CONSULTATION'
+                          ? `${Math.max(1, Math.round((elapsedTickMs - new Date(appointment.consultationStartedAt || appointment.startTime).getTime()) / 60000))} min active`
+                          : appointment.etaRangeMin != null && appointment.etaRangeMax != null
+                            ? `~${appointment.etaRangeMin}–${appointment.etaRangeMax} min wait`
+                            : appointment.waitMinutes === null ? 'Scheduled' : `${appointment.waitMinutes} min estimated wait`}
+                      </span>
                     )}
                   </div>
                   <span className={`status-badge status-${status.toLowerCase()}`}>{status.replaceAll('_', ' ')}</span>
@@ -696,10 +1227,14 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                           : historyOpenPatientId === appointment.patient.id ? 'Hide history' : 'View history'}
                       </button>
                     )}
+                    {canCollectCash && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => collectDeskPayment(appointment, 'CASH_COLLECTED')}>Collect Cash</button>}
+                    {canPrintReceipt && <button type="button" className="portal-secondary-button" disabled={busyId === appointment.id} onClick={() => openReceipt(appointment.id)}>{t('printReceipt', lang)}</button>}
                     {canApprove && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'CONFIRMED')}>Approve</button>}
                     {canCancelPending && <button type="button" className="portal-danger-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'CANCELLED')}>Cancel</button>}
                     {canCheckIn && <button type="button" className="portal-secondary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'IN_QUEUE')}>Check in</button>}
                     {canStart && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'IN_CONSULTATION')}>Start visit</button>}
+                    {canSkip && <button type="button" className="portal-secondary-button" disabled={busyId === appointment.id} onClick={() => skipPatient(appointment)}>{t('skipPatient', lang)}</button>}
+                    {canRequeue && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => requeuePatient(appointment)}>{t('requeuePatient', lang)}</button>}
                     {canComplete && <button type="button" className="portal-primary-button" disabled={busyId === appointment.id} onClick={() => { setError(''); setRecordForm(emptyRecord); setRecordAppointment(appointment) }}>Record &amp; complete</button>}
                     {canNoShow && <button type="button" className="portal-danger-button" disabled={busyId === appointment.id} onClick={() => changeStatus(appointment, 'NO_SHOW')}>No-show</button>}
                   </div>
@@ -731,6 +1266,37 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           </div>
         )}
       </section>
+
+      {['STAFF', 'ADMIN'].includes(user.role) && pendingHolds.length > 0 && (
+        <section className="portal-card" id="pending-holds">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Pending payment holds (not yet tokenized)</h2>
+              <p>{pendingHolds.length} temporary unpaid reservation{pendingHolds.length === 1 ? '' : 's'} awaiting online payment or desk cash collection.</p>
+            </div>
+          </div>
+          <div className="queue-list">
+            {pendingHolds.map((hold) => (
+              <article className="queue-row" key={hold.id}>
+                <div className="token-number">HOLD</div>
+                <div className="queue-patient">
+                  <strong>
+                    {getPatientDisplayName(hold)}
+                    {hold.source && <span className="source-badge">{hold.source}</span>}
+                    <span className="status-badge status-pending">{hold.paymentStatus || 'PENDING'}</span>
+                  </strong>
+                  <span>{hold.specialty.name} · Dr. {hold.doctor.user.firstName} {hold.doctor.user.lastName} · {formatTime(hold.startTime, timeZone)}</span>
+                </div>
+                <div className="queue-actions">
+                  <button type="button" className="portal-primary-button" disabled={busyId === hold.id} onClick={() => collectDeskPayment(hold, 'CASH')}>Collect Cash</button>
+                  <button type="button" className="portal-secondary-button" disabled={busyId === hold.id} onClick={() => collectDeskPayment(hold, 'WAIVED')}>Waive Fee</button>
+                  <button type="button" className="portal-danger-button" disabled={busyId === hold.id} onClick={() => changeStatus(hold, 'CANCELLED')}>Release Hold</button>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
 
       {upcomingQueue.length > 0 && (
         <section className="portal-card" id="upcoming-appointments">

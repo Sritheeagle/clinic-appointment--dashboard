@@ -69,7 +69,7 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
             <div className="appointment-row" style={{ margin: 0 }}>
               <div className="appointment-summary">
                 <strong>
-                  Token #{appointment.tokenNumber} · {appointment.patientName}
+                  {appointment.tokenNumber ? `Token #${appointment.tokenNumber}` : `Hold Ref ${appointment.id.slice(0, 8).toUpperCase()}`} · {appointment.patientName}
                   {appointment.isEmergency ? ' (EMERGENCY OP)' : ''}
                 </strong>
                 <span>
@@ -86,7 +86,9 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
 
             {isPaid ? (
               <div className="portal-notice" style={{ display: 'grid', gap: '6px' }}>
-                <strong>OP Token #{appointment.tokenNumber} is CONFIRMED!</strong>
+                <strong>
+                  {appointment.tokenNumber ? `OP Token #${appointment.tokenNumber} is CONFIRMED!` : 'OP Booking is CONFIRMED!'}
+                </strong>
                 <span>
                   Payment Reference: <code>{payment?.transactionId || payment?.id}</code>
                 </span>

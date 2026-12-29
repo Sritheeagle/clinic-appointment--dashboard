@@ -11,6 +11,8 @@ export type WhatsAppPayload = {
   appointmentTime: string
   tokenNumber: number
   estimatedWaitMinutes?: number
+  actionUrl?: string
+  note?: string
 }
 const whatsAppPayloadSchema = z.object({
   to: z.string().min(1).max(20),
@@ -19,8 +21,10 @@ const whatsAppPayloadSchema = z.object({
   specialty: z.string().min(1).max(80),
   appointmentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   appointmentTime: z.string().regex(/^\d{2}:\d{2}$/),
-  tokenNumber: z.number().int().positive(),
+  tokenNumber: z.number().int().nonnegative(),
   estimatedWaitMinutes: z.number().int().nonnegative().optional(),
+  actionUrl: z.string().max(500).optional(),
+  note: z.string().max(500).optional(),
 })
 
 export type MetaConfiguration = {
@@ -41,6 +45,33 @@ export type InteractiveListRow = {
   description?: string
 }
 
+export type SimulatedWhatsAppEntry = {
+  id: string
+  to: string
+  type: string
+  body: string
+  createdAt: string
+}
+
+const simulatedWhatsAppOutbox: SimulatedWhatsAppEntry[] = []
+
+export function recordSimulatedWhatsAppMessage(entry: Omit<SimulatedWhatsAppEntry, 'id' | 'createdAt'>) {
+  const item: SimulatedWhatsAppEntry = {
+    id: `sim_${Date.now()}_${simulatedWhatsAppOutbox.length + 1}`,
+    ...entry,
+    createdAt: new Date().toISOString(),
+  }
+  simulatedWhatsAppOutbox.unshift(item)
+  if (simulatedWhatsAppOutbox.length > 100) {
+    simulatedWhatsAppOutbox.length = 100
+  }
+  return item
+}
+
+export function getSimulatedWhatsAppMessages() {
+  return [...simulatedWhatsAppOutbox]
+}
+
 const configurationKeys = [
   'META_ACCESS_TOKEN',
   'META_PHONE_NUMBER_ID',
@@ -56,6 +87,9 @@ export function getMetaVerifyToken(environment = process.env): string | null {
 }
 
 export function getMetaConfiguration(environment = process.env): MetaConfiguration | null {
+  if (environment.WHATSAPP_SIMULATED_MODE === 'true') {
+    return null
+  }
   const values = configurationKeys.map((key) => environment[key]?.trim() ?? '')
   const configuredCount = values.filter(Boolean).length
 
@@ -76,6 +110,9 @@ export function getMetaConfiguration(environment = process.env): MetaConfigurati
       [NotificationType.QUEUE_READY]: values[4],
       [NotificationType.DELAY_ALERT]: values[5],
       [NotificationType.APPOINTMENT_REMINDER]: environment.META_TEMPLATE_REMINDER?.trim() || values[3],
+      [NotificationType.DOCTOR_CANCELLED]: environment.META_TEMPLATE_DELAY_ALERT?.trim() || values[3],
+      [NotificationType.REFUND_UPDATE]: environment.META_TEMPLATE_BOOKING?.trim() || values[3],
+      [NotificationType.DISRUPTION_CHOICE]: environment.META_TEMPLATE_DELAY_ALERT?.trim() || values[3],
     },
   }
 }
@@ -93,6 +130,7 @@ export function format12HourWhatsAppTime(hhmm: string) {
 }
 
 export function formatWhatsAppNotificationFallbackText(type: NotificationType, payload: WhatsAppPayload) {
+  const tokenLabel = payload.tokenNumber > 0 ? `#${payload.tokenNumber}` : 'Held'
   switch (type) {
     case NotificationType.BOOKING_CONFIRMATION:
       return [
@@ -101,32 +139,38 @@ export function formatWhatsAppNotificationFallbackText(type: NotificationType, p
         `Patient: ${payload.firstName}`,
         `Doctor: ${payload.doctorName} (${payload.specialty})`,
         `Date & Time: ${payload.appointmentDate} at ${format12HourWhatsAppTime(payload.appointmentTime)}`,
-        `OP Token Number: #${payload.tokenNumber}`,
+        `OP Token Number: ${tokenLabel}`,
       ].join('\n')
     case NotificationType.QUEUE_READY:
-      return `Hi ${payload.firstName}, your Carepoint OP Token #${payload.tokenNumber} with ${payload.doctorName} is ready next.`
+      return `Hi ${payload.firstName}, your Carepoint OP Token ${tokenLabel} with ${payload.doctorName} is ready next.`
     case NotificationType.DELAY_ALERT:
-      return `Hi ${payload.firstName}, your Carepoint OP Token #${payload.tokenNumber} with ${payload.doctorName} has an estimated wait of ${payload.estimatedWaitMinutes ?? 0} min.`
+      return `Hi ${payload.firstName}, your Carepoint OP Token ${tokenLabel} with ${payload.doctorName} has an updated estimated wait of ${payload.estimatedWaitMinutes ?? 0} min.${payload.actionUrl ? ` Check live status: ${payload.actionUrl}` : ''}`
     case NotificationType.APPOINTMENT_REMINDER:
-      return `Reminder: Hi ${payload.firstName}, your Carepoint OP visit with ${payload.doctorName} (${payload.specialty}) is scheduled in about 2 hours at ${format12HourWhatsAppTime(payload.appointmentTime)}. OP Token: #${payload.tokenNumber}.`
+      return `Reminder: Hi ${payload.firstName}, your Carepoint OP visit with ${payload.doctorName} (${payload.specialty}) is scheduled in about 2 hours at ${format12HourWhatsAppTime(payload.appointmentTime)}. OP Token: ${tokenLabel}.`
+    case NotificationType.DOCTOR_CANCELLED:
+    case NotificationType.DISRUPTION_CHOICE:
+      return `Important update for ${payload.firstName}: ${payload.doctorName}'s session on ${payload.appointmentDate} (${tokenLabel}) was cancelled by clinic admin.${payload.note ? ` Reason: ${payload.note}.` : ''} Choose Reschedule (reuse your payment) or Request Refund via your portal${payload.actionUrl ? `: ${payload.actionUrl}` : ''}.`
+    case NotificationType.REFUND_UPDATE:
+      return `Refund update for ${payload.firstName} (OP Token ${tokenLabel}): ${payload.note || 'Your refund request status has been updated in Carepoint Clinic.'}`
   }
 }
 
 export function templateParameters(type: NotificationType, payload: WhatsAppPayload) {
+  const tokenStr = String(payload.tokenNumber)
   switch (type) {
     case NotificationType.BOOKING_CONFIRMATION:
       return [
         payload.firstName,
         payload.appointmentDate,
         payload.appointmentTime,
-        String(payload.tokenNumber),
+        tokenStr,
       ]
     case NotificationType.QUEUE_READY:
-      return [payload.firstName, String(payload.tokenNumber)]
+      return [payload.firstName, tokenStr]
     case NotificationType.DELAY_ALERT:
       return [
         payload.firstName,
-        String(payload.tokenNumber),
+        tokenStr,
         String(payload.estimatedWaitMinutes ?? 0),
       ]
     case NotificationType.APPOINTMENT_REMINDER:
@@ -134,8 +178,12 @@ export function templateParameters(type: NotificationType, payload: WhatsAppPayl
         payload.firstName,
         payload.appointmentDate,
         payload.appointmentTime,
-        String(payload.tokenNumber),
+        tokenStr,
       ]
+    case NotificationType.DOCTOR_CANCELLED:
+    case NotificationType.DISRUPTION_CHOICE:
+    case NotificationType.REFUND_UPDATE:
+      return [payload.firstName, payload.appointmentDate, tokenStr]
   }
 }
 

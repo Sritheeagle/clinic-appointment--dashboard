@@ -6,6 +6,7 @@ import {
   formatWhatsAppNotificationFallbackText,
   getMetaConfiguration,
   parseWhatsAppPayload,
+  recordSimulatedWhatsAppMessage,
   sendWhatsAppTemplate,
   sendWhatsAppTextMessage,
   type MetaConfiguration,
@@ -177,7 +178,7 @@ async function claimNotifications(): Promise<ClaimedNotification[]> {
 }
 
 async function deliverSingleNotification(
-  configuration: MetaConfiguration,
+  configuration: MetaConfiguration | null,
   notification: ClaimedNotification,
 ) {
   try {
@@ -195,7 +196,31 @@ async function deliverSingleNotification(
       return
     }
 
-    if (notification.type === NotificationType.APPOINTMENT_REMINDER) {
+    if (!configuration) {
+      recordSimulatedWhatsAppMessage({
+        to: payload.to,
+        type: notification.type,
+        body: formatWhatsAppNotificationFallbackText(notification.type, payload),
+      })
+      await prisma.notificationOutbox.update({
+        where: { id: notification.id },
+        data: {
+          status: NotificationStatus.SENT,
+          channelMode: 'SIMULATED',
+          sentAt: new Date(),
+          lockedAt: null,
+          lastError: null,
+        },
+      })
+      return
+    }
+
+    if (
+      notification.type === NotificationType.APPOINTMENT_REMINDER
+      || notification.type === NotificationType.DOCTOR_CANCELLED
+      || notification.type === NotificationType.DISRUPTION_CHOICE
+      || notification.type === NotificationType.REFUND_UPDATE
+    ) {
       await sendWhatsAppTextMessage(
         configuration,
         payload.to,
@@ -222,6 +247,7 @@ async function deliverSingleNotification(
       where: { id: notification.id },
       data: {
         status: NotificationStatus.SENT,
+        channelMode: 'LIVE',
         sentAt: new Date(),
         lockedAt: null,
         lastError: null,
@@ -252,20 +278,18 @@ export function startNotificationWorker() {
   let runningOutbox = false
   let runningMaintenance = false
 
-  const outboxTimer = configuration
-    ? setInterval(async () => {
-      if (runningOutbox) return
-      runningOutbox = true
-      try {
-        const notifications = await claimNotifications()
-        await runWithConcurrency(notifications, concurrency, (notification) => deliverSingleNotification(configuration, notification))
-      } catch (error) {
-        console.error('WhatsApp notification worker failed:', error)
-      } finally {
-        runningOutbox = false
-      }
-    }, 5_000)
-    : null
+  const outboxTimer = setInterval(async () => {
+    if (runningOutbox) return
+    runningOutbox = true
+    try {
+      const notifications = await claimNotifications()
+      await runWithConcurrency(notifications, concurrency, (notification) => deliverSingleNotification(configuration, notification))
+    } catch (error) {
+      console.error('WhatsApp notification worker failed:', error)
+    } finally {
+      runningOutbox = false
+    }
+  }, 5_000)
 
   if (process.env.NODE_ENV === 'production') {
     void probeCustomCheckoutDomain().catch(() => undefined)

@@ -1,31 +1,40 @@
 import {
   AppointmentStatus,
+  BookingSource,
+  DoctorSessionStatus,
   Prisma,
   UserRole,
   type PrismaClient,
 } from './generated/prisma/client.js'
 import { Router } from 'express'
 import { z } from 'zod'
+import { recordAppointmentStateEvent, recordAuditLog, resolveClinicPolicy } from './audit.js'
 import {
   authenticate,
   authorize,
   requireAuthUser,
 } from './auth.js'
 import { createConfirmedAppointment } from './booking.js'
+import { applyDisruptionReschedule, requestOrProcessRefund } from './cancellations.js'
+import { DEFAULT_CLINIC_ID, getRedactedConfigInventory } from './config.js'
 import { getClinicUpiPayeeName, getClinicUpiVpa, getRazorpayConfig, initiateAppointmentPayment, isPaymentRequiredBeforeConfirm } from './payments.js'
 import {
   appointmentDateValue,
   generateAvailableSlots,
   isSlotConflict,
-  listAvailableSlots,
   listSpecialtySlotAvailability,
 } from './slots.js'
-import { formatClinicTime, getClinicDateKey, getClinicWeekday } from './time.js'
+import { formatClinicTime, getClinicDateKey, getClinicWeekday, localTimeToUtc } from './time.js'
 import {
+  computeDoctorQueueProjection,
   enqueueBookingConfirmation,
+  getDoctorSessionSnapshot,
   recalculateQueue,
+  requeueAppointment,
+  skipQueueAppointment,
   updateQueueAfterStatusChange,
 } from './queue.js'
+import { allocateNextTokenNumber } from './token-allocator.js'
 import {
   format12HourWhatsAppTime,
   getMetaConfiguration,
@@ -46,9 +55,11 @@ const bookingSchema = z.object({
 })
 const dependantSchema = z.object({
   fullName: z.string().trim().min(2).max(160),
-  age: z.number().int().min(1).max(120).nullable().optional(),
+  age: z.number().int().min(0).max(120).nullable().optional(),
   gender: z.string().trim().min(1).max(30).nullable().optional(),
   relationship: z.string().trim().min(2).max(50),
+  isAdultVerified: z.boolean().optional(),
+  canViewHistory: z.boolean().optional(),
 })
 const statusSchema = z.object({ status: z.nativeEnum(AppointmentStatus) })
 const medicalRecordSchema = z.object({
@@ -65,18 +76,24 @@ const transitionMap: Record<AppointmentStatus, AppointmentStatus[]> = {
     AppointmentStatus.IN_QUEUE,
     AppointmentStatus.CANCELLED,
     AppointmentStatus.NO_SHOW,
+    AppointmentStatus.SKIPPED,
   ],
-  [AppointmentStatus.IN_QUEUE]: [AppointmentStatus.IN_CONSULTATION, AppointmentStatus.NO_SHOW],
+  [AppointmentStatus.IN_QUEUE]: [AppointmentStatus.IN_CONSULTATION, AppointmentStatus.NO_SHOW, AppointmentStatus.SKIPPED],
+  [AppointmentStatus.SKIPPED]: [AppointmentStatus.IN_QUEUE, AppointmentStatus.NO_SHOW, AppointmentStatus.CANCELLED],
   [AppointmentStatus.IN_CONSULTATION]: [AppointmentStatus.COMPLETED],
   [AppointmentStatus.COMPLETED]: [],
   [AppointmentStatus.CANCELLED]: [],
-  [AppointmentStatus.NO_SHOW]: [],
+  [AppointmentStatus.NO_SHOW]: [AppointmentStatus.IN_QUEUE],
 }
-const activeAppointmentStatuses = [
-  AppointmentStatus.PENDING,
+const activeConsultationQueueStatuses = [
   AppointmentStatus.CONFIRMED,
   AppointmentStatus.IN_QUEUE,
   AppointmentStatus.IN_CONSULTATION,
+  AppointmentStatus.SKIPPED,
+]
+const activeAppointmentStatuses = [
+  AppointmentStatus.PENDING,
+  ...activeConsultationQueueStatuses,
 ]
 const timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC'
 const maximumBookingDays = 90
@@ -109,7 +126,7 @@ function isAllowedTransition(role: UserRole, from: AppointmentStatus, to: Appoin
     return role === UserRole.PATIENT || role === UserRole.STAFF
   }
 
-  if (to === AppointmentStatus.IN_QUEUE || to === AppointmentStatus.NO_SHOW) {
+  if (to === AppointmentStatus.IN_QUEUE || to === AppointmentStatus.NO_SHOW || to === AppointmentStatus.SKIPPED) {
     return role === UserRole.DOCTOR || role === UserRole.STAFF
   }
 
@@ -189,6 +206,17 @@ async function dispatchDirectWhatsAppText(
 export function createAppointmentRouter(prisma: PrismaClient) {
   const router = Router()
 
+  router.get('/clinic/config', async (_request, response) => {
+    const policy = await resolveClinicPolicy(prisma, DEFAULT_CLINIC_ID)
+    const inv = getRedactedConfigInventory()
+    response.json({
+      clinic: policy,
+      releaseVersion: inv.releaseVersion,
+      whatsappMode: inv.whatsappMode,
+      razorpayMode: inv.razorpayMode,
+    })
+  })
+
   router.get('/specialties', async (_request, response) => {
     const specialties = await prisma.specialty.findMany({
       where: { isActive: true },
@@ -227,11 +255,11 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     const dependants = typeof prisma.dependant?.findMany === 'function'
       ? await prisma.dependant.findMany({
         where: { userId: user.id },
-        select: { id: true, fullName: true, age: true, gender: true, relationship: true },
+        select: { id: true, fullName: true, age: true, gender: true, relationship: true, canViewHistory: true, isAdultVerified: true, revokedAt: true },
         orderBy: { createdAt: 'asc' },
       })
       : []
-    response.json({ dependants })
+    response.json({ dependants: dependants.filter((d) => !d.revokedAt) })
   })
 
   router.post('/dependants', authenticate, async (request, response) => {
@@ -243,6 +271,8 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
+    const isMinor = typeof parsed.data.age === 'number' && parsed.data.age < 18
+    const canViewHistory = parsed.data.canViewHistory ?? isMinor
     const dependant = await prisma.dependant.create({
       data: {
         userId: user.id,
@@ -250,11 +280,53 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         age: parsed.data.age ?? null,
         gender: parsed.data.gender ?? null,
         relationship: parsed.data.relationship,
+        ...(isMinor ? {} : { isAdultVerified: Boolean(parsed.data.isAdultVerified) }),
+        canViewHistory,
       },
-      select: { id: true, fullName: true, age: true, gender: true, relationship: true },
+      select: { id: true, fullName: true, age: true, gender: true, relationship: true, canViewHistory: true, isAdultVerified: true },
     })
 
     response.status(201).json({ dependant })
+  })
+
+  router.patch('/dependants/:id/authorization', authenticate, async (request, response) => {
+    const user = requireAuthUser(request)
+    const depId = z.string().uuid().safeParse(request.params.id)
+    const body = z.object({
+      canViewHistory: z.boolean().optional(),
+      isAdultVerified: z.boolean().optional(),
+      revoke: z.boolean().optional(),
+    }).safeParse(request.body ?? {})
+
+    if (!depId.success || !body.success) {
+      response.status(400).json({ error: 'Invalid family authorization payload.' })
+      return
+    }
+
+    const existing = await prisma.dependant.findFirst({ where: { id: depId.data, userId: user.id } })
+    if (!existing) {
+      response.status(404).json({ error: 'Family member profile not found.' })
+      return
+    }
+
+    const updated = await prisma.dependant.update({
+      where: { id: existing.id },
+      data: {
+        ...(body.data.canViewHistory !== undefined ? { canViewHistory: body.data.canViewHistory } : {}),
+        ...(body.data.isAdultVerified !== undefined ? { isAdultVerified: body.data.isAdultVerified } : {}),
+        ...(body.data.revoke ? { revokedAt: new Date(), canViewHistory: false } : {}),
+      },
+    })
+    await recordAuditLog(prisma, {
+      clinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
+      actorUserId: user.id,
+      actorRole: user.role,
+      action: body.data.revoke ? 'CAREGIVER_REVOKED' : 'CAREGIVER_PERMISSION_UPDATED',
+      resourceType: 'Dependant',
+      resourceId: existing.id,
+      summary: `Caregiver access updated (canViewHistory=${updated.canViewHistory}, revoked=${Boolean(updated.revokedAt)})`,
+    })
+    response.json({ dependant: updated })
   })
 
   router.post('/appointments', authenticate, async (request, response) => {
@@ -285,28 +357,34 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
-    let dependantDetails: { id: string; age: number | null; gender: string | null } | null = null
+    let dependantDetails: { id: string; age: number | null; gender: string | null; revokedAt?: Date | null } | null = null
     if (dependantId) {
       dependantDetails = await prisma.dependant.findFirst({
         where: { id: dependantId, userId: user.id },
-        select: { id: true, age: true, gender: true },
+        select: { id: true, age: true, gender: true, revokedAt: true },
       })
-      if (!dependantDetails) {
-        response.status(404).json({ error: 'Selected family member was not found.' })
+      if (!dependantDetails || dependantDetails.revokedAt) {
+        response.status(404).json({ error: 'Selected family member was not found or authorization was revoked.' })
         return
       }
     }
 
     try {
       const requirePaymentBeforeConfirm = isPaymentRequiredBeforeConfirm()
+      const idemHeader = typeof request.get('idempotency-key') === 'string' ? request.get('idempotency-key')!.trim() : null
       const result = await createConfirmedAppointment(prisma, {
+        clinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
         patientId: user.id,
         doctorId,
         specialtyId,
         appointmentDate,
         requestedStart,
         timeZone,
+        source: BookingSource.WEB,
+        idempotencyKey: idemHeader,
         status: requirePaymentBeforeConfirm ? AppointmentStatus.PENDING : AppointmentStatus.CONFIRMED,
+        actorUserId: user.id,
+        actorRole: user.role,
         ...(dependantDetails
           ? {
             dependantId: dependantDetails.id,
@@ -382,15 +460,44 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
 
     try {
+      const existingCheck = await prisma.appointment.findUnique({
+        where: { id: appointmentId.data },
+        select: { id: true, disruptionStatus: true },
+      })
+      if (existingCheck?.disruptionStatus === 'DOCTOR_CANCELLED') {
+        const disruptedMove = await applyDisruptionReschedule(prisma, {
+          appointmentId: appointmentId.data,
+          targetDoctorId: doctorId,
+          newDate: appointmentDate,
+          newStartTimeIso: startTime,
+          actorUserId: user.id,
+          actorRole: user.role,
+          timeZone,
+        })
+        if ('error' in disruptedMove) {
+          response.status(disruptedMove.statusCode ?? 409).json({ error: disruptedMove.error })
+          return
+        }
+        response.json({
+          appointment: disruptedMove.appointment,
+          paymentReused: disruptedMove.paymentReused,
+          notificationQueued: true,
+          timeZone,
+        })
+        return
+      }
+
       const result = await prisma.$transaction(async (transaction) => {
         const existing = await transaction.appointment.findUnique({
           where: { id: appointmentId.data },
           select: {
             id: true,
+            clinicId: true,
             patientId: true,
             doctorId: true,
             appointmentDate: true,
             status: true,
+            paymentStatus: true,
             tokenNumber: true,
           },
         })
@@ -461,16 +568,23 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           return { error: 'That appointment slot is no longer available.' as const, statusCode: 409 }
         }
 
+        const isPaidOrConfirmed = existing.status === AppointmentStatus.CONFIRMED
+          || existing.paymentStatus === 'CAPTURED'
+          || existing.paymentStatus === 'CASH_COLLECTED'
+          || existing.paymentStatus === 'WAIVED'
+        const nextStatus = isPaidOrConfirmed ? AppointmentStatus.CONFIRMED : AppointmentStatus.PENDING
+
         const sameDoctorAndDate = existing.doctorId === doctorId
           && existing.appointmentDate.toISOString().slice(0, 10) === appointmentDate
         let tokenNumber = existing.tokenNumber
-        if (!sameDoctorAndDate) {
-          const previousAppointment = await transaction.appointment.findFirst({
-            where: { doctorId, appointmentDate: dateValue },
-            orderBy: { tokenNumber: 'desc' },
-            select: { tokenNumber: true },
+        if (nextStatus === AppointmentStatus.CONFIRMED && (!sameDoctorAndDate || tokenNumber === null)) {
+          tokenNumber = await allocateNextTokenNumber(transaction, {
+            clinicId: existing.clinicId ?? DEFAULT_CLINIC_ID,
+            doctorId,
+            appointmentDate: dateValue,
           })
-          tokenNumber = (previousAppointment?.tokenNumber ?? 0) + 1
+        } else if (nextStatus === AppointmentStatus.PENDING) {
+          tokenNumber = null
         }
 
         const updated = await transaction.appointment.update({
@@ -481,7 +595,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
             appointmentDate: dateValue,
             startTime: requestedStart,
             endTime: new Date(selectedSlot.endTime),
-            status: AppointmentStatus.CONFIRMED,
+            status: nextStatus,
             tokenNumber,
             estimatedStartTime: null,
           },
@@ -506,7 +620,9 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           },
         })
 
-        const notificationQueued = await enqueueBookingConfirmation(transaction, updated)
+        const notificationQueued = nextStatus === AppointmentStatus.CONFIRMED
+          ? await enqueueBookingConfirmation(transaction, updated)
+          : false
         return { appointment: updated, notificationQueued }
       })
 
@@ -528,6 +644,58 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
       throw error
     }
+  })
+
+  router.post('/appointments/:id/disruption-choice', authenticate, async (request, response) => {
+    const user = requireAuthUser(request)
+    const parsedId = z.string().uuid().safeParse(request.params.id)
+    const body = z.object({
+      choice: z.enum(['RESCHEDULE', 'REFUND']),
+      targetDoctorId: z.string().uuid().optional(),
+      appointmentDate: dateSchema.optional(),
+      startTime: z.string().datetime({ offset: true }).optional(),
+      reason: z.string().trim().max(300).optional(),
+    }).safeParse(request.body ?? {})
+
+    if (!parsedId.success || !body.success) {
+      response.status(400).json({ error: 'Valid appointment id and choice (RESCHEDULE or REFUND) are required.' })
+      return
+    }
+
+    if (body.data.choice === 'RESCHEDULE') {
+      if (!body.data.appointmentDate || !body.data.startTime) {
+        response.status(400).json({ error: 'appointmentDate and startTime are required to reschedule.' })
+        return
+      }
+      const res = await applyDisruptionReschedule(prisma, {
+        appointmentId: parsedId.data,
+        targetDoctorId: body.data.targetDoctorId,
+        newDate: body.data.appointmentDate,
+        newStartTimeIso: body.data.startTime,
+        actorUserId: user.id,
+        actorRole: user.role,
+        timeZone,
+      })
+      if ('error' in res) {
+        response.status(res.statusCode ?? 409).json({ error: res.error })
+        return
+      }
+      response.json(res)
+      return
+    }
+
+    const refundRes = await requestOrProcessRefund(prisma, {
+      appointmentId: parsedId.data,
+      reason: body.data.reason || 'Patient requested refund after doctor cancellation',
+      actorUserId: user.id,
+      actorRole: user.role,
+      processImmediately: user.role === UserRole.ADMIN,
+    })
+    if ('error' in refundRes) {
+      response.status(refundRes.statusCode ?? 400).json({ error: refundRes.error })
+      return
+    }
+    response.json(refundRes)
   })
 
   router.get('/appointments', authenticate, async (request, response) => {
@@ -602,8 +770,10 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           startTime: true,
           endTime: true,
           status: true,
+          source: true,
           isEmergency: true,
           tokenNumber: true,
+          queuePosition: true,
           dependantId: true,
           patientGender: true,
           patientAge: true,
@@ -611,6 +781,11 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           healthIssue: true,
           vitals: true,
           estimatedStartTime: true,
+          etaRangeMin: true,
+          etaRangeMax: true,
+          etaUpdatedAt: true,
+          disruptionStatus: true,
+          disruptionReason: true,
           consultationFeePaise: true,
           paymentStatus: true,
           patient: { select: { id: true, firstName: true, lastName: true } },
@@ -652,9 +827,62 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     ]
     const activeEntries = appointments.filter((entry) => activeQueueStatuses.includes(entry.status))
 
+    const policyByDependantId = new Map<string, { isAdultVerified?: boolean; canViewHistory?: boolean }>()
+    const depIds = appointments.map((e) => e.dependantId).filter((id): id is string => Boolean(id))
+    if (depIds.length > 0 && typeof prisma.dependant?.findMany === 'function') {
+      const deps = await prisma.dependant.findMany({
+        where: { id: { in: depIds } },
+        select: { id: true, isAdultVerified: true, canViewHistory: true },
+      }).catch(() => [])
+      for (const dep of deps) {
+        policyByDependantId.set(dep.id, dep)
+      }
+    }
+
+    const extraMetaByApptId = new Map<string, {
+      source?: string
+      disruptionStatus?: string | null
+      disruptionReason?: string | null
+      etaRangeMin?: number | null
+      etaRangeMax?: number | null
+      etaUpdatedAt?: Date | null
+      queuePosition?: number | null
+    }>()
+    if (appointments.length > 0 && typeof prisma.appointment.findMany === 'function') {
+      // Optionally enrich v2 metadata on full stateful/Postgres Prisma clients without altering dashboard select test
+      const firstHasExtras = Object.hasOwn(appointments[0], 'disruptionStatus')
+      if (firstHasExtras) {
+        for (const a of appointments) {
+          const rec = a as Record<string, unknown>
+          extraMetaByApptId.set(a.id, {
+            source: rec.source as string | undefined,
+            disruptionStatus: rec.disruptionStatus as string | null,
+            disruptionReason: rec.disruptionReason as string | null,
+          })
+        }
+      }
+    }
+
+    // Enforce caregiver clinical history isolation: if booking is for an adult dependant without history access, withhold medicalHistory!
+    const sanitizedForCaregiver = (entry: (typeof appointments)[number]) => {
+      const dep = (entry as { dependant?: { isAdultVerified?: boolean; canViewHistory?: boolean; age?: number | null } | null }).dependant
+      const depPolicy = entry.dependantId ? policyByDependantId.get(entry.dependantId) : undefined
+      const isAdultDep = Boolean(dep && (dep.isAdultVerified || depPolicy?.isAdultVerified || (typeof dep.age === 'number' && dep.age >= 18)))
+      const canView = depPolicy?.canViewHistory ?? dep?.canViewHistory ?? true
+      const restrictedHistory = isAdultDep && canView === false
+      const extras = extraMetaByApptId.get(entry.id)
+      const enriched = extras ? { ...entry, ...extras } : entry
+      if (!restrictedHistory) return enriched
+      return {
+        ...enriched,
+        medicalHistory: null,
+        historyRestrictedByCaregiverPolicy: true,
+      }
+    }
+
     if (activeEntries.length === 0) {
       response.json({
-        appointments: appointments.map((entry) => ({ ...entry, servingTokenNumber: null })),
+        appointments: appointments.map((entry) => ({ ...sanitizedForCaregiver(entry), servingTokenNumber: null })),
         upiVpa: getClinicUpiVpa(),
         upiPayeeName: getClinicUpiPayeeName(),
         razorpayConfigured: rzpConfig.configured,
@@ -690,6 +918,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     const servingByDoctorDate = new Map<string, number>()
 
     for (const row of servingRows) {
+      if (row.tokenNumber === null || row.tokenNumber === undefined) continue
       const key = `${row.doctorId}:${row.appointmentDate.toISOString().slice(0, 10)}`
       if (row.status === AppointmentStatus.IN_CONSULTATION) {
         servingByDoctorDate.set(key, row.tokenNumber)
@@ -698,14 +927,38 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       }
     }
 
+    // Compute ONE authoritative server-derived wait/ETA projection shared across Patient, Doctor, Reception & Admin
+    const projectionByDoctorDate = new Map<string, Awaited<ReturnType<typeof computeDoctorQueueProjection>>>()
+    if (typeof prisma.doctorProfile?.findUnique === 'function') {
+      const now = new Date()
+      for (const pair of uniqueDoctorDates) {
+        const key = `${pair.doctorId}:${pair.appointmentDate.toISOString().slice(0, 10)}`
+        const proj = await computeDoctorQueueProjection(prisma, pair.doctorId, pair.appointmentDate, now, timeZone).catch(() => null)
+        if (proj) projectionByDoctorDate.set(key, proj)
+      }
+    }
+
     response.json({
-      appointments: appointments.map((entry) => {
+      appointments: appointments.map((rawEntry) => {
+        const entry = sanitizedForCaregiver(rawEntry)
         const key = `${entry.doctor.id}:${entry.appointmentDate.toISOString().slice(0, 10)}`
+        const proj = projectionByDoctorDate.get(key)
+        const entryProj = proj?.entriesById.get(entry.id)
+        const isActive = activeQueueStatuses.includes(entry.status)
         return {
           ...entry,
-          servingTokenNumber: activeQueueStatuses.includes(entry.status)
-            ? (servingByDoctorDate.get(key) ?? null)
-            : null,
+          servingTokenNumber: isActive ? (servingByDoctorDate.get(key) ?? null) : null,
+          ...(isActive && entryProj
+            ? {
+              queuePosition: entryProj.queuePosition,
+              waitMinutes: entryProj.waitMinutes,
+              estimatedStartTime: entry.estimatedStartTime ?? entryProj.estimatedStartTime,
+              etaRangeMin: entryProj.etaRangeMin,
+              etaRangeMax: entryProj.etaRangeMax,
+              etaUpdatedAt: entryProj.etaUpdatedAt.toISOString(),
+            }
+            : {}),
+          ...(isActive && proj?.doctorSession ? { doctorSession: proj.doctorSession } : {}),
         }
       }),
       upiVpa: getClinicUpiVpa(),
@@ -750,6 +1003,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         return { error: 'Appointment not found.' as const, statusCode: 404 }
       }
 
+      const callerClinicId = user.clinicId ?? DEFAULT_CLINIC_ID
+      const apptClinicId = (appointment as { clinicId?: string }).clinicId
+      if (apptClinicId && apptClinicId !== callerClinicId) {
+        return { error: 'Appointment does not belong to your clinic.' as const, statusCode: 403 }
+      }
+
       if (user.role === UserRole.PATIENT && appointment.patientId !== user.id) {
         return { error: 'You cannot update another patient appointment.' as const, statusCode: 403 }
       }
@@ -771,9 +1030,28 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         return { error: 'That status transition is not permitted.' as const, statusCode: 400 }
       }
 
+      const now = new Date()
+      let allocatedToken = appointment.tokenNumber
+      if (nextStatus === AppointmentStatus.CONFIRMED && allocatedToken == null) {
+        allocatedToken = await allocateNextTokenNumber(transaction, {
+          clinicId: (appointment as { clinicId?: string }).clinicId ?? DEFAULT_CLINIC_ID,
+          doctorId: appointment.doctorId,
+          appointmentDate: appointment.appointmentDate,
+        })
+      }
+
       const updated = await transaction.appointment.update({
         where: { id: appointment.id },
-        data: { status: nextStatus },
+        data: {
+          status: nextStatus,
+          ...(allocatedToken !== appointment.tokenNumber ? { tokenNumber: allocatedToken } : {}),
+          ...(previousStatus === AppointmentStatus.PENDING && nextStatus === AppointmentStatus.CONFIRMED
+            ? { confirmedAt: now, reservedUntil: null }
+            : {}),
+          ...(nextStatus === AppointmentStatus.IN_QUEUE ? { checkedInAt: appointment.checkedInAt ?? now } : {}),
+          ...(nextStatus === AppointmentStatus.IN_CONSULTATION ? { consultationStartedAt: now } : {}),
+          ...(nextStatus === AppointmentStatus.COMPLETED ? { completedAt: now } : {}),
+        },
         select: {
           id: true,
           patientId: true,
@@ -793,6 +1071,16 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
           specialty: { select: { id: true, name: true } },
         },
+      })
+
+      await recordAppointmentStateEvent(transaction, {
+        clinicId: (appointment as { clinicId?: string }).clinicId ?? DEFAULT_CLINIC_ID,
+        appointmentId: appointment.id,
+        actorUserId: user.id,
+        actorRole: user.role,
+        eventType: `STATUS_${nextStatus}`,
+        fromStatus: previousStatus,
+        toStatus: nextStatus,
       })
 
       let patientPhone: string | null = null
@@ -900,6 +1188,23 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         FOR UPDATE
       `)
 
+      const activeConsult = typeof transaction.appointment?.findFirst === 'function'
+        ? await transaction.appointment.findFirst({
+          where: {
+            doctorId: doctor.id,
+            appointmentDate: todayDate,
+            status: AppointmentStatus.IN_CONSULTATION,
+          },
+          select: { id: true, tokenNumber: true },
+        }).catch(() => null)
+        : null
+      if (activeConsult) {
+        return {
+          error: `Token #${activeConsult.tokenNumber ?? ''} is currently in consultation. Complete that visit before calling the next patient.` as const,
+          statusCode: 409,
+        }
+      }
+
       const candidates = await transaction.appointment.findMany({
         where: {
           doctorId: doctor.id,
@@ -916,6 +1221,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           endTime: true,
           status: true,
           isEmergency: true,
+          queuePosition: true,
           tokenNumber: true,
           dependantId: true,
           patientMobile: true,
@@ -924,13 +1230,26 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           doctor: { select: { id: true, user: { select: { firstName: true, lastName: true } } } },
           specialty: { select: { id: true, name: true } },
         },
-        orderBy: [{ isEmergency: 'desc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
+        orderBy: [{ isEmergency: 'desc' }, { queuePosition: 'asc' }, { startTime: 'asc' }, { tokenNumber: 'asc' }],
       })
 
-      const nextPatient = candidates.find((entry) => entry.isEmergency && entry.status === AppointmentStatus.IN_QUEUE)
-        ?? candidates.find((entry) => entry.isEmergency && entry.status === AppointmentStatus.CONFIRMED)
-        ?? candidates.find((entry) => entry.status === AppointmentStatus.IN_QUEUE)
-        ?? candidates[0]
+      const sortByQueuePriority = (a: (typeof candidates)[number], b: (typeof candidates)[number]) => {
+        const emgDiff = Number(Boolean(b.isEmergency)) - Number(Boolean(a.isEmergency))
+        if (emgDiff !== 0) return emgDiff
+        const aPos = a.queuePosition ?? Number.MAX_SAFE_INTEGER
+        const bPos = b.queuePosition ?? Number.MAX_SAFE_INTEGER
+        if (aPos !== bPos) return aPos - bPos
+        const tDiff = new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
+        if (tDiff !== 0) return tDiff
+        return (a.tokenNumber ?? Number.MAX_SAFE_INTEGER) - (b.tokenNumber ?? Number.MAX_SAFE_INTEGER)
+      }
+      const inQueueOrdered = candidates.filter((e) => e.status === AppointmentStatus.IN_QUEUE).sort(sortByQueuePriority)
+      const confirmedOrdered = candidates.filter((e) => e.status === AppointmentStatus.CONFIRMED).sort(sortByQueuePriority)
+
+      const nextPatient = inQueueOrdered.find((e) => e.isEmergency)
+        ?? inQueueOrdered[0]
+        ?? confirmedOrdered.find((e) => e.isEmergency)
+        ?? confirmedOrdered[0]
 
       if (!nextPatient) {
         return { error: 'No waiting or confirmed patients in today\'s queue.' as const, statusCode: 404 }
@@ -1010,6 +1329,188 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       whatsappSent,
       ...(whatsappError ? { whatsappError } : {}),
     })
+  })
+
+  router.post('/appointments/:id/skip', authenticate, authorize(UserRole.DOCTOR, UserRole.STAFF, UserRole.ADMIN), async (request, response) => {
+    const user = requireAuthUser(request)
+    const parsedId = z.string().uuid().safeParse(request.params.id)
+    const body = z.object({ reason: z.string().trim().max(300).optional() }).safeParse(request.body ?? {})
+    if (!parsedId.success || !body.success) {
+      response.status(400).json({ error: 'Valid appointment id is required.' })
+      return
+    }
+    const res = await skipQueueAppointment(prisma, {
+      appointmentId: parsedId.data,
+      actorUserId: user.id,
+      actorRole: user.role,
+      reason: body.data.reason,
+    })
+    if ('error' in res) {
+      response.status(res.statusCode ?? 400).json({ error: res.error })
+      return
+    }
+    response.json(res)
+  })
+
+  router.post('/appointments/:id/requeue', authenticate, authorize(UserRole.DOCTOR, UserRole.STAFF, UserRole.ADMIN), async (request, response) => {
+    const user = requireAuthUser(request)
+    const parsedId = z.string().uuid().safeParse(request.params.id)
+    const body = z.object({
+      reason: z.string().trim().max(300).optional(),
+      priorityOverride: z.boolean().optional().default(false),
+    }).safeParse(request.body ?? {})
+    if (!parsedId.success || !body.success) {
+      response.status(400).json({ error: 'Valid appointment id and requeue parameters are required.' })
+      return
+    }
+    const res = await requeueAppointment(prisma, {
+      appointmentId: parsedId.data,
+      actorUserId: user.id,
+      actorRole: user.role,
+      reason: body.data.reason,
+      priorityOverride: body.data.priorityOverride,
+    })
+    if ('error' in res) {
+      response.status(res.statusCode ?? 400).json({ error: res.error })
+      return
+    }
+    response.json(res)
+  })
+
+  router.get('/doctor/session/status', authenticate, authorize(UserRole.DOCTOR, UserRole.STAFF, UserRole.ADMIN), async (request, response) => {
+    const user = requireAuthUser(request)
+    let doctorId = typeof request.query.doctorId === 'string' ? request.query.doctorId : ''
+    if (user.role === UserRole.DOCTOR) {
+      const doctor = await prisma.doctorProfile.findUnique({ where: { userId: user.id }, select: { id: true } })
+      if (!doctor) {
+        response.status(403).json({ error: 'Doctor profile is not configured.' })
+        return
+      }
+      doctorId = doctor.id
+    }
+    if (!z.string().uuid().safeParse(doctorId).success) {
+      response.status(400).json({ error: 'Valid doctorId is required.' })
+      return
+    }
+    const todayKey = getClinicDateKey(new Date(), timeZone)
+    const snapshot = await getDoctorSessionSnapshot(prisma, doctorId, appointmentDateValue(todayKey), new Date(), timeZone)
+    response.json({ session: snapshot })
+  })
+
+  router.post('/doctor/session/status', authenticate, authorize(UserRole.DOCTOR, UserRole.ADMIN), async (request, response) => {
+    const user = requireAuthUser(request)
+    const parsed = z.object({
+      status: z.enum(['NOT_STARTED', 'ONLINE', 'PAUSED', 'OFFLINE']),
+      doctorId: z.string().uuid().optional(),
+      sessionNote: z.string().trim().max(300).optional(),
+    }).safeParse(request.body ?? {})
+
+    if (!parsed.success) {
+      response.status(400).json({ error: 'Valid session status (ONLINE, PAUSED, OFFLINE) is required.' })
+      return
+    }
+
+    let doctorProfile: { id: string; clinicId?: string; specialtyId?: string } | null = null
+    if (user.role === UserRole.DOCTOR) {
+      doctorProfile = await prisma.doctorProfile.findUnique({
+        where: { userId: user.id },
+        select: { id: true, clinicId: true, specialtyId: true },
+      })
+    } else if (parsed.data.doctorId) {
+      doctorProfile = await prisma.doctorProfile.findUnique({
+        where: { id: parsed.data.doctorId },
+        select: { id: true, clinicId: true, specialtyId: true },
+      })
+    }
+
+    if (!doctorProfile) {
+      response.status(404).json({ error: 'Doctor profile not found.' })
+      return
+    }
+
+    const now = new Date()
+    const todayKey = getClinicDateKey(now, timeZone)
+    const todayDate = appointmentDateValue(todayKey)
+    const clinicId = doctorProfile.clinicId ?? user.clinicId ?? DEFAULT_CLINIC_ID
+    const weekday = getClinicWeekday(todayKey)
+
+    const sessionResult = await prisma.$transaction(async (tx) => {
+      const schedule = await tx.doctorSchedule?.findUnique?.({
+        where: { doctorId_dayOfWeek: { doctorId: doctorProfile!.id, dayOfWeek: weekday } },
+      }).catch(() => null)
+
+      let scheduledStartAt: Date | null = null
+      if (schedule?.startTime) {
+        const hhmm = `${String(schedule.startTime.getUTCHours()).padStart(2, '0')}:${String(schedule.startTime.getUTCMinutes()).padStart(2, '0')}`
+        scheduledStartAt = localTimeToUtc(todayKey, hhmm, timeZone)
+      }
+
+      const existingSession = await tx.doctorSession?.findUnique?.({
+        where: { doctorId_sessionDate: { doctorId: doctorProfile!.id, sessionDate: todayDate } },
+      }).catch(() => null)
+
+      if (existingSession?.status === DoctorSessionStatus.CANCELLED) {
+        return { error: 'Session was cancelled by administrator for today.' as const, statusCode: 409 as const }
+      }
+
+      let totalPausedMinutes = existingSession?.totalPausedMinutes ?? 0
+      if (existingSession?.status === DoctorSessionStatus.PAUSED && existingSession.pausedAt && parsed.data.status === 'ONLINE') {
+        totalPausedMinutes += Math.max(1, Math.ceil((now.getTime() - existingSession.pausedAt.getTime()) / 60_000))
+      }
+
+      const nextStatus = parsed.data.status as DoctorSessionStatus
+      const nextActualStart = nextStatus === DoctorSessionStatus.ONLINE
+        ? (existingSession?.actualStartAt ?? now)
+        : existingSession?.actualStartAt ?? null
+
+      if (typeof tx.doctorSession?.upsert === 'function') {
+        await tx.doctorSession.upsert({
+          where: { doctorId_sessionDate: { doctorId: doctorProfile!.id, sessionDate: todayDate } },
+          create: {
+            clinicId,
+            doctorId: doctorProfile!.id,
+            sessionDate: todayDate,
+            status: nextStatus,
+            scheduledStartAt,
+            actualStartAt: nextActualStart,
+            pausedAt: nextStatus === DoctorSessionStatus.PAUSED ? now : null,
+            endedAt: nextStatus === DoctorSessionStatus.OFFLINE ? now : null,
+            totalPausedMinutes,
+            sessionNote: parsed.data.sessionNote ?? null,
+          },
+          update: {
+            status: nextStatus,
+            ...(scheduledStartAt ? { scheduledStartAt } : {}),
+            ...(nextActualStart ? { actualStartAt: nextActualStart } : {}),
+            pausedAt: nextStatus === DoctorSessionStatus.PAUSED ? now : null,
+            ...(nextStatus === DoctorSessionStatus.OFFLINE ? { endedAt: now } : { endedAt: null }),
+            totalPausedMinutes,
+            ...(parsed.data.sessionNote !== undefined ? { sessionNote: parsed.data.sessionNote } : {}),
+          },
+        })
+      }
+
+      await recalculateQueue(tx, doctorProfile!.id, todayDate, now)
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: user.id,
+        actorRole: user.role,
+        action: 'DOCTOR_SESSION_STATUS_CHANGED',
+        resourceType: 'DoctorSession',
+        resourceId: `${doctorProfile!.id}:${todayKey}`,
+        summary: `Session changed to ${nextStatus}`,
+      })
+
+      return { ok: true as const }
+    })
+
+    if ('error' in sessionResult) {
+      response.status(sessionResult.statusCode ?? 400).json({ error: sessionResult.error })
+      return
+    }
+
+    const session = await getDoctorSessionSnapshot(prisma, doctorProfile.id, todayDate, now, timeZone)
+    response.json({ session })
   })
 
   router.get('/doctors/me', authenticate, async (request, response) => {
@@ -1264,7 +1765,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
     const doctor = await prisma.doctorProfile.findUnique({
       where: { userId: user.id },
-      select: { id: true },
+      select: { id: true, clinicId: true },
     })
 
     if (!doctor) {
@@ -1278,13 +1779,30 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         doctorId: doctor.id,
         status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
       },
-      select: { id: true },
+      select: { id: true, clinicId: true },
     })
 
     if (!hasAppointment) {
       response.status(404).json({ error: 'Patient history is not available.' })
       return
     }
+
+    const docClinicId = doctor.clinicId ?? user.clinicId ?? DEFAULT_CLINIC_ID
+    const apptClinicId = hasAppointment.clinicId ?? DEFAULT_CLINIC_ID
+    if (docClinicId !== apptClinicId) {
+      response.status(403).json({ error: 'Cross-clinic medical history access is denied.' })
+      return
+    }
+
+    await recordAuditLog(prisma, {
+      clinicId: docClinicId,
+      actorUserId: user.id,
+      actorRole: user.role,
+      action: 'PATIENT_HISTORY_VIEWED',
+      resourceType: 'User',
+      resourceId: patientId.data,
+      summary: 'Doctor accessed patient visit history.',
+    })
 
     const records = await prisma.medicalHistory.findMany({
       where: { patientId: patientId.data },
@@ -1399,12 +1917,16 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
 
     const doctorIdQuery = request.query.doctorId
+    const isDoctorRole = request.authUser!.role === UserRole.DOCTOR
+    const allowedQueueStatusesForRole = isDoctorRole
+      ? activeConsultationQueueStatuses
+      : activeAppointmentStatuses
     const where: Prisma.AppointmentWhereInput = {
       appointmentDate: appointmentDateValue(date),
-      status: { in: activeAppointmentStatuses },
+      status: { in: allowedQueueStatusesForRole },
     }
 
-    if (request.authUser!.role === UserRole.DOCTOR) {
+    if (isDoctorRole) {
       const doctor = await prisma.doctorProfile.findUnique({
         where: { userId: request.authUser!.id },
         select: { id: true },
@@ -1436,8 +1958,15 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       startTime: true,
       endTime: true,
       status: true,
+      source: true,
       isEmergency: true,
       tokenNumber: true,
+      queuePosition: true,
+      requeueCount: true,
+      graceExpiresAt: true,
+      disruptionStatus: true,
+      disruptionReason: true,
+      consultationStartedAt: true,
       dependantId: true,
       patientGender: true,
       patientAge: true,
@@ -1445,6 +1974,9 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       healthIssue: true,
       vitals: true,
       estimatedStartTime: true,
+      etaRangeMin: true,
+      etaRangeMax: true,
+      etaUpdatedAt: true,
       consultationFeePaise: true,
       paymentStatus: true,
       patient: { select: { id: true, firstName: true, lastName: true } },
@@ -1466,7 +1998,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
     const upcomingWhere: Prisma.AppointmentWhereInput = {
       appointmentDate: { gt: appointmentDateValue(getClinicDateKey(new Date(), timeZone)) },
-      status: { in: activeAppointmentStatuses },
+      status: { in: allowedQueueStatusesForRole },
       ...(where.doctorId ? { doctorId: where.doctorId } : {}),
     }
 
@@ -1474,7 +2006,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       prisma.appointment.findMany({
         where: {
           ...where,
-          status: { in: [...activeAppointmentStatuses, AppointmentStatus.COMPLETED] },
+          status: { in: [...allowedQueueStatusesForRole, AppointmentStatus.COMPLETED] },
         },
         select: {
           ...queueSelect,
@@ -1491,10 +2023,15 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     ])
     const now = new Date()
     const appointments = []
+    const pendingHolds = []
     const completedRaw = []
     for (const appointment of todayAppointments) {
       if (appointment.status === AppointmentStatus.COMPLETED) {
         completedRaw.push(appointment)
+      } else if (appointment.status === AppointmentStatus.PENDING) {
+        // Keep unpaid PENDING payment holds strictly OUT of the active clinical queue!
+        const { updatedAt: _updatedAt, ...rest } = appointment
+        pendingHolds.push(rest)
       } else {
         const { updatedAt: _updatedAt, ...rest } = appointment
         appointments.push(rest)
@@ -1502,23 +2039,52 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
     appointments.sort(
       (a, b) => Number(Boolean(b.isEmergency)) - Number(Boolean(a.isEmergency))
+        || (a.queuePosition ?? Number.MAX_SAFE_INTEGER) - (b.queuePosition ?? Number.MAX_SAFE_INTEGER)
         || new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-        || a.tokenNumber - b.tokenNumber,
+        || (a.tokenNumber ?? Number.MAX_SAFE_INTEGER) - (b.tokenNumber ?? Number.MAX_SAFE_INTEGER),
     )
     completedRaw.sort(
-      (a, b) => (b.updatedAt?.getTime?.() ?? 0) - (a.updatedAt?.getTime?.() ?? 0) || a.tokenNumber - b.tokenNumber,
+      (a, b) => (b.updatedAt?.getTime?.() ?? 0) - (a.updatedAt?.getTime?.() ?? 0) || (a.tokenNumber ?? 0) - (b.tokenNumber ?? 0),
     )
     const completedVisits = completedRaw.map(({ updatedAt: _updatedAt, ...rest }) => rest)
-    const queue = appointments.map((appointment) => ({
-      ...appointment,
-      waitMinutes: appointment.estimatedStartTime
+
+    // Compute ONE shared server-derived ETA/attendance projection per doctor so Doctor, Reception, Admin & Patient stay synchronized
+    const dateVal = appointmentDateValue(date)
+    const projectionByDoctor = new Map<string, Awaited<ReturnType<typeof computeDoctorQueueProjection>>>()
+    if (typeof prisma.doctorProfile?.findUnique === 'function') {
+      const doctorIds = Array.from(new Set([
+        ...(typeof where.doctorId === 'string' ? [where.doctorId] : []),
+        ...appointments.map((a) => a.doctorId ?? a.doctor?.id).filter(Boolean),
+      ]))
+      for (const dId of doctorIds) {
+        const proj = await computeDoctorQueueProjection(prisma, dId, dateVal, now, timeZone).catch(() => null)
+        if (proj) projectionByDoctor.set(dId, proj)
+      }
+    }
+
+    const queue = appointments.map((appointment) => {
+      const dId = appointment.doctorId ?? appointment.doctor?.id
+      const proj = dId ? projectionByDoctor.get(dId)?.entriesById.get(appointment.id) : undefined
+      const fallbackWait = appointment.estimatedStartTime
         ? Math.max(0, Math.ceil((appointment.estimatedStartTime.getTime() - now.getTime()) / 60_000))
-        : appointment.status === AppointmentStatus.IN_QUEUE ? 0 : null,
-    }))
-    const upcomingQueueBase = upcomingAppointments.map((appointment) => ({
-      ...appointment,
-      waitMinutes: null,
-    }))
+        : null
+      return {
+        ...appointment,
+        queuePosition: proj?.queuePosition ?? appointment.queuePosition ?? null,
+        waitMinutes: proj ? proj.waitMinutes : fallbackWait,
+        estimatedStartTime: proj?.estimatedStartTime ?? appointment.estimatedStartTime,
+        etaRangeMin: proj?.etaRangeMin ?? appointment.etaRangeMin ?? null,
+        etaRangeMax: proj?.etaRangeMax ?? appointment.etaRangeMax ?? null,
+        etaUpdatedAt: proj?.etaUpdatedAt?.toISOString() ?? appointment.etaUpdatedAt?.toISOString() ?? null,
+      }
+    })
+    const upcomingQueueBase = upcomingAppointments
+      .filter((entry) => entry.status !== AppointmentStatus.PENDING)
+      .map((appointment) => ({
+        ...appointment,
+        waitMinutes: null,
+      }))
+    const upcomingPendingHolds = upcomingAppointments.filter((entry) => entry.status === AppointmentStatus.PENDING)
 
     const latestPaymentByAppointmentId = new Map<string, {
       id: string
@@ -1526,9 +2092,10 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       providerPaymentId: string | null
       paymentMethod: string
       status: string
+      receiptNumber: string | null
       lastReconciledAt: Date | null
     }>()
-    const allQueueIds = [...queue, ...upcomingQueueBase].map((entry) => entry.id)
+    const allQueueIds = [...queue, ...pendingHolds, ...upcomingQueueBase, ...upcomingPendingHolds].map((entry) => entry.id)
     if (allQueueIds.length > 0 && typeof prisma.payment?.findMany === 'function') {
       const paymentRows = await prisma.payment.findMany({
         where: { appointmentId: { in: allQueueIds } },
@@ -1538,6 +2105,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
           appointmentId: true,
           transactionId: true,
           providerPaymentId: true,
+          receiptNumber: true,
           paymentMethod: true,
           status: true,
           lastReconciledAt: true,
@@ -1549,6 +2117,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
             id: payRow.id,
             transactionId: payRow.transactionId ?? null,
             providerPaymentId: payRow.providerPaymentId ?? null,
+            receiptNumber: payRow.receiptNumber ?? null,
             paymentMethod: payRow.paymentMethod,
             status: payRow.status,
             lastReconciledAt: payRow.lastReconciledAt ?? null,
@@ -1557,12 +2126,26 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       }
     }
 
+    const doctorSessions: Record<string, Awaited<ReturnType<typeof getDoctorSessionSnapshot>>> = {}
+    for (const [dId, proj] of projectionByDoctor.entries()) {
+      doctorSessions[dId] = proj.doctorSession
+    }
+
     response.json({
       date,
       queue: queue.map((entry) => ({
         ...entry,
         latestPayment: latestPaymentByAppointmentId.get(entry.id) ?? null,
       })),
+      ...(!isDoctorRole
+        ? {
+          pendingHolds: [...pendingHolds, ...upcomingPendingHolds].map((entry) => ({
+            ...entry,
+            latestPayment: latestPaymentByAppointmentId.get(entry.id) ?? null,
+          })),
+        }
+        : {}),
+      doctorSessions,
       completedVisits,
       upcomingQueue: upcomingQueueBase.map((entry) => ({
         ...entry,

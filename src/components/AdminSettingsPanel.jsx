@@ -33,15 +33,63 @@ function AdminSettingsPanel({
   const [specialtyName, setSpecialtyName] = useState('')
   const [specialtyDescription, setSpecialtyDescription] = useState('')
   const [specialtyErrors, setSpecialtyErrors] = useState({})
+  const [configStatus, setConfigStatus] = useState(null)
+  const [policyForm, setPolicyForm] = useState(null)
+  const [auditLogs, setAuditLogs] = useState([])
+  const [policySaving, setPolicySaving] = useState(false)
 
   const loadResetRequests = useCallback(async ({ force = false } = {}) => {
     try {
-      const data = await api('/api/admin/password-reset-requests', force ? { force: true } : { cacheTtlMs: 10_000 })
-      setResetRequests(data.requests ?? [])
+      const [resetRes, configRes, auditRes] = await Promise.all([
+        api('/api/admin/password-reset-requests', force ? { force: true } : { cacheTtlMs: 10_000 }),
+        api('/api/admin/config-status', force ? { force: true } : { cacheTtlMs: 15_000 }).catch(() => null),
+        api('/api/admin/audit-logs?limit=25', force ? { force: true } : { cacheTtlMs: 15_000 }).catch(() => null),
+      ])
+      setResetRequests(resetRes.requests ?? [])
+      if (configRes) {
+        setConfigStatus(configRes)
+        if (configRes.policy) {
+          setPolicyForm({
+            name: configRes.policy.name ?? '',
+            gracePeriodMinutes: configRes.policy.gracePeriodMinutes ?? 10,
+            maxRequeueCount: configRes.policy.maxRequeueCount ?? 2,
+            reservationHoldMinutes: configRes.policy.reservationHoldMinutes ?? 10,
+            defaultConsultationFeeInr: ((configRes.policy.consultationFeePaise ?? 200) / 100).toFixed(2),
+          })
+        }
+      }
+      if (auditRes?.logs) {
+        setAuditLogs(auditRes.logs)
+      }
     } catch (requestError) {
       onError(requestError.message)
     }
   }, [onError])
+
+  async function saveClinicPolicy(event) {
+    event.preventDefault()
+    if (!policyForm) return
+    setPolicySaving(true)
+    onError('')
+    try {
+      const res = await api('/api/admin/clinic/policy', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: policyForm.name,
+          gracePeriodMinutes: Number(policyForm.gracePeriodMinutes),
+          maxRequeueCount: Number(policyForm.maxRequeueCount),
+          reservationHoldMinutes: Number(policyForm.reservationHoldMinutes),
+          consultationFeePaise: Math.round(Number(policyForm.defaultConsultationFeeInr) * 100),
+        }),
+      })
+      onNotice(`Updated clinic policy (${res.policy.gracePeriodMinutes}m grace, INR ${(res.policy.consultationFeePaise / 100).toFixed(2)} fee).`)
+      await loadResetRequests({ force: true })
+    } catch (requestError) {
+      onError(requestError.message)
+    } finally {
+      setPolicySaving(false)
+    }
+  }
 
   useEffect(() => {
     void loadResetRequests()
@@ -458,6 +506,106 @@ function AdminSettingsPanel({
           )}
         </div>
       </section>
+
+      {policyForm && (
+        <section className="portal-card">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Clinic policy &amp; operational rules</h2>
+              <p>Configure grace periods, no-show thresholds, payment hold timeout, and base OP fee.</p>
+            </div>
+          </div>
+          <form className="record-form" onSubmit={saveClinicPolicy}>
+            <div className="form-row-grid">
+              <label>
+                Clinic Name
+                <input type="text" required value={policyForm.name} onChange={(e) => setPolicyForm((c) => ({ ...c, name: e.target.value }))} />
+              </label>
+              <label>
+                Default Fee (INR)
+                <input type="number" step="0.5" min="1" value={policyForm.defaultConsultationFeeInr} onChange={(e) => setPolicyForm((c) => ({ ...c, defaultConsultationFeeInr: e.target.value }))} />
+              </label>
+              <label>
+                Late Grace (min)
+                <input type="number" min="1" max="60" value={policyForm.gracePeriodMinutes} onChange={(e) => setPolicyForm((c) => ({ ...c, gracePeriodMinutes: e.target.value }))} />
+              </label>
+              <label>
+                Max Requeue Count
+                <input type="number" min="1" max="10" value={policyForm.maxRequeueCount} onChange={(e) => setPolicyForm((c) => ({ ...c, maxRequeueCount: e.target.value }))} />
+              </label>
+              <label>
+                Unpaid Hold Expiry (min)
+                <input type="number" min="5" max="60" value={policyForm.reservationHoldMinutes} onChange={(e) => setPolicyForm((c) => ({ ...c, reservationHoldMinutes: e.target.value }))} />
+              </label>
+            </div>
+            <button type="submit" className="portal-primary-button" disabled={policySaving}>
+              {policySaving ? 'Saving Policy…' : 'Save Clinic Policy'}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {configStatus && (
+        <section className="portal-card">
+          <div className="portal-section-heading">
+            <div>
+              <h2>Integrations &amp; secrets readiness (Redacted)</h2>
+              <p>Release {configStatus.inventory?.releaseVersion ?? 'dev'} · Env checks without exposing secret values.</p>
+            </div>
+          </div>
+          <div className="admin-list">
+            <div className="admin-list-row">
+              <div>
+                <strong>WhatsApp Business Platform</strong>
+                <span>Mode: {configStatus.inventory?.whatsapp?.mode ?? 'SIMULATED'}</span>
+              </div>
+              <span className={`status-badge ${configStatus.inventory?.whatsapp?.mode === 'LIVE' ? 'status-confirmed' : 'status-pending'}`}>
+                {configStatus.inventory?.whatsapp?.mode ?? 'SIMULATED'}
+              </span>
+            </div>
+            <div className="admin-list-row">
+              <div>
+                <strong>Razorpay Gateway</strong>
+                <span>Mode: {configStatus.inventory?.razorpay?.mode ?? 'unconfigured'} · Key secret: {configStatus.inventory?.razorpay?.keySecretPresent ? 'Set' : 'Missing'}</span>
+              </div>
+              <span className={`status-badge ${configStatus.inventory?.razorpay?.mode === 'live' ? 'status-confirmed' : 'status-pending'}`}>
+                {(configStatus.inventory?.razorpay?.mode ?? 'TEST').toUpperCase()}
+              </span>
+            </div>
+            {(configStatus.inventory?.missingProductionSecrets ?? []).length > 0 && (
+              <div className="admin-list-row">
+                <div>
+                  <strong>Missing / Unconfigured Production Environment Keys</strong>
+                  <span>
+                    {configStatus.inventory.missingProductionSecrets.join(', ')}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {auditLogs.length > 0 && (
+        <section className="portal-card" style={{ gridColumn: '1 / -1' }}>
+          <div className="portal-section-heading">
+            <div>
+              <h2>Operational audit trail (Zero-PHI)</h2>
+              <p>Immutable log of bookings, fee overrides, session changes, and policy updates.</p>
+            </div>
+          </div>
+          <div className="admin-list">
+            {auditLogs.slice(0, 12).map((log) => (
+              <div className="admin-list-row" key={log.id}>
+                <div>
+                  <strong>{log.action} · {log.resourceType}</strong>
+                  <span>Actor: {log.actorRole} · {formatDateTime(log.createdAt)}{log.summary ? ` · ${log.summary}` : ''}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   )
 }

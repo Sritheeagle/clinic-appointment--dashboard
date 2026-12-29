@@ -1,9 +1,13 @@
 import bcrypt from 'bcryptjs'
-import { AppointmentStatus, PaymentStatus, UserRole, type PrismaClient } from './generated/prisma/client.js'
+import { AppointmentStatus, BookingSource, PaymentStatus, UserRole, type PrismaClient } from './generated/prisma/client.js'
 import { Router } from 'express'
 import { z } from 'zod'
-import { authenticate, authorize } from './auth.js'
+import { recordAuditLog, resolveClinicPolicy } from './audit.js'
+import { authenticate, authorize, requireAuthUser } from './auth.js'
+import { cancelDoctorSessionByAdmin, executeApprovedRefund, previewDoctorSessionCancellation, requestOrProcessRefund } from './cancellations.js'
+import { DEFAULT_CLINIC_ID, getRedactedConfigInventory } from './config.js'
 import { verifyPaymentsSchemaAndForeignKeys } from './db-verify.js'
+import { getSimulatedWhatsAppMessages } from './notifications/meta-whatsapp.js'
 import { recalculateQueue } from './queue.js'
 import { getClinicDateKey } from './time.js'
 
@@ -1060,6 +1064,327 @@ export function createAdminRouter(prisma: PrismaClient) {
         ]),
       ),
     })
+  })
+
+  router.get('/config-status', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const policy = await resolveClinicPolicy(prisma, authUser.clinicId ?? DEFAULT_CLINIC_ID)
+    const inventory = getRedactedConfigInventory()
+    response.json({
+      policy,
+      inventory,
+      simulatedWhatsAppLog: getSimulatedWhatsAppMessages().slice(0, 25),
+    })
+  })
+
+  router.patch('/clinic/policy', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const parsed = z.object({
+      name: z.string().trim().min(2).max(120).optional(),
+      tagline: z.string().trim().max(200).optional(),
+      accentColor: z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
+      gracePeriodMinutes: z.number().int().min(1).max(60).optional(),
+      maxRequeueCount: z.number().int().min(1).max(10).optional(),
+      reservationHoldMinutes: z.number().int().min(5).max(60).optional(),
+      consultationFeePaise: z.number().int().min(0).max(500_000).optional(),
+      emergencyFeePaise: z.number().int().min(0).max(500_000).optional(),
+      requirePaymentBeforeConfirm: z.boolean().optional(),
+      allowWalkInAtClinicPay: z.boolean().optional(),
+    }).safeParse(request.body ?? {})
+
+    if (!parsed.success || Object.keys(parsed.data).length === 0) {
+      response.status(400).json({ error: 'Provide valid clinic policy updates.' })
+      return
+    }
+
+    const clinicId = authUser.clinicId ?? DEFAULT_CLINIC_ID
+    const clinicModel = (prisma as { clinic?: { upsert?: (args: unknown) => Promise<unknown> } }).clinic
+    if (typeof clinicModel?.upsert !== 'function') {
+      response.status(501).json({ error: 'Clinic configuration persistence is unavailable in this environment.' })
+      return
+    }
+
+    const current = await resolveClinicPolicy(prisma, clinicId)
+    const updated = await clinicModel.upsert({
+      where: { id: clinicId },
+      create: {
+        id: clinicId,
+        slug: current.slug,
+        name: parsed.data.name ?? current.name,
+        tagline: parsed.data.tagline ?? current.tagline,
+        accentColor: parsed.data.accentColor ?? current.accentColor,
+        timeZone: current.timeZone,
+        gracePeriodMinutes: parsed.data.gracePeriodMinutes ?? current.gracePeriodMinutes,
+        maxRequeueCount: parsed.data.maxRequeueCount ?? current.maxRequeueCount,
+        reservationHoldMinutes: parsed.data.reservationHoldMinutes ?? current.reservationHoldMinutes,
+        consultationFeePaise: parsed.data.consultationFeePaise ?? current.consultationFeePaise,
+        emergencyFeePaise: parsed.data.emergencyFeePaise ?? current.emergencyFeePaise,
+        requirePaymentBeforeConfirm: parsed.data.requirePaymentBeforeConfirm ?? current.requirePaymentBeforeConfirm,
+        allowWalkInAtClinicPay: parsed.data.allowWalkInAtClinicPay ?? current.allowWalkInAtClinicPay,
+      },
+      update: parsed.data,
+    })
+
+    await recordAuditLog(prisma, {
+      clinicId,
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'CLINIC_POLICY_UPDATED',
+      resourceType: 'Clinic',
+      resourceId: clinicId,
+      summary: `Updated clinic policy fields: ${Object.keys(parsed.data).join(', ')}`,
+    })
+
+    response.json({ policy: updated })
+  })
+
+  router.get('/sessions/:doctorId/:date/cancel-preview', async (request, response) => {
+    const doctorId = z.string().uuid().safeParse(request.params.doctorId)
+    const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).safeParse(request.params.date)
+    if (!doctorId.success || !date.success) {
+      response.status(400).json({ error: 'Valid doctorId and YYYY-MM-DD date are required.' })
+      return
+    }
+    const preview = await previewDoctorSessionCancellation(prisma, {
+      doctorId: doctorId.data,
+      sessionDate: date.data,
+    })
+    response.json(preview)
+  })
+
+  router.post('/sessions/:doctorId/:date/cancel', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const doctorId = z.string().uuid().safeParse(request.params.doctorId)
+    const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).safeParse(request.params.date)
+    const parsed = z.object({ reason: z.string().trim().min(3).max(480) }).safeParse(request.body ?? {})
+
+    if (!doctorId.success || !date.success || !parsed.success) {
+      response.status(400).json({ error: 'Valid doctorId, date, and reason (min 3 chars) are required.' })
+      return
+    }
+
+    const result = await cancelDoctorSessionByAdmin(prisma, {
+      doctorId: doctorId.data,
+      sessionDate: date.data,
+      reason: parsed.data.reason,
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+    })
+    if ('error' in result) {
+      response.status(result.statusCode ?? 400).json({ error: result.error })
+      return
+    }
+    response.json(result)
+  })
+
+  router.get('/refunds', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const refundModel = (prisma as { refundRequest?: { findMany?: (args: unknown) => Promise<unknown[]> } }).refundRequest
+    if (typeof refundModel?.findMany !== 'function') {
+      response.json({ refunds: [] })
+      return
+    }
+    const refunds = await refundModel.findMany({
+      where: { clinicId: authUser.clinicId ?? DEFAULT_CLINIC_ID },
+      include: {
+        payment: { select: { id: true, paymentMethod: true, provider: true, providerPaymentId: true, receiptNumber: true, status: true } },
+        appointment: {
+          select: {
+            id: true,
+            tokenNumber: true,
+            appointmentDate: true,
+            disruptionStatus: true,
+            doctor: { select: { user: { select: { firstName: true, lastName: true } } } },
+          },
+        },
+        patient: { select: { id: true, firstName: true, lastName: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    }).catch(() => [])
+    response.json({ refunds })
+  })
+
+  router.post('/appointments/:appointmentId/refund', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const apptId = z.string().uuid().safeParse(request.params.appointmentId)
+    const parsed = z.object({ reason: z.string().trim().min(3).max(290).optional() }).safeParse(request.body ?? {})
+    if (!apptId.success || !parsed.success) {
+      response.status(400).json({ error: 'Valid appointmentId is required.' })
+      return
+    }
+    const res = await requestOrProcessRefund(prisma, {
+      appointmentId: apptId.data,
+      reason: parsed.data.reason || 'Admin initiated refund for undelivered OP consultation',
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      processImmediately: true,
+    })
+    if ('error' in res) {
+      response.status(res.statusCode ?? 400).json({ error: res.error })
+      return
+    }
+    response.json(res)
+  })
+
+  router.post('/refunds/:refundRequestId/process', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const refundId = z.string().uuid().safeParse(request.params.refundRequestId)
+    if (!refundId.success) {
+      response.status(400).json({ error: 'Valid refundRequestId is required.' })
+      return
+    }
+    const res = await executeApprovedRefund(prisma, {
+      refundRequestId: refundId.data,
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+    })
+    if ('error' in res) {
+      response.status(res.statusCode ?? 400).json({ error: res.error })
+      return
+    }
+    response.json(res)
+  })
+
+  router.get('/reconciliation', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const clinicId = authUser.clinicId ?? DEFAULT_CLINIC_ID
+    const payments = typeof prisma.payment?.findMany === 'function'
+      ? await prisma.payment.findMany({
+        where: { clinicId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+        select: {
+          id: true,
+          appointmentId: true,
+          provider: true,
+          paymentMethod: true,
+          amountPaise: true,
+          status: true,
+          receiptNumber: true,
+          transactionId: true,
+          isCashDrawerEntry: true,
+          mismatchReason: true,
+          paidAt: true,
+          reversedAt: true,
+          createdAt: true,
+          appointment: {
+            select: {
+              tokenNumber: true,
+              status: true,
+              disruptionStatus: true,
+              source: true,
+            },
+          },
+        },
+      }).catch(() => [])
+      : []
+
+    let onlineCapturedPaise = 0
+    let cashCollectedPaise = 0
+    let waivedCount = 0
+    let refundedPaise = 0
+    const exceptions: typeof payments = []
+
+    for (const p of payments) {
+      if (p.status === PaymentStatus.CAPTURED) onlineCapturedPaise += p.amountPaise
+      else if (p.status === PaymentStatus.CASH_COLLECTED) cashCollectedPaise += p.amountPaise
+      else if (p.status === PaymentStatus.WAIVED) waivedCount += 1
+      else if (p.status === PaymentStatus.REFUNDED) refundedPaise += p.amountPaise
+      if (
+        p.status === PaymentStatus.MISMATCH_REVIEW
+        || p.status === PaymentStatus.FAILED
+        || p.status === PaymentStatus.REFUND_PENDING
+      ) {
+        exceptions.push(p)
+      }
+    }
+
+    response.json({
+      summary: {
+        onlineCapturedPaise,
+        cashCollectedPaise,
+        totalNetPaise: onlineCapturedPaise + cashCollectedPaise,
+        waivedCount,
+        refundedPaise,
+        exceptionsCount: exceptions.length,
+      },
+      exceptions,
+      recentLedger: payments.slice(0, 30),
+    })
+  })
+
+  router.get('/pilot-metrics', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const clinicId = authUser.clinicId ?? DEFAULT_CLINIC_ID
+    const allAppts = typeof prisma.appointment?.findMany === 'function'
+      ? await prisma.appointment.findMany({
+        where: { clinicId },
+        select: {
+          id: true,
+          source: true,
+          status: true,
+          startTime: true,
+          estimatedStartTime: true,
+          checkedInAt: true,
+          consultationStartedAt: true,
+          completedAt: true,
+          tokenNumber: true,
+        },
+        take: 500,
+      }).catch(() => [])
+      : []
+
+    const bySource: Record<string, number> = {
+      [BookingSource.WEB]: 0,
+      [BookingSource.WHATSAPP]: 0,
+      [BookingSource.PHONE]: 0,
+      [BookingSource.WALKIN]: 0,
+    }
+    let completedWithTiming = 0
+    let sumActualWaitMin = 0
+    let sumEstWaitErrorMin = 0
+    let noShowCount = 0
+
+    for (const appt of allAppts) {
+      const src = appt.source ?? BookingSource.WEB
+      bySource[src] = (bySource[src] ?? 0) + 1
+      if (appt.status === AppointmentStatus.NO_SHOW) noShowCount += 1
+      if (appt.checkedInAt && appt.consultationStartedAt) {
+        completedWithTiming += 1
+        const actualMin = Math.max(0, (appt.consultationStartedAt.getTime() - appt.checkedInAt.getTime()) / 60_000)
+        sumActualWaitMin += actualMin
+        if (appt.estimatedStartTime) {
+          const estMin = Math.max(0, (appt.estimatedStartTime.getTime() - appt.checkedInAt.getTime()) / 60_000)
+          sumEstWaitErrorMin += Math.abs(actualMin - estMin)
+        }
+      }
+    }
+
+    response.json({
+      totalBookings: allAppts.length,
+      bySource,
+      noShowCount,
+      noShowRatePercent: allAppts.length > 0 ? Number(((noShowCount / allAppts.length) * 100).toFixed(1)) : 0,
+      measuredVisitsCount: completedWithTiming,
+      avgActualWaitMinutes: completedWithTiming > 0 ? Math.round(sumActualWaitMin / completedWithTiming) : null,
+      avgEstimateAbsoluteErrorMinutes: completedWithTiming > 0 ? Math.round(sumEstWaitErrorMin / completedWithTiming) : null,
+    })
+  })
+
+  router.get('/audit-logs', async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const auditModel = (prisma as { clinicAuditLog?: { findMany?: (args: unknown) => Promise<unknown[]> } }).clinicAuditLog
+    if (typeof auditModel?.findMany !== 'function') {
+      response.json({ logs: [] })
+      return
+    }
+    const logs = await auditModel.findMany({
+      where: { clinicId: authUser.clinicId ?? DEFAULT_CLINIC_ID },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    }).catch(() => [])
+    response.json({ logs })
   })
 
   return router

@@ -1,12 +1,13 @@
 import bcrypt from 'bcryptjs'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Router } from 'express'
-import { AppointmentStatus, UserRole, type PrismaClient } from './generated/prisma/client.js'
+import { AppointmentStatus, BookingSource, UserRole, type PrismaClient } from './generated/prisma/client.js'
 import { z } from 'zod'
 import { createConfirmedAppointment } from './booking.js'
 import {
   getMetaConfiguration,
   getMetaVerifyToken,
+  recordSimulatedWhatsAppMessage,
   sendWhatsAppInteractiveButtons,
   sendWhatsAppInteractiveList,
   sendWhatsAppTextMessage,
@@ -33,6 +34,7 @@ const availabilityCommands = /^(yes|op availability|availability)$/i
 const emergencyCommands = /^(emergency|emergency op|urgent)$/i
 const familyCommands = /^(family|family op|dependant|dependant op|dependent)$/i
 const helpDeskCommands = /^(contact staff|help desk|helpdesk|help|support|staff|agent|human)$/i
+const myOpTokenCommands = /^(?:my\s*(?:op\s*)?token|op\s*status|appointment\s*status|my\s*receipt|receipt)$/i
 const paymentStatusCheckCommands = /^(?:paid|payment(?:\s*(?:done|status|check|verified?))?|upi\s*done|check\s*payment|verify\s*payment|check\s*status)$/i
 
 function extractUtrFromWhatsAppMessage(rawBody: string) {
@@ -329,7 +331,12 @@ async function sendSafeWhatsApp(
   fallbackText?: { to: string; body: string },
 ) {
   const configuration = getMetaConfiguration()
-  if (!configuration) return
+  if (!configuration) {
+    if (fallbackText && process.env.WHATSAPP_SIMULATED_MODE === 'true') {
+      recordSimulatedWhatsAppMessage({ to: fallbackText.to, type: 'WHATSAPP_BOT', body: fallbackText.body })
+    }
+    return
+  }
 
   try {
     await action(configuration)
@@ -349,7 +356,7 @@ async function sendSafeWhatsApp(
 }
 
 async function notifyWhatsAppReply(to: string, message: string) {
-  await sendSafeWhatsApp((configuration) => sendWhatsAppTextMessage(configuration, to, message))
+  await sendSafeWhatsApp((configuration) => sendWhatsAppTextMessage(configuration, to, message), { to, body: message })
 }
 
 async function sendGenderPrompt(to: string, bodyText: string) {
@@ -1273,6 +1280,7 @@ async function finalizeWhatsAppBooking(
       requestedStart,
       timeZone,
       status: bookingStatus,
+      source: BookingSource.WHATSAPP,
       isEmergency,
       dependantId,
       patientGender,
@@ -1282,10 +1290,11 @@ async function finalizeWhatsAppBooking(
       vitals,
     })
 
-    if ('error' in result && result.error) {
+    if (('error' in result && result.error) || !('appointment' in result) || !result.appointment) {
       await clearSession(prisma, senderPhone)
-      await notifyWhatsAppReply(senderPhone, result.error)
-      return { status: 'conflict' as const, error: result.error }
+      const errText = ('error' in result && result.error) ? result.error : 'Unable to book slot.'
+      await notifyWhatsAppReply(senderPhone, errText)
+      return { status: 'conflict' as const, error: errText }
     }
 
     const confirmedTime = formatClinicTime(result.appointment.startTime, timeZone)
@@ -1317,24 +1326,29 @@ async function finalizeWhatsAppBooking(
     const initiatedPayment = payInit && 'payment' in payInit ? payInit.payment : null
     const checkoutUrl = buildPublicCheckoutUrl(result.appointment.id)
     const paymentLinkUrl = initiatedPayment?.paymentLinkUrl || checkoutUrl
-    const paymentDetailsBlock = `\n${formatWhatsAppUpiPaymentBlock({
-      amountPaise: initiatedPayment?.amountPaise ?? feePaise,
-      tokenNumber: result.appointment.tokenNumber,
-      paymentLinkUrl,
-      checkoutUrl,
-      isEmergency,
-    })}`
+    const paymentDetailsBlock = bookingStatus === AppointmentStatus.PENDING || !isEmergency
+      ? `\n${formatWhatsAppUpiPaymentBlock({
+        amountPaise: initiatedPayment?.amountPaise ?? feePaise,
+        tokenNumber: result.appointment.tokenNumber ?? 0,
+        paymentLinkUrl,
+        checkoutUrl,
+        isEmergency,
+      })}`
+      : `\nExpress Pay Link (optional — never delays emergency care): ${checkoutUrl}`
 
     if (bookingStatus === AppointmentStatus.PENDING) {
       const paymentLinkNote = paymentRequired
         ? (paymentLinkUrl
-          ? `Complete INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via Razorpay (PhonePe / Paytm / GPay / Online Banking) to confirm your slot automatically:${paymentDetailsBlock}`
+          ? `Complete INR ${formatAmountInr(initiatedPayment?.amountPaise ?? feePaise)} via Razorpay (PhonePe / Paytm / GPay / Online Banking) to confirm your slot and receive your OP Token:${paymentDetailsBlock}`
           : `Clinic verification is in progress for ${patientMobile}.`)
         : `Clinic verification is in progress for ${patientMobile}.${paymentDetailsBlock}`
 
+      const holdLabel = result.appointment.tokenNumber
+        ? `Ref Token #${result.appointment.tokenNumber}`
+        : `Hold Ref ${result.appointment.id.slice(0, 8).toUpperCase()}`
       await notifyWhatsAppReply(
         senderPhone,
-        `Status: PENDING ${paymentRequired ? 'PAYMENT' : 'VERIFICATION'}\nYour booking for ${sanitizePlainText(patientName, 80)}${ageLabel} with Dr. ${doctorDisplayName} on ${appointmentDate} at ${format12HourTime(confirmedTime)} is held (Ref Token #${result.appointment.tokenNumber}).\n${paymentLinkNote}`,
+        `Status: PENDING ${paymentRequired ? 'PAYMENT' : 'VERIFICATION'}\nYour booking for ${sanitizePlainText(patientName, 80)}${ageLabel} with Dr. ${doctorDisplayName} on ${appointmentDate} at ${format12HourTime(confirmedTime)} is held (${holdLabel}).\n${paymentLinkNote}`,
       )
 
       return {
@@ -1348,7 +1362,7 @@ async function finalizeWhatsAppBooking(
     }
 
     const headerLine = isEmergency
-      ? 'EMERGENCY OP CONFIRMED\nPriority: HIGH (Top of Queue)'
+      ? 'URGENT EMERGENCY CARE GUIDANCE: If life-threatening, call 108 or go directly to the Emergency Desk immediately — emergency assistance never requires waiting in a paid queue.\n\nEMERGENCY OP CONFIRMED\nPriority: HIGH (Top of Queue)'
       : 'Status: CONFIRMED'
     await notifyWhatsAppReply(
       senderPhone,
@@ -2037,7 +2051,7 @@ export function createWebhookRouter(prisma: PrismaClient) {
       return
     }
 
-    if (paymentStatusCheckCommands.test(rawBody) && !isTextInputBookingStep) {
+    if ((paymentStatusCheckCommands.test(rawBody) || myOpTokenCommands.test(rawBody)) && !isTextInputBookingStep) {
       const statusCheck = await checkWhatsAppPaymentStatusByPhone(prisma, phone)
       if (!statusCheck.found) {
         await notifyWhatsAppReply(
@@ -2052,23 +2066,28 @@ export function createWebhookRouter(prisma: PrismaClient) {
       const dateStr = getClinicDateKey(new Date(appt.appointmentDate), 'UTC')
       const timeLabel = format12HourTime(formatClinicTime(new Date(appt.startTime), timeZone))
       const doctorName = `${appt.doctor.user.firstName} ${appt.doctor.user.lastName}`
+      const tokenText = appt.tokenNumber ? `#${appt.tokenNumber}` : `Hold ${appt.id.slice(0, 8).toUpperCase()}`
 
       if (statusCheck.paid) {
         await clearSession(prisma, phone)
         const ref = statusCheck.payment?.providerPaymentId || statusCheck.payment?.transactionId || ''
         await notifyWhatsAppReply(
           phone,
-          `Payment Verified & OP Confirmed!\nStatus: CONFIRMED · Fee Paid${ref ? ` (UTR: ${ref})` : ''}\nOP Token Number: #${appt.tokenNumber}\nDoctor: Dr. ${doctorName} (${appt.specialty.name})\nDate & Time: ${dateStr} at ${timeLabel}`,
+          `My OP Token · Verified & Confirmed\nStatus: ${appt.status} · Fee Paid${ref ? ` (Ref: ${ref})` : ''}\nOP Token Number: ${tokenText}\nDoctor: Dr. ${doctorName} (${appt.specialty.name})\nDate & Time: ${dateStr} at ${timeLabel}\nReceipt Link: ${statusCheck.checkoutUrl}`,
         )
-        response.status(200).json({ status: 'payment_verified', appointmentId: appt.id })
+        response.status(200).json({
+          status: 'payment_verified',
+          appointmentId: appt.id,
+          tokenNumber: appt.tokenNumber,
+        })
         return
       }
 
       await notifyWhatsAppReply(
         phone,
         statusCheck.upiVpa
-          ? `Payment Pending (Not Verified Yet)\nOP Token #${appt.tokenNumber} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\n1. Pay via Razorpay / UPI: ${statusCheck.checkoutUrl}\n2. UPI ID: ${statusCheck.upiVpa}\n3. Or reply *UTR <12-digit reference>* here after paying.`
-          : `Payment Pending (Not Verified Yet)\nOP Token #${appt.tokenNumber} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\nPay online (PhonePe / Paytm / GPay / Online Banking via Razorpay): ${statusCheck.checkoutUrl}`,
+          ? `Payment Pending (Not Verified Yet)\nOP ${tokenText} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\n1. Pay via Razorpay / UPI: ${statusCheck.checkoutUrl}\n2. UPI ID: ${statusCheck.upiVpa}\n3. Or reply *UTR <12-digit reference>* here after paying.`
+          : `Payment Pending (Not Verified Yet)\nOP ${tokenText} for Dr. ${doctorName} on ${dateStr} at ${timeLabel} is waiting for INR ${formatAmountInr(statusCheck.amountPaise)}.\nPay online (PhonePe / Paytm / GPay / Online Banking via Razorpay): ${statusCheck.checkoutUrl}`,
       )
       response.status(200).json({ status: 'payment_pending', appointmentId: appt.id })
       return

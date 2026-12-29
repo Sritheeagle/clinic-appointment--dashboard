@@ -61,10 +61,16 @@ function createOptionalRedisStore(prefix: string, windowMs: number): Store | und
 }
 
 export function sanitizePlainText(value: string, maxLength = 500) {
-  return value
-    .replace(/\0/g, '')
+  let cleaned = ''
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code === 0 || (code >= 1 && code <= 8) || code === 11 || code === 12 || (code >= 14 && code <= 31) || code === 127) {
+      continue
+    }
+    cleaned += value[i]
+  }
+  return cleaned
     .replace(/<[^>]*>/g, ' ')
-    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLength)
@@ -98,6 +104,10 @@ export function requireMetaWebhookSignature(
 ) {
   const appSecret = process.env.META_APP_SECRET?.trim()
   if (!appSecret) {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_UNSIGNED_META_WEBHOOK_TEST !== 'true') {
+      response.status(503).json({ error: 'Meta webhook signing secret is not configured in production.' })
+      return
+    }
     next()
     return
   }

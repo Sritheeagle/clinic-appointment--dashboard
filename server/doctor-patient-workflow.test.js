@@ -3,28 +3,58 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import bcrypt from 'bcryptjs'
 import { test } from 'node:test'
+import { Prisma } from './generated/prisma/client.js'
 import { createApp } from './app.ts'
 import { getClinicDateKey } from './time.ts'
 
 process.env.JWT_SECRET ??= 'test-only-secret-with-more-than-thirty-two-bytes'
 
 export function createStatefulClinicPrisma() {
+  const clinics = [
+    {
+      id: '00000000-0000-4000-8000-000000000099',
+      slug: 'carepoint',
+      name: 'SriVoraTech Carepoint Clinic',
+      tagline: 'Trusted Outpatient Care',
+      accentColor: '#166534',
+      timeZone: 'Asia/Kolkata',
+      consultationFeePaise: 200,
+      emergencyFeePaise: 500,
+      gracePeriodMinutes: 10,
+      maxRequeueCount: 2,
+      reservationHoldMinutes: 10,
+      requirePaymentBeforeConfirm: true,
+      allowWalkInAtClinicPay: true,
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ]
   const specialties = [
-    { id: '00000000-0000-4000-8000-000000000001', name: 'Dentistry', description: 'Dental OP', isActive: true, createdAt: new Date() },
-    { id: '00000000-0000-4000-8000-000000000002', name: 'Dermatology', description: 'Skin OP', isActive: true, createdAt: new Date() },
+    { id: '00000000-0000-4000-8000-000000000001', clinicId: '00000000-0000-4000-8000-000000000099', name: 'Dentistry', description: 'Dental OP', isActive: true, createdAt: new Date() },
+    { id: '00000000-0000-4000-8000-000000000002', clinicId: '00000000-0000-4000-8000-000000000099', name: 'Dermatology', description: 'Skin OP', isActive: true, createdAt: new Date() },
   ]
   const users = []
+  const patientProfiles = []
+  const caregiverAuthorizations = []
   const doctorProfiles = []
   const schedules = []
   const queueDays = []
+  const doctorSessions = []
   const dependants = []
   const appointments = []
+  const stateEvents = []
   const medicalHistories = []
   const payments = []
+  const refundRequests = []
+  const consentRecords = []
+  const auditLogs = []
+  const outageBatches = []
   const helpDeskTickets = []
   const resetRequests = []
   const outbox = []
   const whatsappSessions = new Map()
+  let txChain = Promise.resolve()
 
   const hydrateDoctor = (doc) => {
     const user = users.find((u) => u.id === doc.userId)
@@ -40,18 +70,26 @@ export function createStatefulClinicPrisma() {
 
   const hydrateAppointment = (appt) => {
     const patient = users.find((u) => u.id === appt.patientId)
+    const patientProfile = appt.patientProfileId
+      ? patientProfiles.find((p) => p.id === appt.patientProfileId) ?? null
+      : null
     const dependant = appt.dependantId ? dependants.find((d) => d.id === appt.dependantId) ?? null : null
     const doc = doctorProfiles.find((d) => d.id === appt.doctorId)
     const docUser = doc ? users.find((u) => u.id === doc.userId) : null
     const specialty = specialties.find((s) => s.id === appt.specialtyId)
     const medicalHistory = medicalHistories.find((m) => m.appointmentId === appt.id) ?? null
+    const apptPayments = payments.filter((p) => p.appointmentId === appt.id)
+    const apptRefunds = refundRequests.filter((r) => r.appointmentId === appt.id)
     return {
       ...appt,
       patient: patient ? { ...patient } : null,
+      patientProfile,
       dependant: dependant ? { ...dependant } : null,
       doctor: doc ? { ...doc, user: docUser ? { ...docUser } : null } : null,
       specialty: specialty ? { ...specialty } : null,
       medicalHistory: medicalHistory ? { ...medicalHistory } : null,
+      payments: apptPayments,
+      refundRequests: apptRefunds,
     }
   }
 
@@ -66,36 +104,116 @@ export function createStatefulClinicPrisma() {
     return true
   }
 
+  const matchesWhereClause = (item, clause) => {
+    if (!clause) return true
+    for (const [key, val] of Object.entries(clause)) {
+      if (key === 'OR' && Array.isArray(val)) {
+        if (!val.some((sub) => matchesWhereClause(item, sub))) return false
+        continue
+      }
+      if (key === 'AND' && Array.isArray(val)) {
+        if (!val.every((sub) => matchesWhereClause(item, sub))) return false
+        continue
+      }
+      if (val && typeof val === 'object' && !(val instanceof Date)) {
+        if (val.in && !val.in.includes(item[key])) return false
+        if (val.not !== undefined && item[key] === val.not) return false
+        if (val.notIn && val.notIn.includes(item[key])) return false
+        if (val.contains && !String(item[key] || '').toLowerCase().includes(String(val.contains).toLowerCase())) return false
+        if (val.gt || val.gte || val.lt || val.lte) {
+          if (!matchesDateFilter(item[key], val)) return false
+        }
+      } else if (val instanceof Date) {
+        if (new Date(item[key]).getTime() !== val.getTime()) return false
+      } else if (item[key] !== val) {
+        return false
+      }
+    }
+    return true
+  }
+
   const filterAppointments = (where = {}) => appointments.filter((appt) => {
     if (where.id && appt.id !== where.id) return false
+    if (where.clinicId && appt.clinicId !== where.clinicId) return false
     if (where.patientId && appt.patientId !== where.patientId) return false
+    if (where.patientProfileId && appt.patientProfileId !== where.patientProfileId) return false
     if (where.doctorId && appt.doctorId !== where.doctorId) return false
     if (where.specialtyId && appt.specialtyId !== where.specialtyId) return false
+    if (where.idempotencyKey && appt.idempotencyKey !== where.idempotencyKey) return false
     if (where.isEmergency !== undefined && appt.isEmergency !== where.isEmergency) return false
+    if (where.disruptionStatus) {
+      if (typeof where.disruptionStatus === 'string' && appt.disruptionStatus !== where.disruptionStatus) return false
+      if (where.disruptionStatus.in && !where.disruptionStatus.in.includes(appt.disruptionStatus)) return false
+    }
     if (where.appointmentDate && !matchesDateFilter(appt.appointmentDate, where.appointmentDate)) return false
     if (where.startTime && !matchesDateFilter(appt.startTime, where.startTime)) return false
+    if (where.holdExpiresAt && !matchesDateFilter(appt.holdExpiresAt, where.holdExpiresAt)) return false
+    if (where.createdAt && !matchesDateFilter(appt.createdAt, where.createdAt)) return false
+    if (where.tokenNumber) {
+      if (where.tokenNumber.not === null && appt.tokenNumber === null) return false
+    }
     if (where.status) {
       if (typeof where.status === 'string' && appt.status !== where.status) return false
       if (where.status.in && !where.status.in.includes(appt.status)) return false
       if (where.status.not && appt.status === where.status.not) return false
+      if (where.status.notIn && where.status.notIn.includes(appt.status)) return false
     }
+    if (where.OR && !where.OR.some((clause) => matchesWhereClause(appt, clause))) return false
     return true
   })
 
   const prisma = {
+    clinics,
     specialties,
     users,
+    patientProfiles,
+    caregiverAuthorizations,
     doctorProfiles,
+    schedules,
+    doctorSessions,
     appointments,
+    stateEvents,
     payments,
+    refundRequests,
     dependants,
     medicalHistories,
+    consentRecords,
+    auditLogs,
+    outageBatches,
     outbox,
+    clinic: {
+      findFirst: async ({ where } = {}) => clinics.find((c) => (!where?.id || c.id === where.id) && (!where?.slug || c.slug === where.slug) && (!where?.isActive || c.isActive === where.isActive)) ?? clinics[0] ?? null,
+      findUnique: async ({ where }) => clinics.find((c) => (where.id && c.id === where.id) || (where.slug && c.slug === where.slug)) ?? null,
+      findMany: async () => [...clinics],
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...data }
+        clinics.push(created)
+        return created
+      },
+      upsert: async ({ where, create, update }) => {
+        const existing = clinics.find((c) => (where.id && c.id === where.id) || (where.slug && c.slug === where.slug))
+        if (existing) {
+          Object.assign(existing, update, { updatedAt: new Date() })
+          return existing
+        }
+        const created = { id: where.id || randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...create }
+        clinics.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const existing = clinics.find((c) => c.id === where.id)
+        Object.assign(existing, data, { updatedAt: new Date() })
+        return existing
+      },
+    },
     specialty: {
-      findMany: async ({ where } = {}) => specialties.filter((s) => (where?.isActive === undefined ? true : s.isActive === where.isActive)),
+      findMany: async ({ where } = {}) => specialties.filter((s) => (
+        (where?.isActive === undefined || s.isActive === where.isActive)
+        && (!where?.clinicId || s.clinicId === where.clinicId)
+      )),
       findUnique: async ({ where }) => specialties.find((s) => s.id === where.id || s.name === where.name) ?? null,
       create: async ({ data }) => {
-        const created = { id: randomUUID(), isActive: true, createdAt: new Date(), ...data }
+        const created = { id: randomUUID(), clinicId: '00000000-0000-4000-8000-000000000099', isActive: true, createdAt: new Date(), ...data }
         specialties.push(created)
         return created
       },
@@ -120,11 +238,13 @@ export function createStatefulClinicPrisma() {
       },
       findMany: async ({ where } = {}) => users
         .filter((u) => {
+          if (where?.clinicId && u.clinicId !== where.clinicId) return false
           if (where?.role) {
             if (typeof where.role === 'string' && u.role !== where.role) return false
             if (where.role.in && !where.role.in.includes(u.role)) return false
           }
           if (where?.isActive !== undefined && u.isActive !== where.isActive) return false
+          if (where?.OR && !where.OR.some((clause) => matchesWhereClause(u, clause))) return false
           return true
         })
         .map(({ passwordHash: _passwordHash, ...u }) => {
@@ -136,9 +256,12 @@ export function createStatefulClinicPrisma() {
         const { doctorProfile: nestedDoc, ...userFields } = data
         const createdUser = {
           id: userId,
+          clinicId: '00000000-0000-4000-8000-000000000099',
           username: null,
           phone: null,
           whatsappConsent: false,
+          mfaEnabled: false,
+          mfaSecretEncrypted: null,
           isActive: true,
           lastLoginAt: null,
           passwordResetAt: null,
@@ -155,6 +278,7 @@ export function createStatefulClinicPrisma() {
           createdDoc = {
             id: docId,
             userId,
+            clinicId: createdUser.clinicId,
             isAvailable: true,
             averageConsultationMinutes: 15,
             ...docFields,
@@ -172,6 +296,56 @@ export function createStatefulClinicPrisma() {
         const found = users.find((u) => u.id === where.id)
         Object.assign(found, data, { updatedAt: new Date() })
         return found
+      },
+    },
+    patientProfile: {
+      findUnique: async ({ where }) => patientProfiles.find((p) => p.id === where.id || p.userId === where.userId) ?? null,
+      findFirst: async ({ where } = {}) => patientProfiles.find((p) => matchesWhereClause(p, where)) ?? null,
+      findMany: async ({ where } = {}) => patientProfiles.filter((p) => matchesWhereClause(p, where)).map((p) => {
+        const accountHolder = p.userId ? users.find((u) => u.id === p.userId) ?? null : null
+        return { ...p, accountHolder }
+      }),
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), clinicId: '00000000-0000-4000-8000-000000000099', createdAt: new Date(), updatedAt: new Date(), ...data }
+        patientProfiles.push(created)
+        return created
+      },
+      upsert: async ({ where, create, update }) => {
+        const existing = patientProfiles.find((p) => (where.id && p.id === where.id) || (where.userId && p.userId === where.userId))
+        if (existing) {
+          Object.assign(existing, update, { updatedAt: new Date() })
+          return existing
+        }
+        const created = { id: randomUUID(), clinicId: '00000000-0000-4000-8000-000000000099', createdAt: new Date(), updatedAt: new Date(), ...create }
+        patientProfiles.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const found = patientProfiles.find((p) => p.id === where.id)
+        Object.assign(found, data, { updatedAt: new Date() })
+        return found
+      },
+    },
+    caregiverAuthorization: {
+      findFirst: async ({ where } = {}) => caregiverAuthorizations.find((c) => matchesWhereClause(c, where)) ?? null,
+      findMany: async ({ where } = {}) => caregiverAuthorizations.filter((c) => matchesWhereClause(c, where)),
+      upsert: async ({ where, create, update }) => {
+        const k = where.patientProfileId_caregiverUserId
+        const existing = k
+          ? caregiverAuthorizations.find((c) => c.patientProfileId === k.patientProfileId && c.caregiverUserId === k.caregiverUserId)
+          : null
+        if (existing) {
+          Object.assign(existing, update, { updatedAt: new Date() })
+          return existing
+        }
+        const created = { id: randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...create }
+        caregiverAuthorizations.push(created)
+        return created
+      },
+      updateMany: async ({ where, data }) => {
+        const matched = caregiverAuthorizations.filter((c) => matchesWhereClause(c, where))
+        for (const row of matched) Object.assign(row, data, { updatedAt: new Date() })
+        return { count: matched.length }
       },
     },
     doctorProfile: {
@@ -212,6 +386,10 @@ export function createStatefulClinicPrisma() {
       },
     },
     doctorSchedule: {
+      findUnique: async ({ where }) => schedules.find((s) => (
+        s.doctorId === where.doctorId_dayOfWeek.doctorId
+        && s.dayOfWeek === where.doctorId_dayOfWeek.dayOfWeek
+      )) ?? null,
       upsert: async ({ where, create, update }) => {
         const existing = schedules.find((s) => s.doctorId === where.doctorId_dayOfWeek.doctorId && s.dayOfWeek === where.doctorId_dayOfWeek.dayOfWeek)
         if (existing) {
@@ -244,46 +422,124 @@ export function createStatefulClinicPrisma() {
         return created
       },
     },
+    doctorSession: {
+      findUnique: async ({ where }) => {
+        if (where.id) return doctorSessions.find((s) => s.id === where.id) ?? null
+        const k = where.doctorId_sessionDate
+        if (!k) return null
+        return doctorSessions.find((s) => s.doctorId === k.doctorId && new Date(s.sessionDate).getTime() === new Date(k.sessionDate).getTime()) ?? null
+      },
+      findMany: async ({ where } = {}) => doctorSessions.filter((s) => matchesWhereClause(s, where)),
+      upsert: async ({ where, create, update }) => {
+        const k = where.doctorId_sessionDate
+        const existing = doctorSessions.find((s) => s.doctorId === k.doctorId && new Date(s.sessionDate).getTime() === new Date(k.sessionDate).getTime())
+        if (existing) {
+          Object.assign(existing, update, { updatedAt: new Date() })
+          return existing
+        }
+        const created = { id: randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...create }
+        doctorSessions.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const found = doctorSessions.find((s) => s.id === where.id)
+        Object.assign(found, data, { updatedAt: new Date() })
+        return found
+      },
+    },
     dependant: {
       findMany: async ({ where }) => dependants.filter((d) => d.userId === where.userId),
       findFirst: async ({ where }) => dependants.find((d) => d.id === where.id && (!where.userId || d.userId === where.userId)) ?? null,
       findUnique: async ({ where }) => dependants.find((d) => d.id === where.id) ?? null,
       create: async ({ data }) => {
-        const created = { id: randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...data }
+        const created = {
+          id: randomUUID(),
+          canViewHistory: data.canViewHistory ?? !['Spouse', 'Parent'].includes(data.relationship),
+          patientProfileId: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        }
         dependants.push(created)
         return created
       },
+      update: async ({ where, data }) => {
+        const found = dependants.find((d) => d.id === where.id)
+        Object.assign(found, data, { updatedAt: new Date() })
+        return found
+      },
     },
     appointment: {
-      findMany: async ({ where, orderBy } = {}) => {
+      findMany: async ({ where, orderBy, take } = {}) => {
         const list = filterAppointments(where).map(hydrateAppointment)
         if (Array.isArray(orderBy)) {
-          list.sort((a, b) => a.tokenNumber - b.tokenNumber)
+          list.sort((a, b) => (a.queuePosition ?? a.tokenNumber ?? 999999) - (b.queuePosition ?? b.tokenNumber ?? 999999))
+        } else if (orderBy && typeof orderBy === 'object') {
+          if (orderBy.tokenNumber === 'desc') {
+            list.sort((a, b) => (b.tokenNumber ?? 0) - (a.tokenNumber ?? 0))
+          } else if (orderBy.tokenNumber === 'asc') {
+            list.sort((a, b) => (a.tokenNumber ?? 999999) - (b.tokenNumber ?? 999999))
+          }
         }
-        return list
+        return typeof take === 'number' ? list.slice(0, take) : list
       },
       findFirst: async ({ where, orderBy } = {}) => {
         let list = filterAppointments(where)
         if (orderBy?.tokenNumber === 'desc') {
-          list = [...list].sort((a, b) => b.tokenNumber - a.tokenNumber)
+          list = [...list].sort((a, b) => (b.tokenNumber ?? 0) - (a.tokenNumber ?? 0))
         } else if (Array.isArray(orderBy)) {
           list = [...list].sort((a, b) => (
             Number(Boolean(b.isEmergency)) - Number(Boolean(a.isEmergency))
             || new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-            || a.tokenNumber - b.tokenNumber
+            || (a.tokenNumber ?? 999999) - (b.tokenNumber ?? 999999)
           ))
         }
         return list[0] ? hydrateAppointment(list[0]) : null
       },
       findUnique: async ({ where }) => {
-        const found = appointments.find((a) => a.id === where.id)
+        const found = appointments.find((a) => (
+          (where.id && a.id === where.id)
+          || (where.idempotencyKey && a.idempotencyKey === where.idempotencyKey)
+        ))
         return found ? hydrateAppointment(found) : null
       },
       create: async ({ data }) => {
+        if (data.idempotencyKey && appointments.some((a) => a.idempotencyKey === data.idempotencyKey)) {
+          throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: '7.10.1' })
+        }
+        const slotConflict = appointments.some((a) => (
+          a.doctorId === data.doctorId
+          && new Date(a.startTime).getTime() === new Date(data.startTime).getTime()
+          && !['CANCELLED', 'NO_SHOW', 'RESCHEDULED'].includes(a.status)
+        ))
+        if (slotConflict) {
+          throw new Prisma.PrismaClientKnownRequestError('Unique slot constraint failed', { code: 'P2002', clientVersion: '7.10.1' })
+        }
         const created = {
           id: randomUUID(),
+          clinicId: '00000000-0000-4000-8000-000000000099',
+          tokenNumber: null,
+          queuePosition: null,
           isEmergency: false,
+          source: 'WEB',
+          idempotencyKey: null,
           dependantId: null,
+          patientProfileId: null,
+          doctorSessionId: null,
+          disruptionStatus: 'NONE',
+          disruptionReason: null,
+          rescheduledFromId: null,
+          replacedByAppointmentId: null,
+          replacesAppointmentId: null,
+          skipCount: 0,
+          skippedAt: null,
+          graceExpiresAt: null,
+          requeuedAt: null,
+          consultationStartedAt: null,
+          completedAt: null,
+          etaRangeMin: null,
+          etaRangeMax: null,
+          holdExpiresAt: null,
           patientGender: null,
           patientAge: null,
           patientMobile: null,
@@ -292,7 +548,7 @@ export function createStatefulClinicPrisma() {
           estimatedStartTime: null,
           delayNotifiedAt: null,
           reminderSentAt: null,
-          consultationFeePaise: 0,
+          consultationFeePaise: 200,
           paymentStatus: null,
           createdAt: new Date(),
           updatedAt: new Date(),
@@ -385,11 +641,12 @@ export function createStatefulClinicPrisma() {
         || (where.providerOrderId && p.providerOrderId === where.providerOrderId)
         || (where.providerPaymentId && p.providerPaymentId === where.providerPaymentId)
       )) ?? null,
-      findFirst: async ({ where }) => payments.find((p) => (
-        (!where.appointmentId || p.appointmentId === where.appointmentId)
-        && (!where.id?.not || p.id !== where.id.not)
-        && (!where.status?.in || where.status.in.includes(p.status))
-        && (!where.OR || where.OR.some((clause) => (
+      findFirst: async ({ where } = {}) => payments.find((p) => (
+        (!where?.appointmentId || p.appointmentId === where.appointmentId)
+        && (!where?.clinicId || p.clinicId === where.clinicId)
+        && (!where?.id?.not || p.id !== where.id.not)
+        && (!where?.status?.in || where.status.in.includes(p.status))
+        && (!where?.OR || where.OR.some((clause) => (
           (clause.transactionId && p.transactionId === clause.transactionId)
           || (clause.providerPaymentId && p.providerPaymentId === clause.providerPaymentId)
         )))
@@ -399,13 +656,26 @@ export function createStatefulClinicPrisma() {
           ? where.appointmentId.in.includes(p.appointmentId)
           : p.appointmentId === where.appointmentId))
         && (!where?.userId || p.userId === where.userId)
-      )),
+        && (!where?.clinicId || p.clinicId === where.clinicId)
+        && (!where?.status || (typeof where.status === 'string' ? p.status === where.status : where.status.in?.includes(p.status)))
+        && (!where?.createdAt || matchesDateFilter(p.createdAt, where.createdAt))
+      )).map((p) => ({
+        ...p,
+        appointment: appointments.find((a) => a.id === p.appointmentId) ?? null,
+      })),
       create: async ({ data }) => {
         const created = {
           id: randomUUID(),
+          clinicId: '00000000-0000-4000-8000-000000000099',
           providerPaymentId: null,
           failureReason: null,
           lastReconciledAt: null,
+          receiptNumber: null,
+          waiverReason: null,
+          cashierUserId: null,
+          capturedAt: null,
+          refundedAt: null,
+          mismatchReason: null,
           createdAt: new Date(),
           updatedAt: new Date(),
           ...data,
@@ -416,6 +686,84 @@ export function createStatefulClinicPrisma() {
       update: async ({ where, data }) => {
         const found = payments.find((p) => p.id === where.id)
         Object.assign(found, data, { updatedAt: new Date() })
+        return found
+      },
+      updateMany: async ({ where, data }) => {
+        const matched = payments.filter((p) => matchesWhereClause(p, where))
+        for (const row of matched) Object.assign(row, data, { updatedAt: new Date() })
+        return { count: matched.length }
+      },
+    },
+    appointmentStateEvent: {
+      findMany: async ({ where } = {}) => stateEvents.filter((e) => !where?.appointmentId || e.appointmentId === where.appointmentId),
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), createdAt: new Date(), ...data }
+        stateEvents.push(created)
+        return created
+      },
+    },
+    refundRequest: {
+      findUnique: async ({ where }) => {
+        const found = refundRequests.find((r) => (where.id && r.id === where.id) || (where.idempotencyKey && r.idempotencyKey === where.idempotencyKey))
+        if (!found) return null
+        const appt = appointments.find((a) => a.id === found.appointmentId) ?? null
+        return {
+          ...found,
+          payment: payments.find((p) => p.id === found.paymentId) ?? null,
+          appointment: appt ? hydrateAppointment(appt) : null,
+          patient: appt ? users.find((u) => u.id === appt.patientId) ?? null : null,
+        }
+      },
+      findFirst: async ({ where } = {}) => refundRequests.find((r) => matchesWhereClause(r, where)) ?? null,
+      findMany: async ({ where } = {}) => refundRequests.filter((r) => matchesWhereClause(r, where)).map((r) => ({
+        ...r,
+        appointment: appointments.find((a) => a.id === r.appointmentId) ?? null,
+        payment: payments.find((p) => p.id === r.paymentId) ?? null,
+      })),
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...data }
+        refundRequests.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const found = refundRequests.find((r) => r.id === where.id)
+        Object.assign(found, data, { updatedAt: new Date() })
+        return found
+      },
+    },
+    consentRecord: {
+      findMany: async ({ where } = {}) => consentRecords.filter((c) => matchesWhereClause(c, where)),
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), createdAt: new Date(), ...data }
+        consentRecords.push(created)
+        return created
+      },
+    },
+    clinicAuditLog: {
+      findMany: async ({ where, take } = {}) => {
+        const list = auditLogs.filter((l) => matchesWhereClause(l, where)).slice().reverse()
+        return typeof take === 'number' ? list.slice(0, take) : list
+      },
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), createdAt: new Date(), ...data }
+        auditLogs.push(created)
+        return created
+      },
+    },
+    offlineOutageBatch: {
+      findUnique: async ({ where }) => outageBatches.find((b) => (
+        (where.id && b.id === where.id)
+        || (where.localTempRef && b.localTempRef === where.localTempRef)
+        || (where.idempotencyKey && b.idempotencyKey === where.idempotencyKey)
+      )) ?? null,
+      create: async ({ data }) => {
+        const created = { id: randomUUID(), createdAt: new Date(), ...data }
+        outageBatches.push(created)
+        return created
+      },
+      update: async ({ where, data }) => {
+        const found = outageBatches.find((b) => b.id === where.id)
+        Object.assign(found, data)
         return found
       },
     },
@@ -494,7 +842,11 @@ export function createStatefulClinicPrisma() {
       },
     },
     $queryRaw: async () => [{ id: doctorProfiles[0]?.id ?? 'ok' }],
-    $transaction: async (callback) => callback(prisma),
+    $transaction: async (callback) => {
+      const next = txChain.then(() => callback(prisma))
+      txChain = next.catch(() => undefined)
+      return next
+    },
   }
 
   return prisma

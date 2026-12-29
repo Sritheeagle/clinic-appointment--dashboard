@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { flushOfflineQueue, getOfflineQueueCount, subscribeOfflineQueue } from '../api.js'
+import { flushOfflineQueue, getLastSyncAt, getOfflineQueueCount, subscribeLastSyncAt, subscribeOfflineQueue } from '../api.js'
+import { getSavedLanguage, setSavedLanguage, t } from '../i18n.js'
 
 function Icon({ name }) {
   const paths = {
@@ -82,11 +83,14 @@ function getNavigationForRole(role) {
 function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
   const [queuedCount, setQueuedCount] = useState(() => getOfflineQueueCount())
+  const [lastSyncAt, setLastSyncAt] = useState(() => getLastSyncAt())
+  const [lang, setLang] = useState(() => getSavedLanguage())
   const [syncNotice, setSyncNotice] = useState('')
   const [syncing, setSyncing] = useState(false)
 
   useEffect(() => {
     const unsubscribeQueue = subscribeOfflineQueue(setQueuedCount)
+    const unsubscribeSync = subscribeLastSyncAt(setLastSyncAt)
     const onOnline = () => {
       setIsOnline(true)
     }
@@ -100,16 +104,20 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
         setSyncNotice(`Synced ${synced} offline action${synced === 1 ? '' : 's'} with clinic server.`)
       }
     }
+    const onLangChange = (event) => setLang(event.detail || getSavedLanguage())
 
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
     window.addEventListener('carepoint:synced', onSynced)
+    window.addEventListener('carepoint:lang', onLangChange)
 
     return () => {
       unsubscribeQueue()
+      unsubscribeSync()
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
       window.removeEventListener('carepoint:synced', onSynced)
+      window.removeEventListener('carepoint:lang', onLangChange)
     }
   }, [])
 
@@ -222,14 +230,27 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
             </div>
           </div>
           <div className="topbar-actions">
-            {!isOnline && (
+            {!isOnline ? (
               <span className="status-badge status-pending" role="status">Offline cache active</span>
-            )}
+            ) : lastSyncAt ? (
+              <span className="portal-muted" style={{ fontSize: '0.78rem' }} title={`Last server sync: ${lastSyncAt}`}>
+                {t('syncedAt', lang)}: {new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit' }).format(new Date(lastSyncAt))}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="portal-secondary-button"
+              style={{ padding: '4px 10px', fontSize: '0.8rem' }}
+              onClick={() => setLang(setSavedLanguage(lang === 'en' ? 'te' : 'en'))}
+              title="Switch English / తెలుగు"
+            >
+              {lang === 'en' ? 'తెలుగు' : 'EN'}
+            </button>
             <div className="topbar-user">
               <div className="profile-avatar">{initials}</div>
               <span>{fullName}</span>
             </div>
-            <button type="button" className="topbar-signout" onClick={onLogout}>Sign out</button>
+            <button type="button" className="topbar-signout" onClick={onLogout}>{t('signOut', lang)}</button>
           </div>
         </header>
         <nav className="mobile-portal-nav" aria-label="Mobile workspace navigation">
@@ -257,7 +278,7 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
           <div className={`offline-sync-banner${!isOnline ? ' is-offline' : ''}`} role="status">
             <span>
               {!isOnline
-                ? `Network offline — viewing cached clinic data.${queuedCount > 0 ? ` ${queuedCount} pending action${queuedCount === 1 ? '' : 's'} queued for automatic sync.` : ''}`
+                ? `${t('offlineBanner', lang)}${queuedCount > 0 ? ` ${queuedCount} pending action${queuedCount === 1 ? '' : 's'} queued.` : ''}`
                 : queuedCount > 0
                   ? `${queuedCount} offline action${queuedCount === 1 ? '' : 's'} ready to sync.`
                   : syncNotice}

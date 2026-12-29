@@ -31,9 +31,23 @@ services:
           property: connectionString
       - key: JWT_SECRET
         generateValue: true
+      - key: PUBLIC_PAYMENT_SIGNING_SECRET
+        generateValue: true
+      - key: MFA_ENCRYPTION_KEY
+        generateValue: true
+      - key: CLINIC_SLUG
+        value: carepoint
+      - key: CLINIC_GRACE_PERIOD_MINUTES
+        value: "10"
+      - key: CLINIC_MAX_REQUEUE_COUNT
+        value: "2"
+      - key: CLINIC_RESERVATION_HOLD_MINUTES
+        value: "15"
       - key: META_ACCESS_TOKEN
         sync: false
       - key: META_PHONE_NUMBER_ID
+        sync: false
+      - key: META_WABA_ID
         sync: false
       - key: META_GRAPH_API_VERSION
         sync: false
@@ -44,6 +58,8 @@ services:
       - key: META_TEMPLATE_QUEUE_READY
         sync: false
       - key: META_TEMPLATE_DELAY_ALERT
+        sync: false
+      - key: META_TEMPLATE_REMINDER
         sync: false
       - key: META_APP_SECRET
         sync: false

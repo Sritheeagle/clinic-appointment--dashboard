@@ -1,10 +1,12 @@
 import bcrypt from 'bcryptjs'
-import { randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import rateLimit from 'express-rate-limit'
 import jwt from 'jsonwebtoken'
 import { UserRole, type PrismaClient } from './generated/prisma/client.js'
 import { z } from 'zod'
+import { recordAuditLog, recordConsentEvent } from './audit.js'
+import { DEFAULT_CLINIC_ID } from './config.js'
 
 const cookieName = 'clinic_session'
 const bcryptSaltRounds = 10
@@ -31,6 +33,7 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().trim().min(1).max(254).transform((value) => value.toLowerCase()),
   password: z.string().min(1).max(128),
+  mfaCode: z.string().trim().regex(/^\d{6}$/).optional(),
 })
 const loginEmailSchema = z.string().email()
 const forgotPasswordSchema = z.object({
@@ -41,6 +44,7 @@ const forgotPasswordSchema = z.object({
 export type AuthUser = {
   id: string
   role: UserRole
+  clinicId: string
 }
 
 declare global {
@@ -61,14 +65,102 @@ function getJwtSecret() {
   return secret
 }
 
+function getMfaKeyBuffer() {
+  const raw = process.env.MFA_ENCRYPTION_KEY?.trim() || getJwtSecret()
+  return createHmac('sha256', 'clinic-mfa-key').update(raw).digest()
+}
+
+const base32Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+
+function encodeBase32(bytes: Buffer): string {
+  let bits = 0
+  let value = 0
+  let output = ''
+  for (const byte of bytes) {
+    value = (value << 8) | byte
+    bits += 8
+    while (bits >= 5) {
+      output += base32Alphabet[(value >>> (bits - 5)) & 31]
+      bits -= 5
+    }
+  }
+  if (bits > 0) {
+    output += base32Alphabet[(value << (5 - bits)) & 31]
+  }
+  return output
+}
+
+function decodeBase32(secret: string): Buffer {
+  const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, '')
+  let bits = 0
+  let value = 0
+  const out: number[] = []
+  for (const ch of clean) {
+    const idx = base32Alphabet.indexOf(ch)
+    if (idx === -1) continue
+    value = (value << 5) | idx
+    bits += 5
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255)
+      bits -= 8
+    }
+  }
+  return Buffer.from(out)
+}
+
+export function generateTotpCode(secretBase32: string, stepOffset = 0, nowMs = Date.now()): string {
+  const key = decodeBase32(secretBase32)
+  const counter = Math.floor(nowMs / 30_000) + stepOffset
+  const counterBuf = Buffer.alloc(8)
+  counterBuf.writeBigInt64BE(BigInt(counter), 0)
+  const hmac = createHmac('sha1', key).update(counterBuf).digest()
+  const offset = hmac[hmac.length - 1] & 0x0f
+  const bin = ((hmac[offset] & 0x7f) << 24)
+    | ((hmac[offset + 1] & 0xff) << 16)
+    | ((hmac[offset + 2] & 0xff) << 8)
+    | (hmac[offset + 3] & 0xff)
+  return String(bin % 1_000_000).padStart(6, '0')
+}
+
+export function verifyTotpCode(secretBase32: string, code: string, nowMs = Date.now()): boolean {
+  if (!/^\d{6}$/.test(code.trim())) return false
+  for (const offset of [-1, 0, 1]) {
+    const expected = generateTotpCode(secretBase32, offset, nowMs)
+    if (timingSafeEqual(Buffer.from(expected), Buffer.from(code.trim()))) {
+      return true
+    }
+  }
+  return false
+}
+
+function encryptMfaSecret(secretBase32: string): string {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', getMfaKeyBuffer(), iv)
+  const encrypted = Buffer.concat([cipher.update(secretBase32, 'utf8'), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`
+}
+
+function decryptMfaSecret(stored: string): string | null {
+  const [ivHex, tagHex, dataHex] = stored.split(':')
+  if (!ivHex || !tagHex || !dataHex) return null
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', getMfaKeyBuffer(), Buffer.from(ivHex, 'hex'))
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'))
+    return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8')
+  } catch {
+    return null
+  }
+}
+
 function sessionCookieSecure() {
   return process.env.COOKIE_SECURE === 'true'
     || (process.env.COOKIE_SECURE !== 'false' && process.env.NODE_ENV === 'production')
 }
 
-export function setSessionCookie(response: Response, user: AuthUser) {
+export function setSessionCookie(response: Response, user: { id: string; role: UserRole; clinicId?: string | null }) {
   const token = jwt.sign(
-    { role: user.role },
+    { role: user.role, clinicId: user.clinicId || DEFAULT_CLINIC_ID },
     getJwtSecret(),
     {
       subject: user.id,
@@ -116,7 +208,11 @@ function verifySessionToken(token: unknown): AuthUser | null {
       return null
     }
 
-    return { id: verified.sub, role: role.data }
+    const clinicId = typeof verified.clinicId === 'string' && verified.clinicId.length > 0
+      ? verified.clinicId
+      : DEFAULT_CLINIC_ID
+
+    return { id: verified.sub, role: role.data, clinicId }
   } catch {
     return null
   }
@@ -197,9 +293,11 @@ export function createAuthRouter(prisma: PrismaClient) {
       return
     }
 
+    const clinicId = process.env.DEFAULT_CLINIC_ID?.trim() || DEFAULT_CLINIC_ID
     const passwordHash = await bcrypt.hash(body.data.password, bcryptSaltRounds)
     const user = await prisma.user.create({
       data: {
+        clinicId,
         email: body.data.email,
         passwordHash,
         firstName: body.data.firstName,
@@ -208,10 +306,40 @@ export function createAuthRouter(prisma: PrismaClient) {
         whatsappConsent: body.data.whatsappConsent,
         role: UserRole.PATIENT,
       },
-      select: { id: true, email: true, firstName: true, lastName: true, role: true, whatsappConsent: true },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        whatsappConsent: true,
+      },
     })
 
-    setSessionCookie(response, user)
+    if (typeof (prisma as { patientProfile?: { create?: (args: unknown) => Promise<unknown> } }).patientProfile?.create === 'function') {
+      await prisma.patientProfile.create({
+        data: {
+          clinicId,
+          accountUserId: user.id,
+          fullName: `${user.firstName} ${user.lastName}`.trim(),
+          contactPhone: body.data.phone ?? null,
+          isAdult: true,
+        },
+      }).catch(() => undefined)
+    }
+
+    if (body.data.whatsappConsent) {
+      await recordConsentEvent(prisma, {
+        clinicId,
+        userId: user.id,
+        channel: 'WHATSAPP',
+        granted: true,
+        purpose: 'OP booking confirmation and live queue notifications',
+        recordedByUserId: user.id,
+      })
+    }
+
+    setSessionCookie(response, { ...user, clinicId })
     response.status(201).json({ user })
   })
 
@@ -226,12 +354,15 @@ export function createAuthRouter(prisma: PrismaClient) {
     const email = loginEmailSchema.safeParse(body.data.email)
     const loginSelect = {
       id: true,
+      clinicId: true,
       email: true,
       passwordHash: true,
       firstName: true,
       lastName: true,
       role: true,
       whatsappConsent: true,
+      mfaEnabled: true,
+      mfaSecretEnc: true,
       isActive: true,
     } as const
     const user = email.success
@@ -243,6 +374,21 @@ export function createAuthRouter(prisma: PrismaClient) {
     if (!user || !user.isActive || !passwordMatches) {
       response.status(401).json({ error: 'Invalid email/username or password.' })
       return
+    }
+
+    if (user.mfaEnabled && user.mfaSecretEnc) {
+      const mfaSecret = decryptMfaSecret(user.mfaSecretEnc)
+      if (!body.data.mfaCode) {
+        response.status(401).json({
+          error: 'MFA verification code is required for this account.',
+          mfaRequired: true,
+        })
+        return
+      }
+      if (!mfaSecret || !verifyTotpCode(mfaSecret, body.data.mfaCode)) {
+        response.status(401).json({ error: 'Invalid MFA verification code.', mfaRequired: true })
+        return
+      }
     }
 
     if (typeof prisma.user?.update === 'function') {
@@ -262,6 +408,16 @@ export function createAuthRouter(prisma: PrismaClient) {
       }
     }
 
+    await recordAuditLog(prisma, {
+      clinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
+      actorUserId: user.id,
+      actorRole: user.role,
+      action: 'AUTH_LOGIN',
+      resourceType: 'User',
+      resourceId: user.id,
+      summary: `${user.role} signed in`,
+    })
+
     setSessionCookie(response, user)
     response.json({
       user: {
@@ -271,8 +427,73 @@ export function createAuthRouter(prisma: PrismaClient) {
         lastName: user.lastName,
         role: user.role,
         whatsappConsent: user.whatsappConsent,
+        ...(user.mfaEnabled ? { mfaEnabled: true } : {}),
       },
     })
+  })
+
+  router.post('/mfa/setup', authenticate, authorize(UserRole.ADMIN, UserRole.DOCTOR, UserRole.STAFF), async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const secret = encodeBase32(randomBytes(20))
+    const encrypted = encryptMfaSecret(secret)
+    await prisma.user.update({
+      where: { id: authUser.id },
+      data: { mfaSecretEnc: encrypted, mfaEnabled: false },
+    })
+    const account = await prisma.user.findUnique({ where: { id: authUser.id }, select: { email: true } })
+    const label = encodeURIComponent(`CarepointClinic:${account?.email || authUser.id}`)
+    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=CarepointClinic`
+    response.json({ secret, otpauthUrl, mfaEnabled: false })
+  })
+
+  router.post('/mfa/verify', authenticate, authorize(UserRole.ADMIN, UserRole.DOCTOR, UserRole.STAFF), async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const parsed = z.object({ code: z.string().trim().regex(/^\d{6}$/) }).safeParse(request.body)
+    if (!parsed.success) {
+      response.status(400).json({ error: 'Enter a valid 6-digit authenticator code.' })
+      return
+    }
+    const user = await prisma.user.findUnique({
+      where: { id: authUser.id },
+      select: { id: true, clinicId: true, mfaSecretEnc: true },
+    })
+    const secret = user?.mfaSecretEnc ? decryptMfaSecret(user.mfaSecretEnc) : null
+    if (!secret || !verifyTotpCode(secret, parsed.data.code)) {
+      response.status(400).json({ error: 'Verification code did not match.' })
+      return
+    }
+    await prisma.user.update({
+      where: { id: authUser.id },
+      data: { mfaEnabled: true },
+    })
+    await recordAuditLog(prisma, {
+      clinicId: user?.clinicId ?? authUser.clinicId,
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'MFA_ENABLED',
+      resourceType: 'User',
+      resourceId: authUser.id,
+      summary: 'Staff/practitioner enabled TOTP MFA.',
+    })
+    response.json({ mfaEnabled: true })
+  })
+
+  router.post('/mfa/disable', authenticate, authorize(UserRole.ADMIN, UserRole.DOCTOR, UserRole.STAFF), async (request, response) => {
+    const authUser = requireAuthUser(request)
+    await prisma.user.update({
+      where: { id: authUser.id },
+      data: { mfaEnabled: false, mfaSecretEnc: null },
+    })
+    await recordAuditLog(prisma, {
+      clinicId: authUser.clinicId,
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'MFA_DISABLED',
+      resourceType: 'User',
+      resourceId: authUser.id,
+      summary: 'Staff/practitioner disabled TOTP MFA.',
+    })
+    response.json({ mfaEnabled: false })
   })
 
   router.post('/forgot-password', forgotPasswordLimiter, async (request, response) => {
@@ -338,11 +559,91 @@ export function createAuthRouter(prisma: PrismaClient) {
 
     const user = await prisma.user.update({
       where: { id: request.authUser!.id },
-      data: { whatsappConsent: body.data.consent },
-      select: { id: true, whatsappConsent: true },
+      data: {
+        whatsappConsent: body.data.consent,
+        ...(body.data.consent ? { consentWithdrawnAt: null } : { consentWithdrawnAt: new Date() }),
+      },
+      select: { id: true, whatsappConsent: true, clinicId: true },
+    })
+
+    await recordConsentEvent(prisma, {
+      clinicId: user.clinicId ?? request.authUser!.clinicId,
+      userId: user.id,
+      channel: 'WHATSAPP',
+      granted: body.data.consent,
+      purpose: body.data.consent ? 'Patient opted in for queue alerts' : 'Patient withdrew WhatsApp consent',
+      recordedByUserId: request.authUser!.id,
     })
 
     response.json({ user })
+  })
+
+  router.post('/consent/withdraw', authenticate, async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const now = new Date()
+    const user = await prisma.user.update({
+      where: { id: authUser.id },
+      data: { whatsappConsent: false, consentWithdrawnAt: now },
+      select: { id: true, whatsappConsent: true, consentWithdrawnAt: true },
+    })
+    await recordConsentEvent(prisma, {
+      clinicId: authUser.clinicId,
+      userId: authUser.id,
+      channel: 'ALL_MESSAGING',
+      granted: false,
+      purpose: 'Explicit consent withdrawal',
+      recordedByUserId: authUser.id,
+    })
+    response.json({ user, withdrawnAt: now.toISOString() })
+  })
+
+  router.get('/export-data', authenticate, async (request, response) => {
+    const authUser = requireAuthUser(request)
+    const profile = await prisma.user.findUnique({
+      where: { id: authUser.id },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        phone: true,
+        role: true,
+        whatsappConsent: true,
+        consentWithdrawnAt: true,
+        createdAt: true,
+      },
+    })
+    const appointments = typeof prisma.appointment?.findMany === 'function'
+      ? await prisma.appointment.findMany({
+        where: { patientId: authUser.id },
+        select: {
+          id: true,
+          appointmentDate: true,
+          startTime: true,
+          status: true,
+          source: true,
+          tokenNumber: true,
+          consultationFeePaise: true,
+          paymentStatus: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      })
+      : []
+    await recordAuditLog(prisma, {
+      clinicId: authUser.clinicId,
+      actorUserId: authUser.id,
+      actorRole: authUser.role,
+      action: 'PATIENT_DATA_EXPORT',
+      resourceType: 'User',
+      resourceId: authUser.id,
+      summary: 'User exported personal booking summary.',
+    })
+    response.json({
+      exportedAt: new Date().toISOString(),
+      profile,
+      appointments,
+    })
   })
 
   router.get('/session', async (request, response) => {
@@ -356,11 +657,13 @@ export function createAuthRouter(prisma: PrismaClient) {
       where: { id: authUser.id },
       select: {
         id: true,
+        clinicId: true,
         email: true,
         firstName: true,
         lastName: true,
         role: true,
         whatsappConsent: true,
+        mfaEnabled: true,
       },
     })
 
@@ -378,11 +681,13 @@ export function createAuthRouter(prisma: PrismaClient) {
       where: { id: request.authUser!.id },
       select: {
         id: true,
+        clinicId: true,
         email: true,
         firstName: true,
         lastName: true,
         role: true,
         whatsappConsent: true,
+        mfaEnabled: true,
       },
     })
 

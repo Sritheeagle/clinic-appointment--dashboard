@@ -81,6 +81,11 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     () => getCachedApi('/api/admin/analytics', 30_000) ?? emptyAnalytics,
   )
   const [queueFilter, setQueueFilter] = useState('all')
+  const [reconciliation, setReconciliation] = useState(null)
+  const [pilotMetrics, setPilotMetrics] = useState(null)
+  const [refunds, setRefunds] = useState([])
+  const [cancelSessionState, setCancelSessionState] = useState(null)
+  const [refundBusyId, setRefundBusyId] = useState('')
   const [forceDeleteDoctorId, setForceDeleteDoctorId] = useState('')
   const [staffForm, setStaffForm] = useState({
     email: '',
@@ -153,7 +158,16 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
           setAnalytics({ ...emptyAnalytics, ...analyticsData })
           if (view === 'dashboard' && !silent) setLoading(false)
         })
-        tasks.push(analyticsTask)
+        const reconTask = api('/api/admin/reconciliation', requestOptions)
+          .then((data) => setReconciliation(data))
+          .catch(() => undefined)
+        const pilotTask = api('/api/admin/pilot-metrics?days=7', requestOptions)
+          .then((data) => setPilotMetrics(data))
+          .catch(() => undefined)
+        const refundsTask = api('/api/admin/refunds', requestOptions)
+          .then((data) => setRefunds(data.refunds ?? []))
+          .catch(() => undefined)
+        tasks.push(analyticsTask, reconTask, pilotTask, refundsTask)
       }
 
       if (needQueue) {
@@ -558,14 +572,22 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
   }
 
   function renderPaymentBadge(appointment) {
-    const auditRef = appointment.latestPayment?.transactionId || appointment.latestPayment?.providerPaymentId
-    if (appointment.paymentStatus === 'CAPTURED') {
+    const auditRef = appointment.latestPayment?.transactionId || appointment.latestPayment?.providerPaymentId || appointment.latestPayment?.receiptNumber
+    if (['CAPTURED', 'CASH_COLLECTED', 'WAIVED'].includes(appointment.paymentStatus)) {
+      const label = appointment.paymentStatus === 'CASH_COLLECTED'
+        ? 'Cash Collected'
+        : appointment.paymentStatus === 'WAIVED'
+          ? 'Fee Waived'
+          : 'Online Paid'
       return (
         <>
-          <span className="status-badge status-confirmed">Fee Paid</span>
+          <span className="status-badge status-confirmed">{label}</span>
           {auditRef && <span className="family-badge">Ref: {auditRef}</span>}
         </>
       )
+    }
+    if (appointment.paymentStatus === 'MISMATCH_REVIEW') {
+      return <span className="status-badge status-cancelled">Mismatch Review</span>
     }
     if (appointment.paymentStatus === 'FAILED') {
       return <span className="status-badge status-cancelled">Payment Failed</span>
@@ -573,11 +595,17 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
     if (appointment.paymentStatus === 'PENDING') {
       return <span className="status-badge status-pending">Payment Pending</span>
     }
+    if (appointment.paymentStatus === 'PAY_AT_CLINIC') {
+      return <span className="status-badge status-pending">Pay at Clinic</span>
+    }
     return null
   }
 
   function renderVerifyPaymentAction(appointment) {
-    if (appointment.paymentStatus === 'CAPTURED' || ['COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(appointment.status)) {
+    if (
+      ['CAPTURED', 'CASH_COLLECTED', 'WAIVED', 'REFUNDED'].includes(appointment.paymentStatus)
+      || ['COMPLETED', 'CANCELLED', 'NO_SHOW'].includes(appointment.status)
+    ) {
       return null
     }
     return (
@@ -688,6 +716,61 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
         </div>
       </article>
     )
+  }
+
+  async function openCancelSessionPreview(doctor, targetDate = new Date().toISOString().slice(0, 10)) {
+    setError('')
+    setCancelSessionState({ doctor, date: targetDate, loading: true, preview: null, reason: 'Doctor unavailable due to emergency/leave' })
+    try {
+      const data = await api(`/api/admin/sessions/${doctor.doctorProfile.id}/${targetDate}/cancel-preview`)
+      setCancelSessionState({
+        doctor,
+        date: targetDate,
+        loading: false,
+        preview: data,
+        reason: 'Doctor unavailable due to emergency/leave',
+      })
+    } catch (requestError) {
+      setError(requestError.message)
+      setCancelSessionState(null)
+    }
+  }
+
+  async function executeCancelSession(event) {
+    event.preventDefault()
+    if (!cancelSessionState) return
+    setDoctorBusyId(cancelSessionState.doctor.doctorProfile.id)
+    setError('')
+    try {
+      const data = await api(`/api/admin/sessions/${cancelSessionState.doctor.doctorProfile.id}/${cancelSessionState.date}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: cancelSessionState.reason }),
+      })
+      setNotice(`Session cancelled for Dr. ${cancelSessionState.doctor.firstName} ${cancelSessionState.doctor.lastName} (${cancelSessionState.date}). ${data.affectedCount} booking(s) flagged for patient Reschedule/Refund choice.`)
+      setCancelSessionState(null)
+      await refresh({ silent: true, forceAll: true })
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setDoctorBusyId('')
+    }
+  }
+
+  async function handleRefundAction(refund, action) {
+    setRefundBusyId(refund.id)
+    setError('')
+    try {
+      await api(`/api/admin/refunds/${refund.id}/process`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      })
+      setNotice(`Refund ${refund.id.slice(0, 8)} updated (${action}).`)
+      await refresh({ silent: true, forceAll: true })
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setRefundBusyId('')
+    }
   }
 
   const headingCopy = {
@@ -845,6 +928,105 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
           )}
 
           <div className="admin-grid">
+            {(reconciliation || pilotMetrics) && (
+              <section className="portal-card" id="admin-reconciliation" style={{ gridColumn: '1 / -1' }}>
+                <div className="portal-section-heading">
+                  <div>
+                    <h2>Billing reconciliation &amp; channel telemetry</h2>
+                    <p>Separate Online vs Cash/Waiver ledger, exception alerts, and 7-day booking sources.</p>
+                  </div>
+                </div>
+                <div className="admin-metrics">
+                  <article className="portal-card metric-card">
+                    <span>Online Captured (Razorpay)</span>
+                    <strong>INR {((reconciliation?.summary?.onlineCapturedPaise ?? 0) / 100).toFixed(2)}</strong>
+                    <small>Verified Razorpay payments</small>
+                  </article>
+                  <article className="portal-card metric-card">
+                    <span>Cash Collected (Desk)</span>
+                    <strong>INR {((reconciliation?.summary?.cashCollectedPaise ?? 0) / 100).toFixed(2)}</strong>
+                    <small>Total Net: INR {((reconciliation?.summary?.totalNetPaise ?? 0) / 100).toFixed(2)}</small>
+                  </article>
+                  <article className="portal-card metric-card">
+                    <span>Waivers &amp; Exceptions</span>
+                    <strong>{reconciliation?.summary?.waivedCount ?? 0} waived / {reconciliation?.summary?.exceptionsCount ?? 0} alert(s)</strong>
+                    <small>{refunds.filter((r) => ['REQUESTED', 'APPROVED', 'PROCESSING'].includes(r.status)).length} pending refund(s)</small>
+                  </article>
+                  <article className="portal-card metric-card">
+                    <span>Channel Attribution (7d)</span>
+                    <strong>{pilotMetrics?.totalBookings ?? 0} OPs</strong>
+                    <small>
+                      Web {pilotMetrics?.bySource?.WEB ?? 0} · WA {pilotMetrics?.bySource?.WHATSAPP ?? 0} · Walk-in {pilotMetrics?.bySource?.WALKIN ?? 0} · Phone {pilotMetrics?.bySource?.PHONE ?? 0}
+                    </small>
+                  </article>
+                </div>
+                {refunds.length > 0 && (
+                  <div className="admin-list" style={{ marginTop: '12px' }}>
+                    {refunds.slice(0, 6).map((refund) => (
+                      <div className="admin-list-row" key={refund.id}>
+                        <div>
+                          <strong>Refund INR {(refund.amountPaise / 100).toFixed(2)} · {refund.status}</strong>
+                          <span>Token #{refund.appointment?.tokenNumber ?? '—'} · Reason: {refund.reason}</span>
+                        </div>
+                        {['REQUESTED', 'APPROVED'].includes(refund.status) && (
+                          <div className="queue-actions">
+                            <button
+                              type="button"
+                              className="portal-primary-button"
+                              disabled={refundBusyId === refund.id}
+                              onClick={() => handleRefundAction(refund, 'APPROVE_AND_EXECUTE')}
+                            >
+                              {refundBusyId === refund.id ? 'Processing…' : 'Process Refund'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {cancelSessionState && (
+              <section className="portal-card" style={{ gridColumn: '1 / -1' }} aria-label="Session cancellation preview">
+                <div className="portal-section-heading">
+                  <div>
+                    <h2>Cancel Doctor Session — Dr. {cancelSessionState.doctor.firstName} {cancelSessionState.doctor.lastName}</h2>
+                    <p>Date: {cancelSessionState.date} · Existing patients keep paid status and receive Reschedule or Refund options.</p>
+                  </div>
+                  <button type="button" className="portal-secondary-button" onClick={() => setCancelSessionState(null)}>Close</button>
+                </div>
+                <form className="record-form" onSubmit={executeCancelSession}>
+                  <p>
+                    Affected appointments: <strong>{cancelSessionState.preview?.affectedCount ?? 0}</strong>{' '}
+                    ({cancelSessionState.preview?.paidCount ?? 0} paid/confirmed).
+                  </p>
+                  <label>
+                    Service date
+                    <input
+                      type="date"
+                      value={cancelSessionState.date}
+                      onChange={(e) => openCancelSessionPreview(cancelSessionState.doctor, e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Cancellation reason (shown to affected patients)
+                    <input
+                      type="text"
+                      required
+                      value={cancelSessionState.reason}
+                      onChange={(e) => setCancelSessionState((curr) => ({ ...curr, reason: e.target.value }))}
+                    />
+                  </label>
+                  <div className="queue-actions">
+                    <button type="submit" className="portal-danger-button" disabled={doctorBusyId === cancelSessionState.doctor.doctorProfile.id}>
+                      Confirm Session Cancellation
+                    </button>
+                  </div>
+                </form>
+              </section>
+            )}
+
             <section className="portal-card" id="admin-doctor-queue" style={{ gridColumn: '1 / -1' }}>
               <div className="portal-section-heading">
                 <div>
@@ -926,6 +1108,14 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                             >
                               {doctor.doctorProfile.isAvailable ? 'Set unavailable' : 'Set available'}
                             </button>
+                            <button
+                              type="button"
+                              className="portal-danger-button"
+                              disabled={rowBusy}
+                              onClick={() => openCancelSessionPreview(doctor)}
+                            >
+                              Cancel day session
+                            </button>
                           </div>
                         )}
                       </article>
@@ -953,7 +1143,7 @@ function AdminPortal({ view = 'dashboard', onNavigate }) {
                 <div className="queue-list">
                   {queueItems.map((appointment) => (
                     <article className={`queue-row${appointment.isEmergency ? ' queue-row-emergency' : ''}`} key={appointment.id}>
-                      <div className="token-number">#{appointment.tokenNumber}</div>
+                      <div className="token-number">{appointment.tokenNumber ? `#${appointment.tokenNumber}` : 'HOLD'}</div>
                       <div className="queue-patient">
                         <strong>
                           {getAdminPatientName(appointment)}
