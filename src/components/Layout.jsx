@@ -233,7 +233,7 @@ function Layout({ user, currentPath = '', onNavigate, onLogout, children }) {
             {!isOnline ? (
               <span className="status-badge status-pending" role="status">Offline cache active</span>
             ) : lastSyncAt ? (
-              <span className="portal-muted" style={{ fontSize: '0.78rem' }} title={`Last server sync: ${lastSyncAt}`}>
+              <span className="portal-muted topbar-sync-label" style={{ fontSize: '0.78rem' }} title={`Last server sync: ${lastSyncAt}`}>
                 {t('syncedAt', lang)}: {new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit' }).format(new Date(lastSyncAt))}
               </span>
             ) : null}

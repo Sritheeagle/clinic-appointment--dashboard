@@ -1573,11 +1573,13 @@ button {
 
 .portal-primary-button {
   color: #fff;
-  background: #39805c;
+  background: #166534;
+  border-radius: 12px;
+  font-weight: 600;
 }
 
 .portal-primary-button:hover:not(:disabled) {
-  background: #28694a;
+  background: #14532d;
 }
 
 .portal-secondary-button {
@@ -1654,9 +1656,10 @@ button {
 .portal-card {
   min-width: 0;
   padding: 22px;
-  border: 1px solid #e7ece7;
-  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
   background: #fff;
+  box-shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.04);
 }
 
 .portal-section-heading {
@@ -1691,10 +1694,11 @@ button {
 .doctor-slot-card {
   display: grid;
   gap: 14px;
-  padding: 15px;
-  border: 1px solid #edf0ed;
-  border-radius: 8px;
-  background: #fcfdfc;
+  padding: 18px;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.04);
 }
 
 .doctor-slot-card h3 {
@@ -1717,22 +1721,24 @@ button {
 }
 
 .slot-button {
-  min-height: 30px;
-  padding: 0 9px;
-  border: 1px solid #dce8df;
-  border-radius: 5px;
-  color: #4b6f59;
-  background: #fff;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid #d1fae5;
+  border-radius: 10px;
+  color: #065f46;
+  background: #f0fdf4;
   font: inherit;
-  font-size: 10px;
+  font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .slot-button:hover,
 .slot-button.selected {
-  color: #276344;
-  border-color: #82b294;
-  background: #edf7f0;
+  color: #fff;
+  border-color: #10b981;
+  background: #10b981;
 }
 
 .booking-confirm-panel {
@@ -1829,6 +1835,10 @@ button {
 .patient-appointment-main strong,
 .queue-patient strong,
 .admin-list-row strong {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   overflow: hidden;
   color: #3b4e43;
   font-size: 11px;
@@ -3304,6 +3314,7 @@ button {
   border-radius: var(--radius-control);
   font-size: 13px;
   font-weight: 650;
+  white-space: nowrap;
   transition: background 120ms ease, border-color 120ms ease, transform 80ms ease, box-shadow 120ms ease;
 }
 
@@ -3922,4 +3933,51 @@ button {
   background: #f0fdf4;
   color: #166534;
   border: 1px solid #bbf7d0;
+}
+
+.doctor-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.doctor-search-bar input {
+  max-width: 320px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  font: inherit;
+  font-size: 13px;
+}
+
+.doctor-verified-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.doctor-verified-pill {
+  padding: 2px 7px;
+  border-radius: 9999px;
+  background: #e6f8f2;
+  color: #047857;
+  font-weight: 600;
+}
+
+.topbar-sync-label {
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .topbar-sync-label {
+    display: none;
+  }
 }
