@@ -111,7 +111,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     doctorId: '',
     date: new Date().toISOString().slice(0, 10),
     slotTime: '',
-    useWalkIn: true,
+    walkInMode: 'RESERVED_SLOT',
     source: 'WALKIN',
     paymentMethod: 'CASH',
     amountInr: '',
@@ -451,7 +451,27 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
     }
     try {
       const res = await api(`/api/reception/patients/search?q=${encodeURIComponent(queryText.trim())}`)
-      setPatientMatches(res.patients ?? [])
+      const combined = [
+        ...(res.profiles ?? []).map((p) => ({
+          id: p.id,
+          patientProfileId: p.id,
+          userId: p.accountUserId ?? null,
+          fullName: p.fullName,
+          firstName: p.fullName?.split(/\s+/)[0] || p.fullName,
+          lastName: p.fullName?.split(/\s+/).slice(1).join(' ') || '',
+          phone: p.contactPhone ?? '',
+        })),
+        ...(res.accounts ?? []).map((a) => ({
+          id: a.userId,
+          patientProfileId: null,
+          userId: a.userId,
+          fullName: a.fullName,
+          firstName: a.fullName?.split(/\s+/)[0] || a.fullName,
+          lastName: a.fullName?.split(/\s+/).slice(1).join(' ') || '',
+          phone: a.phone ?? '',
+        })),
+      ]
+      setPatientMatches(combined)
     } catch {
       setPatientMatches([])
     }
@@ -489,7 +509,13 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
         throw new Error('Select a doctor before creating a walk-in OP.')
       }
 
-      const selectedSlot = walkInForm.useWalkIn ? walkInSlots[0]?.startTime : walkInForm.slotTime
+      const useDedicatedWalkInQueue = walkInForm.source === 'WALKIN' && walkInForm.walkInMode === 'WALKIN_QUEUE'
+      const selectedSlot = useDedicatedWalkInQueue
+        ? undefined
+        : (walkInForm.slotTime || walkInSlots[0]?.startTime)
+      if (!useDedicatedWalkInQueue && !selectedSlot) {
+        throw new Error('No open scheduled slot on this date. Switch to Dedicated Walk-In Queue or pick another date.')
+      }
       const booking = await api('/api/reception/bookings', {
         method: 'POST',
         body: JSON.stringify({
@@ -504,6 +530,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           appointmentDate: walkInForm.date,
           ...(selectedSlot ? { startTime: selectedSlot } : {}),
           source: walkInForm.source === 'PHONE' ? 'PHONE' : 'WALKIN',
+          ...(walkInForm.source === 'WALKIN' ? { walkInMode: walkInForm.walkInMode } : {}),
           paymentMethod: walkInForm.paymentMethod,
           waiverReason: walkInForm.waiverReason || undefined,
           healthIssue: walkInForm.healthIssue || 'Walk-in OP consultation',
@@ -956,10 +983,21 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 />
               </label>
               <label>
-                Source Channel
-                <select value={walkInForm.source} onChange={(e) => setWalkInForm((c) => ({ ...c, source: e.target.value }))}>
-                  <option value="WALKIN">Walk-in Desk</option>
-                  <option value="PHONE">Phone Call</option>
+                Channel &amp; Slot Mode
+                <select
+                  value={walkInForm.source === 'PHONE' ? 'PHONE' : walkInForm.walkInMode}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    if (v === 'PHONE') {
+                      setWalkInForm((c) => ({ ...c, source: 'PHONE', walkInMode: 'RESERVED_SLOT' }))
+                    } else {
+                      setWalkInForm((c) => ({ ...c, source: 'WALKIN', walkInMode: v }))
+                    }
+                  }}
+                >
+                  <option value="RESERVED_SLOT">Walk-in — Reserve Next Open Slot</option>
+                  <option value="WALKIN_QUEUE">Walk-in — Dedicated Walk-in Queue (Separate Cap)</option>
+                  <option value="PHONE">Phone Call — Reserve Open Slot</option>
                 </select>
               </label>
               <label>
@@ -971,14 +1009,22 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
                 </select>
               </label>
               <label>
-                Slot ({walkInSlots.length} open)
-                <select value={walkInForm.slotTime} onChange={(e) => setWalkInForm((c) => ({ ...c, slotTime: e.target.value, useWalkIn: false }))}>
-                  {walkInSlots.length === 0 ? (
-                    <option value="">Next available walk-in</option>
-                  ) : walkInSlots.map((slot) => (
-                    <option key={slot.startTime} value={slot.startTime}>{formatTime(slot.startTime, timeZone)}</option>
-                  ))}
-                </select>
+                {walkInForm.source === 'WALKIN' && walkInForm.walkInMode === 'WALKIN_QUEUE'
+                  ? 'Dedicated Walk-In Queue'
+                  : `Next Available Slots (${walkInSlots.length} open)`}
+                {walkInForm.source === 'WALKIN' && walkInForm.walkInMode === 'WALKIN_QUEUE' ? (
+                  <input type="text" readOnly value="Joins clinic walk-in queue without taking a reserved slot" />
+                ) : (
+                  <select value={walkInForm.slotTime} onChange={(e) => setWalkInForm((c) => ({ ...c, slotTime: e.target.value, walkInMode: 'RESERVED_SLOT' }))}>
+                    {walkInSlots.length === 0 ? (
+                      <option value="">No scheduled slots remaining — use Dedicated Walk-in Queue</option>
+                    ) : walkInSlots.map((slot, idx) => (
+                      <option key={slot.startTime} value={slot.startTime}>
+                        {formatTime(slot.startTime, timeZone)}{idx === 0 ? ' (Next available)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </label>
               <label>
                 Brief issue / notes

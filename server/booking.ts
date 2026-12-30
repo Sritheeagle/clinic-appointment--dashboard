@@ -28,6 +28,7 @@ export type CreateAppointmentInput = {
   timeZone: string
   status?: typeof AppointmentStatus.CONFIRMED | typeof AppointmentStatus.PENDING
   source?: BookingSource
+  explicitSlotRequested?: boolean
   idempotencyKey?: string | null
   isEmergency?: boolean
   dependantId?: string | null
@@ -120,6 +121,7 @@ export async function createConfirmedAppointment(
     timeZone,
     status = AppointmentStatus.CONFIRMED,
     source = BookingSource.WEB,
+    explicitSlotRequested = true,
     idempotencyKey = null,
     isEmergency = false,
     dependantId = null,
@@ -180,6 +182,12 @@ export async function createConfirmedAppointment(
     }
   }
 
+  if (isEmergency) {
+    return {
+      error: 'Paid/priority emergency booking is disabled. Direct patients immediately to call 108 / 112 or report to the Carepoint Emergency / Triage Desk — no booking or online payment required.' as const,
+    }
+  }
+
   const now = new Date()
 
   return prisma.$transaction(async (transaction) => {
@@ -209,7 +217,13 @@ export async function createConfirmedAppointment(
       return { error: 'The selected doctor is not available for this specialty.' as const }
     }
 
-    const effectiveClinicId = (doctor as { clinicId?: string }).clinicId || clinicId || DEFAULT_CLINIC_ID
+    const doctorClinicId = (doctor as { clinicId?: string }).clinicId
+    const specialtyClinicId = (doctor.specialty as { clinicId?: string } | null)?.clinicId
+    if ((doctorClinicId && clinicId && doctorClinicId !== clinicId) || (specialtyClinicId && clinicId && specialtyClinicId !== clinicId)) {
+      return { error: 'The selected doctor or specialty does not belong to your clinic.' as const }
+    }
+
+    const effectiveClinicId = doctorClinicId || clinicId || DEFAULT_CLINIC_ID
     const policy = await resolveClinicPolicy(transaction as unknown as PrismaClient, effectiveClinicId)
     const schedule = doctor.schedules[0]
     const dateValue = appointmentDateValue(appointmentDate)
@@ -234,47 +248,65 @@ export async function createConfirmedAppointment(
     // Expire overdue unpaid holds before evaluating slot availability
     await expireStalePendingReservations(transaction, { doctorId, appointmentDate: dateValue, now })
 
+    let effectiveStart = requestedStart
     let slotEndTime: Date
+    let isUnreservedWalkIn = false
 
-    if (isEmergency || source === BookingSource.WALKIN) {
-      if (isEmergency || !schedule) {
-        const durationMinutes = Math.max(5, doctor.averageConsultationMinutes || 15)
-        slotEndTime = new Date(requestedStart.getTime() + durationMinutes * 60_000)
-      } else {
-        const bookedAppointments = await transaction.appointment.findMany({
+    if (source === BookingSource.WALKIN && !explicitSlotRequested) {
+      // Unreserved walk-in desk queue uses distinct clinic-configured daily capacity and NEVER steals scheduled slots.
+      const existingWalkInsCount = typeof transaction.appointment?.count === 'function'
+        ? await transaction.appointment.count({
           where: {
+            clinicId: effectiveClinicId,
             doctorId,
             appointmentDate: dateValue,
+            isUnreservedWalkIn: true,
             status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
           },
-          select: { startTime: true, endTime: true },
-        })
-        const availableSlots = generateAvailableSlots(
-          appointmentDate,
-          schedule,
-          bookedAppointments,
-          timeZone,
-          now,
-        )
-        const selectedSlot = availableSlots.find((slot) => slot.startTime === requestedStart.toISOString())
-        const durationMinutes = Math.max(5, schedule.slotDurationMinutes || doctor.averageConsultationMinutes || 15)
-        slotEndTime = selectedSlot
-          ? new Date(selectedSlot.endTime)
-          : new Date(requestedStart.getTime() + durationMinutes * 60_000)
+        }).catch(() => 0)
+        : 0
+
+      if (existingWalkInsCount >= policy.walkInDailyCapacity) {
+        return {
+          error: `Dedicated walk-in queue capacity (${policy.walkInDailyCapacity}) is full for this doctor session. Select an available reserved time slot instead.` as const,
+        }
       }
+
+      isUnreservedWalkIn = true
+      const durationMinutes = schedule
+        ? Math.max(5, schedule.slotDurationMinutes || doctor.averageConsultationMinutes || 15)
+        : Math.max(5, doctor.averageConsultationMinutes || 15)
+
+      const existingToday = await transaction.appointment.findMany({
+        where: {
+          doctorId,
+          appointmentDate: dateValue,
+          status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
+        },
+        select: { startTime: true },
+      })
+      const occupiedMs = new Set(existingToday.map((item) => new Date(item.startTime).getTime()))
+      while (occupiedMs.has(effectiveStart.getTime())) {
+        effectiveStart = new Date(effectiveStart.getTime() + 1_000)
+      }
+
+      slotEndTime = new Date(effectiveStart.getTime() + durationMinutes * 60_000)
     } else {
       if (!schedule) {
         return { error: 'The doctor does not have a schedule for that day.' as const }
       }
 
-      const bookedAppointments = await transaction.appointment.findMany({
+      const rawBookedAppointments = await transaction.appointment.findMany({
         where: {
           doctorId,
           appointmentDate: dateValue,
-          status: { not: AppointmentStatus.CANCELLED },
+          status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
         },
-        select: { startTime: true, endTime: true },
+        select: { startTime: true, endTime: true, isUnreservedWalkIn: true },
       })
+      const bookedAppointments = rawBookedAppointments.filter(
+        (existing) => !(existing as { isUnreservedWalkIn?: boolean }).isUnreservedWalkIn,
+      )
       const availableSlots = generateAvailableSlots(
         appointmentDate,
         schedule,
@@ -288,7 +320,17 @@ export async function createConfirmedAppointment(
         return { error: 'That appointment slot is no longer available.' as const }
       }
 
-      slotEndTime = new Date(selectedSlot.endTime)
+      const selectedStart = new Date(selectedSlot.startTime)
+      const selectedEnd = new Date(selectedSlot.endTime)
+      const overlappingBooked = bookedAppointments.some(
+        (existing) => existing.startTime < selectedEnd && existing.endTime > selectedStart,
+      )
+      if (overlappingBooked) {
+        return { error: 'That appointment slot is no longer available.' as const }
+      }
+
+      effectiveStart = selectedStart
+      slotEndTime = selectedEnd
     }
 
     // Never allocate a permanent OP token number to an unpaid PENDING reservation!
@@ -316,12 +358,13 @@ export async function createConfirmedAppointment(
         doctorId,
         specialtyId,
         appointmentDate: dateValue,
-        startTime: requestedStart,
+        startTime: effectiveStart,
         endTime: slotEndTime,
         status,
         source,
         ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
-        isEmergency,
+        isEmergency: false,
+        isUnreservedWalkIn,
         tokenNumber: allocatedTokenNumber,
         reservedUntil,
         confirmedAt,
@@ -345,8 +388,10 @@ export async function createConfirmedAppointment(
       eventType: status === AppointmentStatus.CONFIRMED ? 'BOOKING_CONFIRMED' : 'SLOT_HOLD_CREATED',
       fromStatus: null,
       toStatus: status,
-      reason: source === BookingSource.WALKIN ? 'Walk-in desk registration' : `Booked via ${source}`,
-      metadata: { source, tokenNumber: allocatedTokenNumber, isEmergency },
+      reason: source === BookingSource.WALKIN
+        ? (isUnreservedWalkIn ? 'Dedicated walk-in desk queue registration' : 'Walk-in reserved slot booking')
+        : `Booked via ${source}`,
+      metadata: { source, tokenNumber: allocatedTokenNumber, isEmergency: false, isUnreservedWalkIn },
     })
 
     const notificationQueued = status === AppointmentStatus.CONFIRMED

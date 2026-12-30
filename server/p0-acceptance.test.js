@@ -783,6 +783,10 @@ test('P0-4, P0-8, P0-9, P0-10, P0-11, P0-12: WhatsApp My Token/Emergency/Simulat
       }),
     })
     assert.equal(waEmergency.status, 200)
+    const waEmergencyJson = await waEmergency.json()
+    assert.equal(waEmergencyJson.status, 'emergency_human_guidance_sent')
+    assert.equal(waEmergencyJson.paidPriorityRequired, false)
+    assert.equal(waEmergencyJson.automatedTriage, false)
 
     const waToken = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
@@ -810,6 +814,396 @@ test('P0-4, P0-8, P0-9, P0-10, P0-11, P0-12: WhatsApp My Token/Emergency/Simulat
     const pilotRes = await (await fetch(`${baseUrl}/api/admin/pilot-metrics?days=7`, { headers: { cookie: adminSession.cookie } })).json()
     assert.equal(reconRes.summary.cashCollectedPaise >= 200, true)
     assert.equal(pilotRes.bySource.WALKIN >= 1, true)
+  } finally {
+    server.close()
+  }
+})
+
+test('P0-13: Cross-channel Web+Walk-in slot race rejects double-book & Shared-DB Admin tenant isolation blocks cross-clinic leaks', async () => {
+  process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM = 'true'
+  const prisma = createStatefulClinicPrisma()
+  const { docId, specId, todayKey } = await seedClinicEnvironment(prisma)
+
+  const clinicBId = '00000000-0000-4000-8000-000000000077'
+  prisma.clinics.push({
+    id: clinicBId,
+    slug: 'clinic-b-iso',
+    name: 'Clinic B Isolation',
+    timeZone: 'Asia/Kolkata',
+    consultationFeePaise: 300,
+    gracePeriodMinutes: 10,
+    maxRequeueCount: 2,
+    reservationHoldMinutes: 10,
+    requirePaymentBeforeConfirm: true,
+    allowWalkInAtClinicPay: true,
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  })
+  const adminBHash = await bcrypt.hash('AdminBPass123!', 10)
+  prisma.users.push({
+    id: randomUUID(),
+    clinicId: clinicBId,
+    email: 'admin-b@clinicb.test',
+    passwordHash: adminBHash,
+    firstName: 'Admin',
+    lastName: 'ClinicB',
+    role: 'ADMIN',
+    isActive: true,
+    whatsappConsent: false,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  })
+
+  const { server, baseUrl } = await startTestApp(prisma)
+  try {
+    const patientSession = await loginAs(baseUrl, 'patient-p0@clinic.test', 'PatientPass123!')
+    const staffSession = await loginAs(baseUrl, 'desk-p0@clinic.test', 'StaffPass123!')
+    const adminASession = await loginAs(baseUrl, 'admin-p0@clinic.test', 'AdminPass123!')
+    const adminBSession = await loginAs(baseUrl, 'admin-b@clinicb.test', 'AdminBPass123!')
+
+    const slots = await fetchDoctorAvailableSlots(baseUrl, specId, docId, todayKey)
+    assert.ok(slots.length >= 2)
+
+    const [webRes, walkInRes] = await Promise.all([
+      fetch(`${baseUrl}/api/appointments`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: patientSession.cookie },
+        body: JSON.stringify({ specialtyId: specId, doctorId: docId, appointmentDate: todayKey, startTime: slots[0].startTime }),
+      }),
+      fetch(`${baseUrl}/api/reception/bookings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: staffSession.cookie },
+        body: JSON.stringify({
+          fullName: 'Walkin Racer',
+          specialtyId: specId,
+          doctorId: docId,
+          appointmentDate: todayKey,
+          startTime: slots[0].startTime,
+          source: 'WALKIN',
+          paymentMethod: 'CASH',
+        }),
+      }),
+    ])
+    const crossStatuses = [webRes.status, walkInRes.status].sort()
+    assert.deepEqual(crossStatuses, [201, 409], `Expected [201, 409] across Web vs Walk-in explicit slot, got ${crossStatuses}`)
+
+    // Even sequential explicit walk-in against occupied slot must be rejected
+    const sequentialWalkIn = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staffSession.cookie },
+      body: JSON.stringify({
+        fullName: 'Walkin Latecomer',
+        specialtyId: specId,
+        doctorId: docId,
+        appointmentDate: todayKey,
+        startTime: slots[0].startTime,
+        source: 'WALKIN',
+        paymentMethod: 'CASH',
+      }),
+    })
+    assert.equal(sequentialWalkIn.status, 409)
+
+    // Admin A sees Clinic A users; Admin B on same DB must see ZERO Clinic A users/queue/analytics
+    const adminAUsers = await (await fetch(`${baseUrl}/api/admin/users`, { headers: { cookie: adminASession.cookie } })).json()
+    const adminBUsers = await (await fetch(`${baseUrl}/api/admin/users`, { headers: { cookie: adminBSession.cookie } })).json()
+    const adminBQueue = await (await fetch(`${baseUrl}/api/queue/today?date=${todayKey}`, { headers: { cookie: adminBSession.cookie } })).json()
+    assert.equal(adminAUsers.users.some((u) => u.email === 'doc-p0@clinic.test'), true)
+    assert.equal(adminBUsers.users.some((u) => u.email === 'doc-p0@clinic.test'), false, 'Admin B must not list Clinic A staff')
+    assert.equal((adminBQueue.queue ?? []).length + (adminBQueue.pendingHolds ?? []).length, 0, 'Admin B must not read Clinic A queue')
+  } finally {
+    server.close()
+  }
+})
+
+test('P0-14: Dedicated WALKIN_QUEUE honors clinic capacity without consuming reserved slots & expired holds release slots', async () => {
+  process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM = 'true'
+  const prisma = createStatefulClinicPrisma()
+  const { docId, specId, todayKey } = await seedClinicEnvironment(prisma)
+  prisma.clinics[0].walkInDailyCapacity = 1
+
+  const { server, baseUrl } = await startTestApp(prisma)
+  try {
+    const patientSession = await loginAs(baseUrl, 'patient-p0@clinic.test', 'PatientPass123!')
+    const staffSession = await loginAs(baseUrl, 'desk-p0@clinic.test', 'StaffPass123!')
+
+    const beforeSlots = await fetchDoctorAvailableSlots(baseUrl, specId, docId, todayKey)
+    assert.ok(beforeSlots.length >= 2)
+    const reservedTargetSlot = beforeSlots[0]
+
+    // 1. Unreserved WALKIN_QUEUE joins distinct walk-in capacity WITHOUT stealing scheduled slot[0]
+    const walkInQueue1 = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staffSession.cookie },
+      body: JSON.stringify({
+        fullName: 'Walkin Queue One',
+        specialtyId: specId,
+        doctorId: docId,
+        appointmentDate: todayKey,
+        source: 'WALKIN',
+        walkInMode: 'WALKIN_QUEUE',
+        paymentMethod: 'CASH',
+      }),
+    })
+    assert.equal(walkInQueue1.status, 201)
+    const wq1Body = await walkInQueue1.json()
+    assert.equal(wq1Body.appointment.isUnreservedWalkIn, true)
+
+    // Scheduled slot[0] MUST remain open for online WEB hold
+    const afterWalkInSlots = await fetchDoctorAvailableSlots(baseUrl, specId, docId, todayKey)
+    assert.equal(afterWalkInSlots.some((s) => s.startTime === reservedTargetSlot.startTime), true)
+
+    // 2. Second unreserved WALKIN_QUEUE exceeds walkInDailyCapacity=1 -> 409
+    const walkInQueue2 = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staffSession.cookie },
+      body: JSON.stringify({
+        fullName: 'Walkin Queue Overflow',
+        specialtyId: specId,
+        doctorId: docId,
+        appointmentDate: todayKey,
+        source: 'WALKIN',
+        walkInMode: 'WALKIN_QUEUE',
+        paymentMethod: 'CASH',
+      }),
+    })
+    assert.equal(walkInQueue2.status, 409)
+
+    // 3. Pending WEB hold reserves slot[0] until expiry; expired hold frees slot[0]
+    const webHoldRes = await fetch(`${baseUrl}/api/appointments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: patientSession.cookie },
+      body: JSON.stringify({ specialtyId: specId, doctorId: docId, appointmentDate: todayKey, startTime: reservedTargetSlot.startTime }),
+    })
+    assert.equal(webHoldRes.status, 201)
+    const webHoldAppt = (await webHoldRes.json()).appointment
+    assert.equal(webHoldAppt.status, 'PENDING')
+
+    const holdRow = prisma.appointments.find((a) => a.id === webHoldAppt.id)
+    holdRow.reservedUntil = new Date(Date.now() - 60_000)
+
+    const reclaimWalkIn = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staffSession.cookie },
+      body: JSON.stringify({
+        fullName: 'Reclaim Slot Patient',
+        specialtyId: specId,
+        doctorId: docId,
+        appointmentDate: todayKey,
+        startTime: reservedTargetSlot.startTime,
+        source: 'WALKIN',
+        walkInMode: 'RESERVED_SLOT',
+        paymentMethod: 'CASH',
+      }),
+    })
+    assert.equal(reclaimWalkIn.status, 201, 'Expired unpaid hold must release slot cleanly')
+    assert.equal(holdRow.status, 'CANCELLED')
+  } finally {
+    server.close()
+  }
+})
+
+test('P0-15: Deterministic ETA calculation covers same-day tick-down, tomorrow session anchoring, doctor delay, and completion', async () => {
+  const { computeDoctorQueueProjection } = await import('./queue.ts')
+  const docId = randomUUID()
+  const clinicId = '00000000-0000-4000-8000-000000000099'
+  const tz = 'Asia/Kolkata'
+
+  // Fixed reference clock: 2026-12-30 10:15:00 IST (= 04:45:00Z), schedule 09:30 IST (= 04:00:00Z)
+  const fixedNow = new Date('2026-12-30T04:45:00.000Z')
+  const todayDate = new Date('2026-12-30T00:00:00.000Z')
+  const tomorrowDate = new Date('2026-12-31T00:00:00.000Z')
+
+  const makeMockDb = (sessionRow, appointmentRows) => ({
+    doctorProfile: { findUnique: async () => ({ averageConsultationMinutes: 15, isAvailable: true }) },
+    doctorSchedule: {
+      findUnique: async () => ({
+        startTime: new Date('1970-01-01T09:30:00.000Z'),
+        endTime: new Date('1970-01-01T17:00:00.000Z'),
+      }),
+    },
+    doctorSession: { findUnique: async () => sessionRow },
+    doctorQueueDay: { findUnique: async () => ({ delayBufferMinutes: 0 }) },
+    appointment: { findMany: async () => appointmentRows },
+  })
+
+  // 1. Delayed doctor online at 10:15 (scheduled 09:30 -> +45m delay) with active consultation started 5 min ago
+  const delayedOnlineSession = {
+    status: 'ONLINE',
+    scheduledStartAt: new Date('2026-12-30T04:00:00.000Z'),
+    actualStartAt: new Date('2026-12-30T04:45:00.000Z'),
+    totalPausedMinutes: 0,
+    pausedAt: null,
+  }
+  const activeVisitId = randomUUID()
+  const waitingVisitId = randomUUID()
+  const sameDayProj1 = await computeDoctorQueueProjection(
+    makeMockDb(delayedOnlineSession, [
+      { id: activeVisitId, status: 'IN_CONSULTATION', isEmergency: false, queuePosition: 0, startTime: new Date('2026-12-30T04:00:00.000Z'), tokenNumber: 1, consultationStartedAt: new Date('2026-12-30T04:40:00.000Z'), createdAt: fixedNow },
+      { id: waitingVisitId, status: 'IN_QUEUE', isEmergency: false, queuePosition: 1, startTime: new Date('2026-12-30T04:15:00.000Z'), tokenNumber: 2, consultationStartedAt: null, createdAt: fixedNow },
+    ]),
+    docId,
+    todayDate,
+    fixedNow,
+    tz,
+  )
+  assert.equal(sameDayProj1.doctorSession.delayMinutes, 45)
+  assert.equal(sameDayProj1.entriesById.get(waitingVisitId)?.waitMinutes, 10, '5m elapsed of 15m active consult -> 10m left')
+
+  // Completion clears active consultation -> waiting #2 immediately drops from 10m to 0m
+  const sameDayAfterComplete = await computeDoctorQueueProjection(
+    makeMockDb(delayedOnlineSession, [
+      { id: waitingVisitId, status: 'IN_QUEUE', isEmergency: false, queuePosition: 1, startTime: new Date('2026-12-30T04:15:00.000Z'), tokenNumber: 2, consultationStartedAt: null, createdAt: fixedNow },
+    ]),
+    docId,
+    todayDate,
+    fixedNow,
+    tz,
+  )
+  assert.equal(sameDayAfterComplete.entriesById.get(waitingVisitId)?.waitMinutes, 0)
+
+  // 2. Tomorrow future-session anchoring: NOT_STARTED stays anchored to tomorrow 09:30 IST (2026-12-31T04:00Z), even if #1 is marked IN_CONSULTATION
+  const t1Id = randomUUID()
+  const t2Id = randomUUID()
+  const tomorrowDbBefore = makeMockDb(null, [
+    { id: t1Id, clinicId, status: 'IN_QUEUE', isEmergency: false, queuePosition: 1, startTime: new Date('2026-12-31T04:00:00.000Z'), tokenNumber: 1, consultationStartedAt: null, createdAt: fixedNow },
+    { id: t2Id, clinicId, status: 'IN_QUEUE', isEmergency: false, queuePosition: 2, startTime: new Date('2026-12-31T04:15:00.000Z'), tokenNumber: 2, consultationStartedAt: null, createdAt: fixedNow },
+  ])
+  const tomorrowBefore = await computeDoctorQueueProjection(tomorrowDbBefore, docId, tomorrowDate, fixedNow, tz)
+  const t2Before = tomorrowBefore.entriesById.get(t2Id)
+  assert.ok(t2Before.estimatedStartTime.getTime() >= Date.parse('2026-12-31T04:15:00.000Z'), 'Tomorrow #2 stays anchored to tomorrow schedule')
+
+  const tomorrowAfterComplete = await computeDoctorQueueProjection(
+    makeMockDb(null, [
+      { id: t2Id, clinicId, status: 'IN_QUEUE', isEmergency: false, queuePosition: 1, startTime: new Date('2026-12-31T04:15:00.000Z'), tokenNumber: 2, consultationStartedAt: null, createdAt: fixedNow },
+    ]),
+    docId,
+    tomorrowDate,
+    fixedNow,
+    tz,
+  )
+  const t2After = tomorrowAfterComplete.entriesById.get(t2Id)
+  assert.equal(
+    t2After.estimatedStartTime.getTime(),
+    Date.parse('2026-12-31T04:15:00.000Z'),
+    'Tomorrow #2 remains accurately anchored to its scheduled 09:45 IST slot when session has not started yet',
+  )
+})
+
+test('P0-16: Full multi-clinic isolation (Admin/Reception/Doctor/Patient + guessed IDs) & Emergency paid priority blocked across all channels', async () => {
+  process.env.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM = 'true'
+  const prisma = createStatefulClinicPrisma()
+  const { docId, specId, todayKey } = await seedClinicEnvironment(prisma)
+
+  const clinicBId = '00000000-0000-4000-8000-000000000066'
+  prisma.clinics.push({
+    id: clinicBId,
+    slug: 'clinic-b-full',
+    name: 'Clinic B Full Isolation',
+    timeZone: 'Asia/Kolkata',
+    consultationFeePaise: 300,
+    gracePeriodMinutes: 10,
+    maxRequeueCount: 2,
+    reservationHoldMinutes: 10,
+    requirePaymentBeforeConfirm: true,
+    allowWalkInAtClinicPay: true,
+    walkInDailyCapacity: 10,
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  })
+  const hash = await bcrypt.hash('ClinicBPass!123', 6)
+  const adminBId = randomUUID()
+  const staffBId = randomUUID()
+  const docBUserId = randomUUID()
+  const patientBId = randomUUID()
+  prisma.users.push(
+    { id: adminBId, clinicId: clinicBId, email: 'adminb@clinicb.test', passwordHash: hash, firstName: 'AdmB', lastName: 'B', role: 'ADMIN', isActive: true, whatsappConsent: false, createdAt: new Date(), updatedAt: new Date() },
+    { id: staffBId, clinicId: clinicBId, email: 'staffb@clinicb.test', passwordHash: hash, firstName: 'StfB', lastName: 'B', role: 'STAFF', isActive: true, whatsappConsent: false, createdAt: new Date(), updatedAt: new Date() },
+    { id: docBUserId, clinicId: clinicBId, email: 'docb@clinicb.test', passwordHash: hash, firstName: 'DocB', lastName: 'B', role: 'DOCTOR', isActive: true, whatsappConsent: false, createdAt: new Date(), updatedAt: new Date() },
+    { id: patientBId, clinicId: clinicBId, email: 'patb@clinicb.test', passwordHash: hash, firstName: 'PatB', lastName: 'B', role: 'PATIENT', isActive: true, whatsappConsent: false, createdAt: new Date(), updatedAt: new Date() },
+  )
+
+  const { server, baseUrl } = await startTestApp(prisma)
+  try {
+    const staffA = await loginAs(baseUrl, 'desk-p0@clinic.test', 'StaffPass123!')
+    const patientA = await loginAs(baseUrl, 'patient-p0@clinic.test', 'PatientPass123!')
+    const adminB = await loginAs(baseUrl, 'adminb@clinicb.test', 'ClinicBPass!123')
+    const staffB = await loginAs(baseUrl, 'staffb@clinicb.test', 'ClinicBPass!123')
+    const docB = await loginAs(baseUrl, 'docb@clinicb.test', 'ClinicBPass!123')
+    const patB = await loginAs(baseUrl, 'patb@clinicb.test', 'ClinicBPass!123')
+
+    const slotsA = await fetchDoctorAvailableSlots(baseUrl, specId, docId, todayKey)
+    assert.ok(slotsA.length >= 2)
+
+    // P0-4: Paid emergency priority MUST be rejected on Web & Reception direct endpoints + all WhatsApp triggers
+    const webEmergencyBlock = await fetch(`${baseUrl}/api/appointments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: patientA.cookie },
+      body: JSON.stringify({ specialtyId: specId, doctorId: docId, appointmentDate: todayKey, startTime: slotsA[0].startTime, isEmergency: true }),
+    })
+    assert.equal(webEmergencyBlock.status, 400)
+    const webEmBody = await webEmergencyBlock.json()
+    assert.equal(webEmBody.emergencyCare?.paymentRequired, false)
+
+    const deskEmergencyBlock = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staffA.cookie },
+      body: JSON.stringify({ fullName: 'Urgent Visitor', specialtyId: specId, doctorId: docId, appointmentDate: todayKey, startTime: slotsA[0].startTime, source: 'WALKIN', paymentMethod: 'CASH', isEmergency: true }),
+    })
+    assert.equal(deskEmergencyBlock.status, 400)
+
+    for (const payload of [
+      { object: 'whatsapp_business_account', entry: [{ changes: [{ value: { messages: [{ from: '919876500099', id: 'wamid.em.1', type: 'text', text: { body: 'URGENT' } }] } }] }] },
+      { object: 'whatsapp_business_account', entry: [{ changes: [{ value: { messages: [{ from: '919876500099', id: 'wamid.em.2', type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: 'emergency_op', title: 'Emergency Care' } } }] } }] }] },
+      { object: 'whatsapp_business_account', entry: [{ changes: [{ value: { messages: [{ from: '919876500099', id: 'wamid.em.3', type: 'interactive', interactive: { type: 'list_reply', list_reply: { id: `emg_doc:${docId}`, title: 'Dr. Priya' } } }] } }] }] },
+    ]) {
+      const emRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      assert.equal(emRes.status, 200)
+      const emJson = await emRes.json()
+      assert.equal(emJson.status, 'emergency_human_guidance_sent')
+      assert.equal(emJson.paidPriorityRequired, false)
+    }
+
+    // Create legitimate Clinic A Cash booking, verify Clinic B roles are denied every guessed ID
+    const bookedARes = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staffA.cookie },
+      body: JSON.stringify({
+        fullName: 'Clinic A Patient',
+        specialtyId: specId,
+        doctorId: docId,
+        appointmentDate: todayKey,
+        startTime: slotsA[0].startTime,
+        source: 'WALKIN',
+        paymentMethod: 'CASH',
+      }),
+    })
+    assert.equal(bookedARes.status, 201)
+    const apptAId = (await bookedARes.json()).appointment.id
+
+    const crossChecks = await Promise.all([
+      fetch(`${baseUrl}/api/reception/receipt/${apptAId}`, { headers: { cookie: staffB.cookie } }),
+      fetch(`${baseUrl}/api/payments/receipt/${apptAId}`, { headers: { cookie: patB.cookie } }),
+      fetch(`${baseUrl}/api/payments/appointment/${apptAId}/verify`, { method: 'POST', headers: { cookie: staffB.cookie, 'content-type': 'application/json' }, body: '{}' }),
+      fetch(`${baseUrl}/api/appointments/${apptAId}/skip`, { method: 'POST', headers: { cookie: adminB.cookie, 'content-type': 'application/json' }, body: '{}' }),
+      fetch(`${baseUrl}/api/admin/appointments/${apptAId}/refund`, { method: 'POST', headers: { cookie: adminB.cookie, 'content-type': 'application/json' }, body: '{}' }),
+      fetch(`${baseUrl}/api/admin/sessions/${docId}/${todayKey}/cancel-preview`, { headers: { cookie: adminB.cookie } }),
+      fetch(`${baseUrl}/api/doctor/session/status?doctorId=${docId}`, { headers: { cookie: adminB.cookie } }),
+      fetch(`${baseUrl}/api/appointments`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: patB.cookie },
+        body: JSON.stringify({ specialtyId: specId, doctorId: docId, appointmentDate: todayKey, startTime: slotsA[1].startTime }),
+      }),
+    ])
+    for (const r of crossChecks) {
+      assert.equal([403, 404, 409].includes(r.status), true, `Expected cross-clinic denial (403/404/409), got ${r.status} for ${r.url}`)
+    }
+    void docB
   } finally {
     server.close()
   }

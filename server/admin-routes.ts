@@ -77,17 +77,21 @@ const activeQueueStatuses: AppointmentStatus[] = [
   AppointmentStatus.IN_CONSULTATION,
 ]
 
-async function resolveDoctorRecord(prisma: PrismaClient, doctorOrUserId: string) {
+async function resolveDoctorRecord(prisma: PrismaClient, doctorOrUserId: string, clinicId = DEFAULT_CLINIC_ID) {
   let existing = await prisma.doctorProfile.findUnique({
     where: { id: doctorOrUserId },
-    select: { id: true, userId: true },
-  })
+    select: { id: true, userId: true, clinicId: true },
+  }) as { id: string; userId: string; clinicId?: string } | null
 
   if (!existing && typeof prisma.doctorProfile.findFirst === 'function') {
     existing = await prisma.doctorProfile.findFirst({
       where: { userId: doctorOrUserId },
-      select: { id: true, userId: true },
-    })
+      select: { id: true, userId: true, clinicId: true },
+    }) as { id: string; userId: string; clinicId?: string } | null
+  }
+
+  if (existing?.clinicId && existing.clinicId !== clinicId) {
+    return null
   }
 
   return existing
@@ -113,14 +117,15 @@ function timeToMinutes(value: string) {
   return hour * 60 + minute
 }
 
-async function getDoctorAvailabilityStats(prisma: PrismaClient) {
+async function getDoctorAvailabilityStats(prisma: PrismaClient, clinicId = DEFAULT_CLINIC_ID) {
+  const scopeByClinic = clinicId !== DEFAULT_CLINIC_ID || typeof prisma.clinic?.findUnique === 'function'
   const [totalDoctors, activeDoctors, availableDoctors] = await Promise.all([
-    prisma.doctorProfile.count(),
+    prisma.doctorProfile.count(scopeByClinic ? { where: { clinicId } } : undefined),
     prisma.doctorProfile.count({
-      where: { user: { isActive: true }, specialty: { isActive: true } },
+      where: { ...(scopeByClinic ? { clinicId } : {}), user: { isActive: true }, specialty: { isActive: true } },
     }),
     prisma.doctorProfile.count({
-      where: { isAvailable: true, user: { isActive: true }, specialty: { isActive: true } },
+      where: { ...(scopeByClinic ? { clinicId } : {}), isAvailable: true, user: { isActive: true }, specialty: { isActive: true } },
     }),
   ])
 
@@ -136,8 +141,10 @@ export function createAdminRouter(prisma: PrismaClient) {
   const router = Router()
   router.use(authenticate, authorize(UserRole.ADMIN))
 
-  router.get('/specialties', async (_request, response) => {
+  router.get('/specialties', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const specialties = await prisma.specialty.findMany({
+      where: { clinicId },
       select: { id: true, name: true, description: true, isActive: true },
       orderBy: { name: 'asc' },
     })
@@ -145,6 +152,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.post('/specialties', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const parsed = specialtySchema.safeParse(request.body)
 
     if (!parsed.success) {
@@ -152,16 +160,28 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const specialty = await prisma.specialty.create({ data: parsed.data })
+    const specialty = await prisma.specialty.create({ data: { ...parsed.data, clinicId } })
     response.status(201).json({ specialty })
   })
 
   router.patch('/specialties/:id', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const parsed = specialtySchema.partial().extend({ isActive: z.boolean().optional() }).safeParse(request.body)
 
     if (!z.string().uuid().safeParse(request.params.id).success || !parsed.success || Object.keys(parsed.data).length === 0) {
       response.status(400).json({ error: 'Invalid specialty update.' })
       return
+    }
+
+    if (typeof prisma.specialty.findUnique === 'function') {
+      const existingSpec = await prisma.specialty.findUnique({
+        where: { id: request.params.id },
+        select: { id: true, clinicId: true },
+      }) as { id: string; clinicId?: string } | null
+      if (!existingSpec || (existingSpec.clinicId && existingSpec.clinicId !== clinicId)) {
+        response.status(404).json({ error: 'Specialty not found in this clinic.' })
+        return
+      }
     }
 
     const specialty = await prisma.specialty.update({
@@ -172,6 +192,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.get('/users', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const role = request.query.role
 
     if (role !== undefined && role !== UserRole.DOCTOR && role !== UserRole.STAFF) {
@@ -182,7 +203,10 @@ export function createAdminRouter(prisma: PrismaClient) {
     const today = new Date(`${getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')}T00:00:00.000Z`)
     const [users, queueGroups, upcomingAppointments, openResetRequests] = await Promise.all([
       prisma.user.findMany({
-        where: role ? { role: role as UserRole } : { role: { in: [UserRole.DOCTOR, UserRole.STAFF] } },
+        where: {
+          clinicId,
+          ...(role ? { role: role as UserRole } : { role: { in: [UserRole.DOCTOR, UserRole.STAFF] } }),
+        },
         select: {
           id: true,
           email: true,
@@ -210,6 +234,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       prisma.appointment.groupBy({
         by: ['doctorId', 'status'],
         where: {
+          clinicId,
           appointmentDate: today,
           status: { in: doctorMetricsStatuses },
         },
@@ -218,6 +243,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       typeof prisma.appointment.findMany === 'function'
         ? prisma.appointment.findMany({
           where: {
+            clinicId,
             appointmentDate: { gt: today },
             status: { in: activeQueueStatuses },
           },
@@ -226,7 +252,7 @@ export function createAdminRouter(prisma: PrismaClient) {
         : Promise.resolve([]),
       typeof prisma.passwordResetRequest?.findMany === 'function'
         ? prisma.passwordResetRequest.findMany({
-          where: { status: 'OPEN' },
+          where: { status: 'OPEN', user: { clinicId } },
           select: {
             id: true,
             userId: true,
@@ -286,6 +312,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.post('/users', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const parsed = staffUserSchema.safeParse(request.body)
 
     if (!parsed.success) {
@@ -303,6 +330,17 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
+    if (parsed.data.role === UserRole.DOCTOR && parsed.data.specialtyId && typeof prisma.specialty?.findUnique === 'function') {
+      const specialty = await prisma.specialty.findUnique({
+        where: { id: parsed.data.specialtyId },
+        select: { id: true, clinicId: true },
+      }) as { id: string; clinicId?: string } | null
+      if (!specialty || (specialty.clinicId && specialty.clinicId !== clinicId)) {
+        response.status(404).json({ error: 'Specialty not found in this clinic.' })
+        return
+      }
+    }
+
     const passwordHash = await bcrypt.hash(parsed.data.password, 10)
     const defaultScheduleDays = [1, 2, 3, 4, 5, 6]
     const defaultStartTime = timeAsDate('09:00')
@@ -312,6 +350,7 @@ export function createAdminRouter(prisma: PrismaClient) {
     const user = await prisma.$transaction(async (transaction) => {
       const created = await transaction.user.create({
         data: {
+          clinicId,
           email: parsed.data.email,
           passwordHash,
           firstName: parsed.data.firstName,
@@ -321,6 +360,7 @@ export function createAdminRouter(prisma: PrismaClient) {
           doctorProfile: parsed.data.role === UserRole.DOCTOR
             ? {
               create: {
+                clinicId,
                 specialtyId: parsed.data.specialtyId!,
                 schedules: {
                   create: defaultScheduleDays.map((dayOfWeek) => ({
@@ -384,6 +424,15 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
+    if (typeof prisma.doctorProfile?.findUnique === 'function') {
+      const existingDoctor = await resolveDoctorRecord(prisma, doctorId, clinicId)
+      if (!existingDoctor) {
+        response.status(404).json({ error: 'Doctor not found in this clinic.' })
+        return
+      }
+    }
+
     const schedule = await prisma.doctorSchedule.upsert({
       where: { doctorId_dayOfWeek: { doctorId, dayOfWeek } },
       create: {
@@ -407,12 +456,21 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.patch('/doctors/:doctorId/availability', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { doctorId } = request.params
     const parsed = z.object({ isAvailable: z.boolean() }).safeParse(request.body)
 
     if (!z.string().uuid().safeParse(doctorId).success || !parsed.success) {
       response.status(400).json({ error: 'Invalid doctor availability update.' })
       return
+    }
+
+    if (typeof prisma.doctorProfile?.findUnique === 'function') {
+      const existingDoctor = await resolveDoctorRecord(prisma, doctorId, clinicId)
+      if (!existingDoctor) {
+        response.status(404).json({ error: 'Doctor not found in this clinic.' })
+        return
+      }
     }
 
     const doctor = await prisma.doctorProfile.update({
@@ -424,6 +482,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.patch('/doctors/:doctorId/average-consultation', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { doctorId } = request.params
     const parsed = z.object({
       averageConsultationMinutes: z.number().int().min(5).max(240),
@@ -432,6 +491,14 @@ export function createAdminRouter(prisma: PrismaClient) {
     if (!z.string().uuid().safeParse(doctorId).success || !parsed.success) {
       response.status(400).json({ error: 'averageConsultationMinutes must be between 5 and 240.' })
       return
+    }
+
+    if (typeof prisma.doctorProfile?.findUnique === 'function') {
+      const existingDoctor = await resolveDoctorRecord(prisma, doctorId, clinicId)
+      if (!existingDoctor) {
+        response.status(404).json({ error: 'Doctor not found in this clinic.' })
+        return
+      }
     }
 
     const doctor = await prisma.doctorProfile.update({
@@ -443,6 +510,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.patch('/doctors/:doctorId/status', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { doctorId } = request.params
     const parsed = z.object({ isActive: z.boolean() }).safeParse(request.body)
 
@@ -451,7 +519,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const existing = await resolveDoctorRecord(prisma, doctorId)
+    const existing = await resolveDoctorRecord(prisma, doctorId, clinicId)
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
@@ -474,6 +542,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.delete('/doctors/:doctorId', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { doctorId } = request.params
     const force = request.query.force === 'true'
 
@@ -482,7 +551,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const existing = await resolveDoctorRecord(prisma, doctorId)
+    const existing = await resolveDoctorRecord(prisma, doctorId, clinicId)
 
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
@@ -516,6 +585,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.delete('/appointments/:appointmentId', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { appointmentId } = request.params
 
     if (!z.string().uuid().safeParse(appointmentId).success) {
@@ -527,14 +597,19 @@ export function createAdminRouter(prisma: PrismaClient) {
       where: { id: appointmentId },
       select: {
         id: true,
+        clinicId: true,
         doctorId: true,
         appointmentDate: true,
         status: true,
       },
-    })
+    }) as { id: string; clinicId?: string; doctorId: string; appointmentDate: Date; status: AppointmentStatus } | null
 
     if (!existing) {
       response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+    if (existing.clinicId && existing.clinicId !== clinicId) {
+      response.status(403).json({ error: 'Appointment belongs to a different clinic.' })
       return
     }
 
@@ -565,6 +640,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.post('/demo-cleanup', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const bodySchema = z.object({
       includeWhatsAppPatients: z.boolean().optional(),
       wipeAllNonAdmin: z.boolean().optional(),
@@ -575,8 +651,9 @@ export function createAdminRouter(prisma: PrismaClient) {
 
     const demoUsers = await prisma.user.findMany({
       where: wipeAllNonAdmin
-        ? { role: { not: UserRole.ADMIN } }
+        ? { clinicId, role: { not: UserRole.ADMIN } }
         : {
+          clinicId,
           role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
           OR: [
             { email: { endsWith: '.invalid' } },
@@ -651,6 +728,7 @@ export function createAdminRouter(prisma: PrismaClient) {
 
       const deletedSpecialties = await transaction.specialty.deleteMany({
         where: {
+          clinicId,
           name: { notIn: ['Ophthalmology', 'Dermatology', 'Dentistry', 'Orthopedics'] },
           doctors: { none: {} },
           appointments: { none: {} },
@@ -661,6 +739,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       if (typeof transaction.payment?.updateMany === 'function') {
         const expiredCancelled = await transaction.payment.updateMany({
           where: {
+            clinicId,
             status: { in: [PaymentStatus.CREATED, PaymentStatus.PENDING] },
             appointment: { status: { in: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] } },
           },
@@ -676,6 +755,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       if (typeof transaction.payment?.updateMany === 'function') {
         const clearedUpi = await transaction.payment.updateMany({
           where: {
+            clinicId,
             upiIntentUrl: { not: null },
           },
           data: {
@@ -699,7 +779,8 @@ export function createAdminRouter(prisma: PrismaClient) {
     response.status(200).json({ cleaned: true, ...summary })
   })
 
-  router.get('/payments/audit', async (_request, response) => {
+  router.get('/payments/audit', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const schemaReport = await verifyPaymentsSchemaAndForeignKeys(prisma)
 
     const migrations = typeof prisma.$queryRaw === 'function'
@@ -715,6 +796,7 @@ export function createAdminRouter(prisma: PrismaClient) {
     const [payments, appointments, demoUsersCount] = await Promise.all([
       typeof prisma.payment?.findMany === 'function'
         ? prisma.payment.findMany({
+          where: { clinicId },
           take: 50,
           orderBy: { createdAt: 'desc' },
           select: {
@@ -752,12 +834,14 @@ export function createAdminRouter(prisma: PrismaClient) {
         : Promise.resolve([]),
       typeof prisma.appointment?.findMany === 'function'
         ? prisma.appointment.findMany({
+          where: { clinicId },
           select: { id: true, status: true, paymentStatus: true },
         })
         : Promise.resolve([]),
       typeof prisma.user?.count === 'function'
         ? prisma.user.count({
           where: {
+            clinicId,
             role: { in: [UserRole.DOCTOR, UserRole.PATIENT, UserRole.STAFF] },
             OR: [
               { email: { endsWith: '.invalid' } },
@@ -832,13 +916,15 @@ export function createAdminRouter(prisma: PrismaClient) {
     })
   })
 
-  router.get('/password-reset-requests', async (_request, response) => {
+  router.get('/password-reset-requests', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     if (typeof prisma.passwordResetRequest?.findMany !== 'function') {
       response.json({ requests: [] })
       return
     }
 
     const requests = await prisma.passwordResetRequest.findMany({
+      where: { user: { clinicId } },
       select: {
         id: true,
         userId: true,
@@ -875,6 +961,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.patch('/doctors/:doctorId/credentials', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { doctorId } = request.params
     const parsed = credentialsSchema.safeParse(request.body)
 
@@ -883,7 +970,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const existing = await resolveDoctorRecord(prisma, doctorId)
+    const existing = await resolveDoctorRecord(prisma, doctorId, clinicId)
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
       return
@@ -913,6 +1000,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.patch('/doctors/:doctorId/password', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const { doctorId } = request.params
     const parsed = adminPasswordResetSchema.safeParse(request.body)
 
@@ -923,7 +1011,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       return
     }
 
-    const existing = await resolveDoctorRecord(prisma, doctorId)
+    const existing = await resolveDoctorRecord(prisma, doctorId, clinicId)
     if (!existing) {
       response.status(404).json({ error: 'Doctor not found.' })
       return
@@ -982,12 +1070,14 @@ export function createAdminRouter(prisma: PrismaClient) {
     response.json({ request: resolved })
   })
 
-  router.get('/doctors/stats', async (_request, response) => {
-    const stats = await getDoctorAvailabilityStats(prisma)
+  router.get('/doctors/stats', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
+    const stats = await getDoctorAvailabilityStats(prisma, clinicId)
     response.json(stats)
   })
 
-  router.get('/analytics', async (_request, response) => {
+  router.get('/analytics', async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const clinicDate = getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE ?? 'UTC')
     const today = new Date(`${clinicDate}T00:00:00.000Z`)
     const [
@@ -1000,11 +1090,12 @@ export function createAdminRouter(prisma: PrismaClient) {
       emergencyToday,
       openHelpDeskTickets,
     ] = await Promise.all([
-      prisma.specialty.count({ where: { isActive: true } }),
-      getDoctorAvailabilityStats(prisma),
+      prisma.specialty.count({ where: { clinicId, isActive: true } }),
+      getDoctorAvailabilityStats(prisma, clinicId),
       prisma.appointment.groupBy({
         by: ['status'],
         where: {
+          clinicId,
           appointmentDate: today,
           status: { in: activeQueueStatuses },
         },
@@ -1013,6 +1104,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       typeof prisma.appointment.count === 'function'
         ? prisma.appointment.count({
           where: {
+            clinicId,
             appointmentDate: today,
             status: AppointmentStatus.COMPLETED,
           },
@@ -1021,17 +1113,19 @@ export function createAdminRouter(prisma: PrismaClient) {
       typeof prisma.appointment.count === 'function'
         ? prisma.appointment.count({
           where: {
+            clinicId,
             appointmentDate: { gt: today },
             status: { in: activeQueueStatuses },
           },
         })
         : Promise.resolve(0),
       typeof prisma.passwordResetRequest?.count === 'function'
-        ? prisma.passwordResetRequest.count({ where: { status: 'OPEN' } })
+        ? prisma.passwordResetRequest.count({ where: { status: 'OPEN', user: { clinicId } } })
         : Promise.resolve(0),
       typeof prisma.appointment.count === 'function'
         ? prisma.appointment.count({
           where: {
+            clinicId,
             appointmentDate: today,
             isEmergency: true,
             status: { in: activeQueueStatuses },
@@ -1039,7 +1133,7 @@ export function createAdminRouter(prisma: PrismaClient) {
         })
         : Promise.resolve(0),
       typeof prisma.helpDeskTicket?.count === 'function'
-        ? prisma.helpDeskTicket.count({ where: { status: 'OPEN' } })
+        ? prisma.helpDeskTicket.count({ where: { status: 'OPEN', OR: [{ userId: null }, { user: { clinicId } }] } })
         : Promise.resolve(0),
     ])
 
@@ -1090,6 +1184,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       emergencyFeePaise: z.number().int().min(0).max(500_000).optional(),
       requirePaymentBeforeConfirm: z.boolean().optional(),
       allowWalkInAtClinicPay: z.boolean().optional(),
+      walkInDailyCapacity: z.number().int().min(1).max(200).optional(),
     }).safeParse(request.body ?? {})
 
     if (!parsed.success || Object.keys(parsed.data).length === 0) {
@@ -1121,6 +1216,7 @@ export function createAdminRouter(prisma: PrismaClient) {
         emergencyFeePaise: parsed.data.emergencyFeePaise ?? current.emergencyFeePaise,
         requirePaymentBeforeConfirm: parsed.data.requirePaymentBeforeConfirm ?? current.requirePaymentBeforeConfirm,
         allowWalkInAtClinicPay: parsed.data.allowWalkInAtClinicPay ?? current.allowWalkInAtClinicPay,
+        walkInDailyCapacity: parsed.data.walkInDailyCapacity ?? current.walkInDailyCapacity,
       },
       update: parsed.data,
     })
@@ -1139,6 +1235,7 @@ export function createAdminRouter(prisma: PrismaClient) {
   })
 
   router.get('/sessions/:doctorId/:date/cancel-preview', async (request, response) => {
+    const authUser = requireAuthUser(request)
     const doctorId = z.string().uuid().safeParse(request.params.doctorId)
     const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).safeParse(request.params.date)
     if (!doctorId.success || !date.success) {
@@ -1148,7 +1245,12 @@ export function createAdminRouter(prisma: PrismaClient) {
     const preview = await previewDoctorSessionCancellation(prisma, {
       doctorId: doctorId.data,
       sessionDate: date.data,
+      callerClinicId: authUser.clinicId ?? DEFAULT_CLINIC_ID,
     })
+    if ('error' in preview) {
+      response.status(preview.statusCode ?? 403).json({ error: preview.error })
+      return
+    }
     response.json(preview)
   })
 
@@ -1169,6 +1271,7 @@ export function createAdminRouter(prisma: PrismaClient) {
       reason: parsed.data.reason,
       actorUserId: authUser.id,
       actorRole: authUser.role,
+      callerClinicId: authUser.clinicId ?? DEFAULT_CLINIC_ID,
     })
     if ('error' in result) {
       response.status(result.statusCode ?? 400).json({ error: result.error })
@@ -1207,11 +1310,19 @@ export function createAdminRouter(prisma: PrismaClient) {
 
   router.post('/appointments/:appointmentId/refund', async (request, response) => {
     const authUser = requireAuthUser(request)
+    const callerClinicId = authUser.clinicId ?? DEFAULT_CLINIC_ID
     const apptId = z.string().uuid().safeParse(request.params.appointmentId)
     const parsed = z.object({ reason: z.string().trim().min(3).max(290).optional() }).safeParse(request.body ?? {})
     if (!apptId.success || !parsed.success) {
       response.status(400).json({ error: 'Valid appointmentId is required.' })
       return
+    }
+    if (typeof prisma.appointment?.findUnique === 'function') {
+      const target = await prisma.appointment.findUnique({ where: { id: apptId.data }, select: { clinicId: true } }).catch(() => null) as { clinicId?: string } | null
+      if (target?.clinicId && target.clinicId !== callerClinicId) {
+        response.status(403).json({ error: 'Appointment does not belong to your clinic.' })
+        return
+      }
     }
     const res = await requestOrProcessRefund(prisma, {
       appointmentId: apptId.data,
@@ -1229,10 +1340,18 @@ export function createAdminRouter(prisma: PrismaClient) {
 
   router.post('/refunds/:refundRequestId/process', async (request, response) => {
     const authUser = requireAuthUser(request)
+    const callerClinicId = authUser.clinicId ?? DEFAULT_CLINIC_ID
     const refundId = z.string().uuid().safeParse(request.params.refundRequestId)
     if (!refundId.success) {
       response.status(400).json({ error: 'Valid refundRequestId is required.' })
       return
+    }
+    if (typeof (prisma as { refundRequest?: { findUnique?: unknown } }).refundRequest?.findUnique === 'function') {
+      const targetRefund = await prisma.refundRequest.findUnique({ where: { id: refundId.data }, select: { clinicId: true } }).catch(() => null) as { clinicId?: string } | null
+      if (targetRefund?.clinicId && targetRefund.clinicId !== callerClinicId) {
+        response.status(403).json({ error: 'Refund request does not belong to your clinic.' })
+        return
+      }
     }
     const res = await executeApprovedRefund(prisma, {
       refundRequestId: refundId.data,

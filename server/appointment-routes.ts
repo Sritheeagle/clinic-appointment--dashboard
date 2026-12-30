@@ -12,6 +12,7 @@ import { recordAppointmentStateEvent, recordAuditLog, resolveClinicPolicy } from
 import {
   authenticate,
   authorize,
+  getOptionalAuthUser,
   requireAuthUser,
 } from './auth.js'
 import { createConfirmedAppointment } from './booking.js'
@@ -52,6 +53,7 @@ const bookingSchema = z.object({
   startTime: z.string().datetime({ offset: true }),
   patientGender: z.string().trim().min(1).max(30).nullable().optional(),
   dependantId: z.string().uuid().nullable().optional(),
+  isEmergency: z.boolean().optional(),
 })
 const dependantSchema = z.object({
   fullName: z.string().trim().min(2).max(160),
@@ -203,23 +205,47 @@ async function dispatchDirectWhatsAppText(
   return { sentCount, lastError }
 }
 
+async function resolvePublicClinicId(
+  prisma: PrismaClient,
+  request: { cookies?: Record<string, unknown>; query?: Record<string, unknown> },
+): Promise<string> {
+  const authUser = getOptionalAuthUser(request as never)
+  if (authUser?.clinicId) {
+    return authUser.clinicId
+  }
+  const slug = typeof request.query?.clinicSlug === 'string' ? request.query.clinicSlug.trim() : ''
+  if (slug && typeof (prisma as { clinic?: { findUnique?: unknown } }).clinic?.findUnique === 'function') {
+    const clinic = await prisma.clinic.findUnique({ where: { slug }, select: { id: true } }).catch(() => null)
+    if (clinic?.id) return clinic.id
+  }
+  return DEFAULT_CLINIC_ID
+}
+
 export function createAppointmentRouter(prisma: PrismaClient) {
   const router = Router()
 
-  router.get('/clinic/config', async (_request, response) => {
-    const policy = await resolveClinicPolicy(prisma, DEFAULT_CLINIC_ID)
+  router.get('/clinic/config', async (request, response) => {
+    const clinicId = await resolvePublicClinicId(prisma, request)
+    const policy = await resolveClinicPolicy(prisma, clinicId)
     const inv = getRedactedConfigInventory()
     response.json({
       clinic: policy,
+      emergencyCare: {
+        helpline: '108 / 112',
+        deskGuidance: 'For medical emergencies, call 108 / 112 immediately or go straight to the Carepoint Emergency / Triage Desk. Emergency care never requires online payment or an OP queue token.',
+        paidPriorityEnabled: false,
+      },
       releaseVersion: inv.releaseVersion,
       whatsappMode: inv.whatsappMode,
       razorpayMode: inv.razorpayMode,
     })
   })
 
-  router.get('/specialties', async (_request, response) => {
+  router.get('/specialties', async (request, response) => {
+    const clinicId = await resolvePublicClinicId(prisma, request)
+    const scopeByClinic = clinicId !== DEFAULT_CLINIC_ID || typeof (prisma as { clinic?: { findUnique?: unknown } }).clinic?.findUnique === 'function'
     const specialties = await prisma.specialty.findMany({
-      where: { isActive: true },
+      where: { ...(scopeByClinic ? { clinicId } : {}), isActive: true },
       select: { id: true, name: true, description: true },
       orderBy: { name: 'asc' },
     })
@@ -240,12 +266,16 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
+    const clinicId = await resolvePublicClinicId(prisma, request)
+    const scopeByClinic = clinicId !== DEFAULT_CLINIC_ID || typeof (prisma as { clinic?: { findUnique?: unknown } }).clinic?.findUnique === 'function'
     const availability = await listSpecialtySlotAvailability(
       specialtyId.data,
       date.data,
       new Date(),
       timeZone,
       prisma,
+      14,
+      scopeByClinic ? clinicId : undefined,
     )
     response.json({ ...availability, timeZone })
   })
@@ -344,7 +374,14 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
-    const { doctorId, specialtyId, appointmentDate, startTime, patientGender, dependantId } = parsed.data
+    const { doctorId, specialtyId, appointmentDate, startTime, patientGender, dependantId, isEmergency } = parsed.data
+    if (isEmergency) {
+      response.status(400).json({
+        error: 'Paid/priority emergency booking is disabled. Call 108 / 112 immediately or visit the Carepoint Emergency / Triage Desk — emergency care never requires online payment or a queue token.',
+        emergencyCare: { helpline: '108 / 112', paymentRequired: false, automatedTriage: false },
+      })
+      return
+    }
     const requestedStart = new Date(startTime)
 
     if (!isWithinBookingWindow(appointmentDate)) {
@@ -508,6 +545,10 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
         if (existing.patientId !== user.id) {
           return { error: 'You cannot reschedule another patient appointment.' as const, statusCode: 403 }
+        }
+        const callerClinicId = user.clinicId ?? DEFAULT_CLINIC_ID
+        if (existing.clinicId && existing.clinicId !== callerClinicId) {
+          return { error: 'Appointment does not belong to your clinic.' as const, statusCode: 403 }
         }
 
         if (existing.status !== AppointmentStatus.CONFIRMED && existing.status !== AppointmentStatus.PENDING) {
@@ -674,6 +715,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         newStartTimeIso: body.data.startTime,
         actorUserId: user.id,
         actorRole: user.role,
+        callerClinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
         timeZone,
       })
       if ('error' in res) {
@@ -708,7 +750,9 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       return
     }
 
-    const where: Prisma.AppointmentWhereInput = {}
+    const where: Prisma.AppointmentWhereInput = {
+      clinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
+    }
 
     if (parsedDate?.success) {
       where.appointmentDate = appointmentDateValue(parsedDate.data)
@@ -1083,6 +1127,34 @@ export function createAppointmentRouter(prisma: PrismaClient) {
         toStatus: nextStatus,
       })
 
+      if (
+        nextStatus === AppointmentStatus.IN_CONSULTATION
+        && getClinicDateKey(appointment.appointmentDate, 'UTC') === getClinicDateKey(now, timeZone)
+        && typeof (transaction as { doctorSession?: { upsert?: unknown } }).doctorSession?.upsert === 'function'
+      ) {
+        const apptClinicIdForSession = (appointment as { clinicId?: string }).clinicId ?? DEFAULT_CLINIC_ID
+        const existingSession = await transaction.doctorSession.findUnique({
+          where: { doctorId_sessionDate: { doctorId: appointment.doctorId, sessionDate: appointment.appointmentDate } },
+        }).catch(() => null)
+        if (!existingSession || existingSession.status === DoctorSessionStatus.NOT_STARTED || existingSession.status === DoctorSessionStatus.PAUSED) {
+          await transaction.doctorSession.upsert({
+            where: { doctorId_sessionDate: { doctorId: appointment.doctorId, sessionDate: appointment.appointmentDate } },
+            create: {
+              clinicId: apptClinicIdForSession,
+              doctorId: appointment.doctorId,
+              sessionDate: appointment.appointmentDate,
+              status: DoctorSessionStatus.ONLINE,
+              actualStartAt: now,
+            },
+            update: {
+              status: DoctorSessionStatus.ONLINE,
+              actualStartAt: existingSession?.actualStartAt ?? now,
+              pausedAt: null,
+            },
+          }).catch(() => undefined)
+        }
+      }
+
       let patientPhone: string | null = null
       let patientWhatsappConsent = false
       if (previousStatus === AppointmentStatus.PENDING && nextStatus === AppointmentStatus.CONFIRMED) {
@@ -1344,6 +1416,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       actorUserId: user.id,
       actorRole: user.role,
       reason: body.data.reason,
+      callerClinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
     })
     if ('error' in res) {
       response.status(res.statusCode ?? 400).json({ error: res.error })
@@ -1369,6 +1442,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
       actorRole: user.role,
       reason: body.data.reason,
       priorityOverride: body.data.priorityOverride,
+      callerClinicId: user.clinicId ?? DEFAULT_CLINIC_ID,
     })
     if ('error' in res) {
       response.status(res.statusCode ?? 400).json({ error: res.error })
@@ -1390,6 +1464,11 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     }
     if (!z.string().uuid().safeParse(doctorId).success) {
       response.status(400).json({ error: 'Valid doctorId is required.' })
+      return
+    }
+    const doctorProfile = await prisma.doctorProfile.findUnique({ where: { id: doctorId }, select: { id: true, clinicId: true } }).catch(() => null)
+    if (doctorProfile && doctorProfile.clinicId && doctorProfile.clinicId !== (user.clinicId ?? DEFAULT_CLINIC_ID)) {
+      response.status(403).json({ error: 'Doctor does not belong to your clinic.' })
       return
     }
     const todayKey = getClinicDateKey(new Date(), timeZone)
@@ -1425,6 +1504,10 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
     if (!doctorProfile) {
       response.status(404).json({ error: 'Doctor profile not found.' })
+      return
+    }
+    if (doctorProfile.clinicId && doctorProfile.clinicId !== (user.clinicId ?? DEFAULT_CLINIC_ID)) {
+      response.status(403).json({ error: 'Doctor belongs to a different clinic.' })
       return
     }
 
@@ -1918,10 +2001,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
 
     const doctorIdQuery = request.query.doctorId
     const isDoctorRole = request.authUser!.role === UserRole.DOCTOR
+    const callerClinicId = request.authUser!.clinicId ?? DEFAULT_CLINIC_ID
     const allowedQueueStatusesForRole = isDoctorRole
       ? activeConsultationQueueStatuses
       : activeAppointmentStatuses
     const where: Prisma.AppointmentWhereInput = {
+      clinicId: callerClinicId,
       appointmentDate: appointmentDateValue(date),
       status: { in: allowedQueueStatusesForRole },
     }
@@ -1997,6 +2082,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     } as const
 
     const upcomingWhere: Prisma.AppointmentWhereInput = {
+      clinicId: callerClinicId,
       appointmentDate: { gt: appointmentDateValue(getClinicDateKey(new Date(), timeZone)) },
       status: { in: allowedQueueStatusesForRole },
       ...(where.doctorId ? { doctorId: where.doctorId } : {}),
@@ -2177,9 +2263,12 @@ export function createAppointmentRouter(prisma: PrismaClient) {
     response.json({ doctor })
   })
 
-  router.get('/help-desk', authenticate, authorize(UserRole.ADMIN, UserRole.STAFF), async (_request, response) => {
+  router.get('/help-desk', authenticate, authorize(UserRole.ADMIN, UserRole.STAFF), async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
+    const scopeByClinic = clinicId !== DEFAULT_CLINIC_ID || typeof (prisma as { clinic?: { findUnique?: unknown } }).clinic?.findUnique === 'function'
     const tickets = typeof prisma.helpDeskTicket?.findMany === 'function'
       ? await prisma.helpDeskTicket.findMany({
+        where: scopeByClinic ? { clinicId } : undefined,
         orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
         take: 50,
       })
@@ -2189,16 +2278,21 @@ export function createAppointmentRouter(prisma: PrismaClient) {
   })
 
   router.patch('/help-desk/:id/resolve', authenticate, authorize(UserRole.ADMIN, UserRole.STAFF), async (request, response) => {
+    const clinicId = requireAuthUser(request).clinicId || DEFAULT_CLINIC_ID
     const parsedTicketId = z.string().uuid().safeParse(request.params.id)
     if (!parsedTicketId.success) {
       response.status(400).json({ error: 'Invalid help desk ticket id.' })
       return
     }
     const ticketId = parsedTicketId.data
-    const ticket = await prisma.helpDeskTicket.findUnique({ where: { id: ticketId } })
+    const ticket = await prisma.helpDeskTicket.findUnique({ where: { id: ticketId } }) as { id: string; phone: string; clinicId?: string } | null
 
     if (!ticket) {
       response.status(404).json({ error: 'Help desk ticket not found.' })
+      return
+    }
+    if (ticket.clinicId && ticket.clinicId !== clinicId) {
+      response.status(403).json({ error: 'Help desk ticket belongs to a different clinic.' })
       return
     }
 

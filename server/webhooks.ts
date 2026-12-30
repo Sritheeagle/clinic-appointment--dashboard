@@ -547,7 +547,7 @@ async function triggerHelpDeskHandoff(
 }
 
 async function sendGreetingQuickReply(to: string, firstName: string) {
-  const greetingText = `Hi ${firstName}! Welcome to Carepoint Clinic.\nChoose OP Availability, Emergency OP, or Family OP below — or reply "Contact Staff" anytime for our Help Desk.`
+  const greetingText = `Hi ${firstName}! Welcome to Carepoint Clinic.\nChoose OP Availability, Family OP, or Emergency Care below — or reply "Contact Staff" anytime for our Help Desk.`
   await sendSafeWhatsApp(
     (configuration) => sendWhatsAppInteractiveButtons(
       configuration,
@@ -555,7 +555,7 @@ async function sendGreetingQuickReply(to: string, firstName: string) {
       greetingText,
       [
         { id: 'op_availability', title: 'OP Availability' },
-        { id: 'emergency_op', title: 'Emergency OP' },
+        { id: 'emergency_op', title: 'Emergency Care' },
         { id: 'family_op', title: 'Family OP' },
       ],
     ),
@@ -563,152 +563,71 @@ async function sendGreetingQuickReply(to: string, firstName: string) {
   )
 }
 
-async function sendEmergencyDoctorList(prisma: PrismaClient, to: string) {
-  const activeDoctors = await prisma.doctorProfile.findMany({
-    where: {
-      isAvailable: true,
-      user: { isActive: true },
-      specialty: { isActive: true },
-    },
-    include: {
-      user: { select: { firstName: true, lastName: true } },
-      specialty: { select: { id: true, name: true } },
-    },
-    orderBy: [{ user: { firstName: 'asc' } }, { user: { lastName: 'asc' } }],
-  })
+async function sendEmergencyHumanGuidance(
+  prisma: PrismaClient,
+  to: string,
+  contactName: string,
+  triggerText: string,
+) {
+  const existingUser = typeof prisma.user?.findUnique === 'function'
+    ? await prisma.user.findUnique({
+      where: { phone: to },
+      select: { id: true, firstName: true, lastName: true },
+    }).catch(() => null)
+    : null
 
-  if (activeDoctors.length === 0) {
-    return triggerHelpDeskHandoff(prisma, {
-      phone: to,
-      contactName: 'WhatsApp Patient',
-      lastMessage: 'Emergency OP requested with no available doctors online.',
-      botStep: 'EMERGENCY_NO_DOCTOR',
-    })
-  }
+  const resolvedName = existingUser && !isPlaceholderPatientName(existingUser.firstName, existingUser.lastName)
+    ? `${existingUser.firstName} ${existingUser.lastName}`.trim()
+    : contactName
 
-  const rows = activeDoctors.slice(0, 10).map((doctor) => ({
-    id: `emg_doc:${doctor.id}`,
-    title: `Dr. ${doctor.user.firstName} ${doctor.user.lastName}`.slice(0, 24),
-    description: `${doctor.specialty.name} · Urgent Priority`.slice(0, 72),
-  }))
-
-  await sendSafeWhatsApp(
-    (configuration) => sendWhatsAppInteractiveList(
-      configuration,
-      to,
-      {
-        headerText: 'Emergency OP Priority',
-        bodyText: 'Select the doctor to assign an immediate top-priority Emergency OP token:',
-        buttonLabel: 'Select Doctor',
-        sectionTitle: 'Available Doctors',
-        rows,
+  if (typeof prisma.helpDeskTicket?.create === 'function') {
+    await prisma.helpDeskTicket.create({
+      data: {
+        userId: existingUser?.id ?? null,
+        phone: to,
+        patientName: resolvedName,
+        lastMessage: sanitizePlainText(triggerText || 'EMERGENCY', 1000),
+        botStep: 'EMERGENCY_TRIAGE_HANDOFF',
+        status: 'OPEN',
       },
-    ),
-    {
-      to,
-      body: `Emergency OP: Select a doctor:\n${rows.map((r, i) => `${i + 1}. ${r.title} (${r.description})`).join('\n')}`,
-    },
-  )
-
-  return { status: 'emergency_doctor_list_sent' as const, doctorCount: rows.length }
-}
-
-async function startEmergencyIntake(prisma: PrismaClient, phone: string, doctorId: string) {
-  const doctor = await prisma.doctorProfile.findUnique({
-    where: { id: doctorId },
-    include: {
-      user: { select: { isActive: true, firstName: true, lastName: true } },
-      specialty: { select: { id: true, name: true, isActive: true } },
-    },
-  })
-
-  if (!doctor || !doctor.isAvailable || !doctor.user.isActive || !doctor.specialty.isActive) {
-    await sendSafeWhatsApp((configuration) => sendWhatsAppInteractiveButtons(
-      configuration,
-      phone,
-      'That doctor is unavailable for Emergency OP right now.',
-      errorFallbackButtons,
-    ))
-    return { status: 'doctor_unavailable' as const }
+    }).catch(() => undefined)
   }
 
-  const now = new Date()
-  const todayKey = getClinicDateKey(now, timeZone)
-  const timeHHMM = formatClinicTime(now, timeZone)
-  const returning = await findReturningPatientProfile(prisma, phone)
-
-  if (returning) {
+  if (prisma.whatsAppBookingSession) {
     await prisma.whatsAppBookingSession.upsert({
-      where: { phone },
+      where: { phone: to },
       create: {
-        phone,
-        step: 'AWAITING_EMERGENCY_VITALS',
-        doctorId,
-        appointmentDate: todayKey,
-        appointmentTime: timeHHMM,
+        phone: to,
+        step: 'HELP_DESK',
+        doctorId: null,
+        appointmentDate: null,
+        appointmentTime: null,
         isEmergency: true,
         dependantId: null,
-        patientName: returning.fullName,
-        patientGender: returning.patientGender,
-        patientAge: returning.patientAge,
-        patientMobile: returning.patientMobile,
+        patientName: resolvedName,
       },
       update: {
-        step: 'AWAITING_EMERGENCY_VITALS',
-        doctorId,
-        appointmentDate: todayKey,
-        appointmentTime: timeHHMM,
+        step: 'HELP_DESK',
+        doctorId: null,
+        appointmentDate: null,
+        appointmentTime: null,
         isEmergency: true,
-        dependantId: null,
-        patientName: returning.fullName,
-        patientGender: returning.patientGender,
-        patientAge: returning.patientAge,
-        patientMobile: returning.patientMobile,
+        patientName: resolvedName,
       },
-    })
-    await notifyWhatsAppReply(
-      phone,
-      `EMERGENCY OP with Dr. ${doctor.user.firstName} ${doctor.user.lastName} (${doctor.specialty.name}).\n\nPlease reply with basic patient vitals and urgent symptoms (e.g. Temp 102F, BP 140/90, chest pain) to confirm top priority immediately.`,
-    )
-    return { status: 'collecting_emergency_vitals' as const }
+    }).catch(() => undefined)
   }
 
-  await prisma.whatsAppBookingSession.upsert({
-    where: { phone },
-    create: {
-      phone,
-      step: 'AWAITING_NAME',
-      doctorId,
-      appointmentDate: todayKey,
-      appointmentTime: timeHHMM,
-      isEmergency: true,
-      dependantId: null,
-      patientName: null,
-      patientGender: null,
-      patientAge: null,
-      patientMobile: null,
-    },
-    update: {
-      step: 'AWAITING_NAME',
-      doctorId,
-      appointmentDate: todayKey,
-      appointmentTime: timeHHMM,
-      isEmergency: true,
-      dependantId: null,
-      pendingRelationship: null,
-      pendingVitals: null,
-      patientName: null,
-      patientGender: null,
-      patientAge: null,
-      patientMobile: null,
-    },
-  })
-
   await notifyWhatsAppReply(
-    phone,
-    `EMERGENCY OP with Dr. ${doctor.user.firstName} ${doctor.user.lastName} (${doctor.specialty.name}).\n\nStep 1/5: Please reply with the patient's full name.`,
+    to,
+    'URGENT EMERGENCY CARE GUIDANCE:\nIf this is a medical emergency (such as chest pain, breathing difficulty, severe bleeding, stroke symptoms, or unconsciousness), call 108 / 112 (Emergency Ambulance) immediately or come straight to the Carepoint Clinic Emergency / Reception Triage Desk.\n\nEmergency care NEVER requires online payment, a paid priority OP queue token, or automated triage.\nOur on-duty human clinic staff have been alerted for immediate assistance. Send "Reset" when you want regular OP booking.',
   )
-  return { status: 'collecting_name' as const, isEmergency: true }
+
+  return {
+    status: 'emergency_human_guidance_sent' as const,
+    paidPriorityRequired: false,
+    automatedTriage: false,
+    humanHandoffCreated: true,
+  }
 }
 
 async function startFamilyOpFlow(prisma: PrismaClient, phone: string, contactName: string) {
@@ -1386,7 +1305,7 @@ async function finalizeWhatsAppBooking(
       return { status: 'conflict' as const }
     }
 
-    console.error('WhatsApp webhook booking failed:', error instanceof Error ? error.stack ?? error.message : 'unknown error')
+    console.error('WhatsApp webhook booking failed:', error instanceof Error ? error.message : 'unknown error')
     await notifyWhatsAppReply(senderPhone, 'We could not complete your booking right now. Please try again or send Hi to restart.')
     return { status: 'error' as const }
   }
@@ -1459,6 +1378,10 @@ async function handleSessionStep(
   contactName = 'WhatsApp Patient',
 ) {
   const input = text.trim()
+
+  if (emergencyCommands.test(input)) {
+    return sendEmergencyHumanGuidance(prisma, session.phone, contactName, input)
+  }
 
   if (session.step === 'HELP_DESK') {
     if (typeof prisma.helpDeskTicket?.create === 'function') {
@@ -1669,7 +1592,7 @@ async function handleSessionStep(
     }
 
     if (!session.doctorId || !session.appointmentDate || !session.appointmentTime) {
-      return sendEmergencyDoctorList(prisma, session.phone)
+      return sendEmergencyHumanGuidance(prisma, session.phone, contactName, input)
     }
 
     return finalizeWhatsAppBooking(prisma, {
@@ -1858,9 +1781,9 @@ export function createWebhookRouter(prisma: PrismaClient) {
           }
         }
 
-        if (normalizedButton === 'emergency_op' || normalizedTitle === 'emergency op') {
+        if (normalizedButton === 'emergency_op' || normalizedTitle === 'emergency op' || normalizedTitle === 'emergency care') {
           await clearSession(prisma, phone)
-          const result = await sendEmergencyDoctorList(prisma, phone)
+          const result = await sendEmergencyHumanGuidance(prisma, phone, contactName, buttonReply.title || buttonReply.id)
           response.status(200).json(result)
           return
         }
@@ -1959,8 +1882,7 @@ export function createWebhookRouter(prisma: PrismaClient) {
         }
 
         if (listReply.id.startsWith('emg_doc:')) {
-          const doctorId = listReply.id.slice('emg_doc:'.length)
-          const result = await startEmergencyIntake(prisma, phone, doctorId)
+          const result = await sendEmergencyHumanGuidance(prisma, phone, contactName, listReply.title || listReply.id)
           response.status(200).json(result)
           return
         }
@@ -2156,7 +2078,7 @@ export function createWebhookRouter(prisma: PrismaClient) {
     }
 
     if (emergencyCommands.test(rawBody)) {
-      const result = await sendEmergencyDoctorList(prisma, phone)
+      const result = await sendEmergencyHumanGuidance(prisma, phone, contactName, rawBody)
       response.status(200).json(result)
       return
     }

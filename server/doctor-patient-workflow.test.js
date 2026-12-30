@@ -133,21 +133,28 @@ export function createStatefulClinicPrisma() {
   }
 
   const filterAppointments = (where = {}) => appointments.filter((appt) => {
-    if (where.id && appt.id !== where.id) return false
-    if (where.clinicId && appt.clinicId !== where.clinicId) return false
+    if (where.id) {
+      if (typeof where.id === 'string' && appt.id !== where.id) return false
+      if (where.id.in && !where.id.in.includes(appt.id)) return false
+      if (where.id.not && appt.id === where.id.not) return false
+    }
+    if (where.clinicId && (appt.clinicId ?? '00000000-0000-4000-8000-000000000099') !== where.clinicId) return false
     if (where.patientId && appt.patientId !== where.patientId) return false
     if (where.patientProfileId && appt.patientProfileId !== where.patientProfileId) return false
     if (where.doctorId && appt.doctorId !== where.doctorId) return false
     if (where.specialtyId && appt.specialtyId !== where.specialtyId) return false
     if (where.idempotencyKey && appt.idempotencyKey !== where.idempotencyKey) return false
     if (where.isEmergency !== undefined && appt.isEmergency !== where.isEmergency) return false
+    if (where.isUnreservedWalkIn !== undefined && Boolean(appt.isUnreservedWalkIn) !== where.isUnreservedWalkIn) return false
     if (where.disruptionStatus) {
       if (typeof where.disruptionStatus === 'string' && appt.disruptionStatus !== where.disruptionStatus) return false
       if (where.disruptionStatus.in && !where.disruptionStatus.in.includes(appt.disruptionStatus)) return false
     }
     if (where.appointmentDate && !matchesDateFilter(appt.appointmentDate, where.appointmentDate)) return false
     if (where.startTime && !matchesDateFilter(appt.startTime, where.startTime)) return false
+    if (where.reservedUntil && !matchesDateFilter(appt.reservedUntil, where.reservedUntil)) return false
     if (where.holdExpiresAt && !matchesDateFilter(appt.holdExpiresAt, where.holdExpiresAt)) return false
+    if (where.NOT && matchesWhereClause(appt, where.NOT)) return false
     if (where.createdAt && !matchesDateFilter(appt.createdAt, where.createdAt)) return false
     if (where.tokenNumber) {
       if (where.tokenNumber.not === null && appt.tokenNumber === null) return false
@@ -521,6 +528,7 @@ export function createStatefulClinicPrisma() {
           tokenNumber: null,
           queuePosition: null,
           isEmergency: false,
+          isUnreservedWalkIn: false,
           source: 'WEB',
           idempotencyKey: null,
           dependantId: null,
@@ -854,255 +862,255 @@ export function createStatefulClinicPrisma() {
 
 if (process.env.SKIP_WORKFLOW_TEST !== '1') {
   test('Full end-to-end Doctor and Patient workflows share live data across portals and APIs', async () => {
-  const prisma = createStatefulClinicPrisma()
-  const adminPasswordHash = await bcrypt.hash('AdminPassword123!', 10)
-  prisma.users.push({
-    id: '468a226a-555a-4789-b2f1-723f85fb6f72',
-    email: 'admin@clinic.com',
-    username: 'admin@svt',
-    passwordHash: adminPasswordHash,
-    firstName: 'Clinic',
-    lastName: 'Administrator',
-    role: 'ADMIN',
-    isActive: true,
-    whatsappConsent: false,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  })
-
-  const server = createApp(prisma).listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const baseUrl = `http://127.0.0.1:${server.address().port}`
-
-  try {
-    // 1. Admin logs in and creates Doctor with default Mon-Sat schedules
-    const adminLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'admin@svt', password: 'AdminPassword123!' }),
-    })
-    assert.equal(adminLoginRes.status, 200)
-    const adminCookie = adminLoginRes.headers.get('set-cookie').split(';')[0]
-
-    const specialtyId = prisma.specialties[0].id
-    const createDocRes = await fetch(`${baseUrl}/api/admin/users`, {
-      method: 'POST',
-      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: 'dr.priya@example.test',
-        password: 'DoctorPassword123!',
-        firstName: 'Priya',
-        lastName: 'Nair',
-        phone: '+919876500001',
-        role: 'DOCTOR',
-        specialtyId,
-      }),
-    })
-    assert.equal(createDocRes.status, 201)
-    const docId = (await createDocRes.json()).user.doctorProfile.id
-
-    // 2. Patient registers, adds Family Dependant, fetches slots, books OP, initiates & verifies UPI payment
-    const patRegRes = await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: 'ravi.patient@example.test',
-        password: 'PatientPassword123!',
-        firstName: 'Ravi',
-        lastName: 'Kumar',
-        phone: '+919876500002',
-        whatsappConsent: true,
-      }),
-    })
-    assert.equal(patRegRes.status, 201)
-    const patCookie = patRegRes.headers.get('set-cookie').split(';')[0]
-
-    const depRes = await fetch(`${baseUrl}/api/dependants`, {
-      method: 'POST',
-      headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fullName: 'Aarav Kumar', relationship: 'Son', gender: 'Male', age: 7 }),
-    })
-    assert.equal(depRes.status, 201)
-    const depId = (await depRes.json()).dependant.id
-
-    // Find next open weekday (Mon-Sat) starting tomorrow
-    let targetDate = ''
-    let targetSlots = []
-    for (let offset = 1; offset <= 7; offset += 1) {
-      const candidate = getClinicDateKey(new Date(Date.now() + offset * 86_400_000), 'UTC')
-      const slotsRes = await fetch(`${baseUrl}/api/slots?specialtyId=${specialtyId}&date=${candidate}`, {
-        headers: { Cookie: patCookie },
-      })
-      const slotsData = await slotsRes.json()
-      const docSlotEntry = slotsData.doctors.find((d) => d.doctorId === docId)
-      if (docSlotEntry?.availableSlots?.length >= 2) {
-        targetDate = candidate
-        targetSlots = docSlotEntry.availableSlots
-        break
-      }
-    }
-    assert.ok(targetDate && targetSlots.length >= 2, 'Expected open weekday slots for newly onboarded doctor')
-
-    const bookRes = await fetch(`${baseUrl}/api/appointments`, {
-      method: 'POST',
-      headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        specialtyId,
-        doctorId: docId,
-        appointmentDate: targetDate,
-        startTime: targetSlots[0].startTime,
-        dependantId: depId,
-      }),
-    })
-    assert.equal(bookRes.status, 201)
-    const bookPayload = await bookRes.json()
-    const bookedId = bookPayload.appointment.id
-    assert.match(bookPayload.payment?.paymentLinkUrl || '', /\/pay\//)
-    assert.equal(bookPayload.payment?.upiIntentUrl || '', '')
-    assert.equal(bookPayload.payment?.amountPaise, 200)
-
-    // Calling initiate idempotently reuses the auto-initiated UPI payment without duplicating it
-    const payInitRes = await fetch(`${baseUrl}/api/payments/initiate`, {
-      method: 'POST',
-      headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ appointmentId: bookedId }),
-    })
-    assert.equal(payInitRes.status, 200)
-    const payInitJson = await payInitRes.json()
-    assert.equal(payInitJson.reused, true)
-    const payOrder = payInitJson.payment
-    assert.equal(payOrder.upiIntentUrl, '')
-    assert.match(payOrder.paymentLinkUrl, /\/pay\//)
-
-    const webhookBody = JSON.stringify({
-      event: 'payment_link.paid',
-      payload: {
-        payment_link: { entity: { id: payOrder.providerOrderId, reference_id: bookedId } },
-        payment: { entity: { id: 'pay_e2e_1001', order_id: payOrder.providerOrderId } },
-      },
-    })
-    const webhookRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(process.env.RAZORPAY_WEBHOOK_SECRET
-          ? { 'X-Razorpay-Signature': createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(webhookBody).digest('hex') }
-          : {}),
-      },
-      body: webhookBody,
-    })
-    assert.equal(webhookRes.status, 200)
-
-    // Reschedule to 2nd open slot
-    const rescheduleRes = await fetch(`${baseUrl}/api/appointments/${bookedId}/reschedule`, {
-      method: 'POST',
-      headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        specialtyId,
-        doctorId: docId,
-        appointmentDate: targetDate,
-        startTime: targetSlots[1].startTime,
-      }),
-    })
-    assert.equal(rescheduleRes.status, 200)
-
-    // 3. Doctor logs in, checks profile, toggles availability, sees patient upcoming OP + completes consultation
-    const docLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'dr.priya@example.test', password: 'DoctorPassword123!' }),
-    })
-    assert.equal(docLoginRes.status, 200)
-    const docCookie = docLoginRes.headers.get('set-cookie').split(';')[0]
-
-    const docMeRes = await fetch(`${baseUrl}/api/doctors/me`, { headers: { Cookie: docCookie } })
-    assert.equal(docMeRes.status, 200)
-    assert.equal((await docMeRes.json()).doctor.schedules.length, 6)
-
-    // Seed a today appointment so Doctor can test Call Next Patient + Consultation Save + CSV Export
-    const todayKey = getClinicDateKey(new Date(), 'UTC')
-    prisma.appointments.push({
-      id: randomUUID(),
-      patientId: prisma.users.find((u) => u.email === 'ravi.patient@example.test').id,
-      doctorId: docId,
-      specialtyId,
-      appointmentDate: new Date(`${todayKey}T00:00:00.000Z`),
-      startTime: new Date(),
-      endTime: new Date(Date.now() + 15 * 60_000),
-      status: 'CONFIRMED',
-      isEmergency: true,
-      tokenNumber: 1,
-      dependantId: depId,
-      patientGender: 'Male',
-      patientAge: 7,
-      patientMobile: '+919876500002',
-      healthIssue: 'High fever',
-      vitals: 'Temp 102.5F',
-      estimatedStartTime: null,
-      delayNotifiedAt: null,
-      reminderSentAt: null,
-      consultationFeePaise: 0,
-      paymentStatus: 'CAPTURED',
+    const prisma = createStatefulClinicPrisma()
+    const adminPasswordHash = await bcrypt.hash('AdminPassword123!', 10)
+    prisma.users.push({
+      id: '468a226a-555a-4789-b2f1-723f85fb6f72',
+      email: 'admin@clinic.com',
+      username: 'admin@svt',
+      passwordHash: adminPasswordHash,
+      firstName: 'Clinic',
+      lastName: 'Administrator',
+      role: 'ADMIN',
+      isActive: true,
+      whatsappConsent: false,
       createdAt: new Date(),
       updatedAt: new Date(),
     })
 
-    const docQueueRes = await fetch(`${baseUrl}/api/queue/today`, { headers: { Cookie: docCookie } })
-    assert.equal(docQueueRes.status, 200)
-    const docQueueData = await docQueueRes.json()
-    assert.equal(docQueueData.queue.length, 1)
-    assert.equal(docQueueData.upcomingQueue.length, 1)
-    assert.equal(docQueueData.queue[0].isEmergency, true)
-    assert.equal(docQueueData.queue[0].dependant.fullName, 'Aarav Kumar')
-    const todayApptId = docQueueData.queue[0].id
+    const server = createApp(prisma).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
 
-    const callNextRes = await fetch(`${baseUrl}/api/doctor/call-next`, {
-      method: 'POST',
-      headers: { Cookie: docCookie },
-    })
-    assert.equal(callNextRes.status, 200)
-    assert.equal((await callNextRes.json()).appointment.status, 'IN_QUEUE')
+    try {
+      // 1. Admin logs in and creates Doctor with default Mon-Sat schedules
+      const adminLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@svt', password: 'AdminPassword123!' }),
+      })
+      assert.equal(adminLoginRes.status, 200)
+      const adminCookie = adminLoginRes.headers.get('set-cookie').split(';')[0]
 
-    const startConsultRes = await fetch(`${baseUrl}/api/appointments/${todayApptId}/status`, {
-      method: 'PATCH',
-      headers: { Cookie: docCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: 'IN_CONSULTATION' }),
-    })
-    assert.equal(startConsultRes.status, 200)
+      const specialtyId = prisma.specialties[0].id
+      const createDocRes = await fetch(`${baseUrl}/api/admin/users`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'dr.priya@example.test',
+          password: 'DoctorPassword123!',
+          firstName: 'Priya',
+          lastName: 'Nair',
+          phone: '+919876500001',
+          role: 'DOCTOR',
+          specialtyId,
+        }),
+      })
+      assert.equal(createDocRes.status, 201)
+      const docId = (await createDocRes.json()).user.doctorProfile.id
 
-    const saveRecordRes = await fetch(`${baseUrl}/api/doctor/records`, {
-      method: 'POST',
-      headers: { Cookie: docCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        appointmentId: todayApptId,
-        symptoms: 'High fever and body ache',
-        diagnosis: 'Viral pyrexia',
-        prescriptions: 'Paracetamol syrup 5ml TID',
-        notes: 'Monitor fever for 48 hours',
-      }),
-    })
-    assert.equal(saveRecordRes.status, 201)
-    assert.equal((await saveRecordRes.json()).appointment.status, 'COMPLETED')
+      // 2. Patient registers, adds Family Dependant, fetches slots, books OP, initiates & verifies UPI payment
+      const patRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'ravi.patient@example.test',
+          password: 'PatientPassword123!',
+          firstName: 'Ravi',
+          lastName: 'Kumar',
+          phone: '+919876500002',
+          whatsappConsent: true,
+        }),
+      })
+      assert.equal(patRegRes.status, 201)
+      const patCookie = patRegRes.headers.get('set-cookie').split(';')[0]
 
-    // 4. Verify Patient receives synced medicalHistory & paymentStatus, and Doctor CSV export includes emergency/dependant/Rx
-    const patApptsRes = await fetch(`${baseUrl}/api/appointments`, { headers: { Cookie: patCookie } })
-    assert.equal(patApptsRes.status, 200)
-    const patAppts = (await patApptsRes.json()).appointments
-    const completedForPatient = patAppts.find((a) => a.id === todayApptId)
-    assert.equal(completedForPatient.medicalHistory.diagnosis, 'Viral pyrexia')
-    assert.equal(completedForPatient.medicalHistory.prescriptions, 'Paracetamol syrup 5ml TID')
-    assert.equal(patAppts.find((a) => a.id === bookedId).paymentStatus, 'CAPTURED')
+      const depRes = await fetch(`${baseUrl}/api/dependants`, {
+        method: 'POST',
+        headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fullName: 'Aarav Kumar', relationship: 'Son', gender: 'Male', age: 7 }),
+      })
+      assert.equal(depRes.status, 201)
+      const depId = (await depRes.json()).dependant.id
 
-    const exportRes = await fetch(`${baseUrl}/api/doctor/export`, { headers: { Cookie: docCookie } })
-    assert.equal(exportRes.status, 200)
-    const csvText = await exportRes.text()
-    assert.match(csvText, /Aarav Kumar/)
-    assert.match(csvText, /Viral pyrexia/)
-    assert.match(csvText, /Temp 102\.5F/)
-  } finally {
-    await new Promise((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()))
-    })
-  }
-})
+      // Find next open weekday (Mon-Sat) starting tomorrow
+      let targetDate = ''
+      let targetSlots = []
+      for (let offset = 1; offset <= 7; offset += 1) {
+        const candidate = getClinicDateKey(new Date(Date.now() + offset * 86_400_000), 'UTC')
+        const slotsRes = await fetch(`${baseUrl}/api/slots?specialtyId=${specialtyId}&date=${candidate}`, {
+          headers: { Cookie: patCookie },
+        })
+        const slotsData = await slotsRes.json()
+        const docSlotEntry = slotsData.doctors.find((d) => d.doctorId === docId)
+        if (docSlotEntry?.availableSlots?.length >= 2) {
+          targetDate = candidate
+          targetSlots = docSlotEntry.availableSlots
+          break
+        }
+      }
+      assert.ok(targetDate && targetSlots.length >= 2, 'Expected open weekday slots for newly onboarded doctor')
+
+      const bookRes = await fetch(`${baseUrl}/api/appointments`, {
+        method: 'POST',
+        headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          specialtyId,
+          doctorId: docId,
+          appointmentDate: targetDate,
+          startTime: targetSlots[0].startTime,
+          dependantId: depId,
+        }),
+      })
+      assert.equal(bookRes.status, 201)
+      const bookPayload = await bookRes.json()
+      const bookedId = bookPayload.appointment.id
+      assert.match(bookPayload.payment?.paymentLinkUrl || '', /\/pay\//)
+      assert.equal(bookPayload.payment?.upiIntentUrl || '', '')
+      assert.equal(bookPayload.payment?.amountPaise, 200)
+
+      // Calling initiate idempotently reuses the auto-initiated UPI payment without duplicating it
+      const payInitRes = await fetch(`${baseUrl}/api/payments/initiate`, {
+        method: 'POST',
+        headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId: bookedId }),
+      })
+      assert.equal(payInitRes.status, 200)
+      const payInitJson = await payInitRes.json()
+      assert.equal(payInitJson.reused, true)
+      const payOrder = payInitJson.payment
+      assert.equal(payOrder.upiIntentUrl, '')
+      assert.match(payOrder.paymentLinkUrl, /\/pay\//)
+
+      const webhookBody = JSON.stringify({
+        event: 'payment_link.paid',
+        payload: {
+          payment_link: { entity: { id: payOrder.providerOrderId, reference_id: bookedId } },
+          payment: { entity: { id: 'pay_e2e_1001', order_id: payOrder.providerOrderId } },
+        },
+      })
+      const webhookRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.RAZORPAY_WEBHOOK_SECRET
+            ? { 'X-Razorpay-Signature': createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(webhookBody).digest('hex') }
+            : {}),
+        },
+        body: webhookBody,
+      })
+      assert.equal(webhookRes.status, 200)
+
+      // Reschedule to 2nd open slot
+      const rescheduleRes = await fetch(`${baseUrl}/api/appointments/${bookedId}/reschedule`, {
+        method: 'POST',
+        headers: { Cookie: patCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          specialtyId,
+          doctorId: docId,
+          appointmentDate: targetDate,
+          startTime: targetSlots[1].startTime,
+        }),
+      })
+      assert.equal(rescheduleRes.status, 200)
+
+      // 3. Doctor logs in, checks profile, toggles availability, sees patient upcoming OP + completes consultation
+      const docLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'dr.priya@example.test', password: 'DoctorPassword123!' }),
+      })
+      assert.equal(docLoginRes.status, 200)
+      const docCookie = docLoginRes.headers.get('set-cookie').split(';')[0]
+
+      const docMeRes = await fetch(`${baseUrl}/api/doctors/me`, { headers: { Cookie: docCookie } })
+      assert.equal(docMeRes.status, 200)
+      assert.equal((await docMeRes.json()).doctor.schedules.length, 6)
+
+      // Seed a today appointment so Doctor can test Call Next Patient + Consultation Save + CSV Export
+      const todayKey = getClinicDateKey(new Date(), 'UTC')
+      prisma.appointments.push({
+        id: randomUUID(),
+        patientId: prisma.users.find((u) => u.email === 'ravi.patient@example.test').id,
+        doctorId: docId,
+        specialtyId,
+        appointmentDate: new Date(`${todayKey}T00:00:00.000Z`),
+        startTime: new Date(),
+        endTime: new Date(Date.now() + 15 * 60_000),
+        status: 'CONFIRMED',
+        isEmergency: true,
+        tokenNumber: 1,
+        dependantId: depId,
+        patientGender: 'Male',
+        patientAge: 7,
+        patientMobile: '+919876500002',
+        healthIssue: 'High fever',
+        vitals: 'Temp 102.5F',
+        estimatedStartTime: null,
+        delayNotifiedAt: null,
+        reminderSentAt: null,
+        consultationFeePaise: 0,
+        paymentStatus: 'CAPTURED',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+
+      const docQueueRes = await fetch(`${baseUrl}/api/queue/today`, { headers: { Cookie: docCookie } })
+      assert.equal(docQueueRes.status, 200)
+      const docQueueData = await docQueueRes.json()
+      assert.equal(docQueueData.queue.length, 1)
+      assert.equal(docQueueData.upcomingQueue.length, 1)
+      assert.equal(docQueueData.queue[0].isEmergency, true)
+      assert.equal(docQueueData.queue[0].dependant.fullName, 'Aarav Kumar')
+      const todayApptId = docQueueData.queue[0].id
+
+      const callNextRes = await fetch(`${baseUrl}/api/doctor/call-next`, {
+        method: 'POST',
+        headers: { Cookie: docCookie },
+      })
+      assert.equal(callNextRes.status, 200)
+      assert.equal((await callNextRes.json()).appointment.status, 'IN_QUEUE')
+
+      const startConsultRes = await fetch(`${baseUrl}/api/appointments/${todayApptId}/status`, {
+        method: 'PATCH',
+        headers: { Cookie: docCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'IN_CONSULTATION' }),
+      })
+      assert.equal(startConsultRes.status, 200)
+
+      const saveRecordRes = await fetch(`${baseUrl}/api/doctor/records`, {
+        method: 'POST',
+        headers: { Cookie: docCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appointmentId: todayApptId,
+          symptoms: 'High fever and body ache',
+          diagnosis: 'Viral pyrexia',
+          prescriptions: 'Paracetamol syrup 5ml TID',
+          notes: 'Monitor fever for 48 hours',
+        }),
+      })
+      assert.equal(saveRecordRes.status, 201)
+      assert.equal((await saveRecordRes.json()).appointment.status, 'COMPLETED')
+
+      // 4. Verify Patient receives synced medicalHistory & paymentStatus, and Doctor CSV export includes emergency/dependant/Rx
+      const patApptsRes = await fetch(`${baseUrl}/api/appointments`, { headers: { Cookie: patCookie } })
+      assert.equal(patApptsRes.status, 200)
+      const patAppts = (await patApptsRes.json()).appointments
+      const completedForPatient = patAppts.find((a) => a.id === todayApptId)
+      assert.equal(completedForPatient.medicalHistory.diagnosis, 'Viral pyrexia')
+      assert.equal(completedForPatient.medicalHistory.prescriptions, 'Paracetamol syrup 5ml TID')
+      assert.equal(patAppts.find((a) => a.id === bookedId).paymentStatus, 'CAPTURED')
+
+      const exportRes = await fetch(`${baseUrl}/api/doctor/export`, { headers: { Cookie: docCookie } })
+      assert.equal(exportRes.status, 200)
+      const csvText = await exportRes.text()
+      assert.match(csvText, /Aarav Kumar/)
+      assert.match(csvText, /Viral pyrexia/)
+      assert.match(csvText, /Temp 102\.5F/)
+    } finally {
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()))
+      })
+    }
+  })
 }

@@ -45,8 +45,9 @@ const deskBookingSchema = z.object({
   appointmentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   startTime: z.string().datetime({ offset: true }).optional(),
   source: z.enum(['WALKIN', 'PHONE']).default('WALKIN'),
+  walkInMode: z.enum(['RESERVED_SLOT', 'WALKIN_QUEUE']).optional(),
   paymentMethod: z.enum(['CASH', 'PAY_AT_CLINIC', 'WAIVED', 'RAZORPAY']).default('CASH'),
-  isEmergency: z.boolean().default(false),
+  isEmergency: z.boolean().optional(),
   healthIssue: z.string().trim().max(1000).optional(),
   paymentReference: z.string().trim().max(80).optional(),
   waiverReason: z.string().trim().max(280).optional(),
@@ -123,6 +124,9 @@ async function ensureMinimalPatientIdentity(
   if (patientUserId) {
     const user = await prisma.user.findUnique({ where: { id: patientUserId }, select: { id: true, clinicId: true } })
     if (!user) return { error: 'Patient account not found.' as const }
+    if (user.clinicId && user.clinicId !== clinicId) {
+      return { error: 'Patient account does not belong to this clinic.' as const }
+    }
     return { userId: user.id, patientProfileId: null, profile: null }
   }
 
@@ -199,6 +203,7 @@ export function createReceptionRouter(prisma: PrismaClient) {
         : Promise.resolve([]),
       prisma.user.findMany({
         where: {
+          clinicId,
           role: UserRole.PATIENT,
           OR: [
             { firstName: { contains: q, mode: 'insensitive' } },
@@ -282,6 +287,14 @@ export function createReceptionRouter(prisma: PrismaClient) {
       return
     }
 
+    if (parsed.data.isEmergency) {
+      response.status(400).json({
+        error: 'Paid/priority emergency intake is disabled. Direct patients immediately to call 108 / 112 or report to the Carepoint Emergency / Triage Desk — emergency care never requires online payment or a paid queue token.',
+        emergencyCare: { helpline: '108 / 112', paymentRequired: false, automatedTriage: false },
+      })
+      return
+    }
+
     const clinicId = authUser.clinicId || DEFAULT_CLINIC_ID
     const policy = await resolveClinicPolicy(prisma, clinicId)
     const timeZone = policy.timeZone
@@ -302,6 +315,9 @@ export function createReceptionRouter(prisma: PrismaClient) {
     const requestedStart = parsed.data.startTime ? new Date(parsed.data.startTime) : new Date()
     const isConfirmedAtDesk = parsed.data.paymentMethod !== 'RAZORPAY'
     const source = parsed.data.source === 'PHONE' ? BookingSource.PHONE : BookingSource.WALKIN
+    const explicitSlotRequested = parsed.data.walkInMode === 'WALKIN_QUEUE'
+      ? false
+      : (source === BookingSource.PHONE ? true : Boolean(parsed.data.startTime))
 
     const booking = await createConfirmedAppointment(prisma, {
       clinicId,
@@ -314,8 +330,9 @@ export function createReceptionRouter(prisma: PrismaClient) {
       timeZone,
       status: isConfirmedAtDesk ? AppointmentStatus.CONFIRMED : AppointmentStatus.PENDING,
       source,
+      explicitSlotRequested,
       idempotencyKey: parsed.data.idempotencyKey ?? null,
-      isEmergency: parsed.data.isEmergency,
+      isEmergency: false,
       patientGender: parsed.data.gender ?? null,
       patientAge: parsed.data.age ?? null,
       patientMobile: parsed.data.contactPhone ?? null,
@@ -337,6 +354,7 @@ export function createReceptionRouter(prisma: PrismaClient) {
         providerReference: parsed.data.paymentReference,
         recordedByUserId: authUser.id,
         reason: parsed.data.waiverReason,
+        callerClinicId: clinicId,
       })
     }
 
@@ -378,6 +396,7 @@ export function createReceptionRouter(prisma: PrismaClient) {
       providerReference: parsedBody.data.providerReference,
       recordedByUserId: authUser.id,
       reason: parsedBody.data.reason,
+      callerClinicId: authUser.clinicId || DEFAULT_CLINIC_ID,
     })
     if ('error' in result) {
       response.status(result.statusCode ?? 400).json({ error: result.error })
@@ -400,6 +419,12 @@ export function createReceptionRouter(prisma: PrismaClient) {
     const existing = await prisma.payment.findUnique({ where: { id: parsedId.data } })
     if (!existing) {
       response.status(404).json({ error: 'Payment record not found.' })
+      return
+    }
+    const callerClinicId = authUser.clinicId || DEFAULT_CLINIC_ID
+    const payClinicId = (existing as { clinicId?: string }).clinicId
+    if (payClinicId && payClinicId !== callerClinicId) {
+      response.status(403).json({ error: 'Payment record does not belong to your clinic.' })
       return
     }
 
@@ -445,6 +470,8 @@ export function createReceptionRouter(prisma: PrismaClient) {
 
   // Idempotent reprint-safe receipt & token summary for reception desk
   router.get('/receipt/:appointmentId', async (request: Request, response: Response) => {
+    const authUser = requireAuthUser(request)
+    const clinicId = authUser.clinicId || DEFAULT_CLINIC_ID
     const parsedId = z.string().uuid().safeParse(request.params.appointmentId)
     if (!parsedId.success) {
       response.status(400).json({ error: 'Invalid appointment id.' })
@@ -455,6 +482,7 @@ export function createReceptionRouter(prisma: PrismaClient) {
       where: { id: parsedId.data },
       select: {
         id: true,
+        clinicId: true,
         tokenNumber: true,
         appointmentDate: true,
         startTime: true,
@@ -476,6 +504,11 @@ export function createReceptionRouter(prisma: PrismaClient) {
     })
     if (!appt) {
       response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+    const apptClinicId = (appt as { clinicId?: string }).clinicId
+    if (apptClinicId && apptClinicId !== clinicId) {
+      response.status(403).json({ error: 'Appointment belongs to a different clinic.' })
       return
     }
     const payment = appt.payments?.[0] ?? null
@@ -515,6 +548,7 @@ export function createReceptionRouter(prisma: PrismaClient) {
 
     const rows = await prisma.appointment.findMany({
       where: {
+        clinicId,
         appointmentDate: dateVal,
         status: { in: [AppointmentStatus.CONFIRMED, AppointmentStatus.IN_QUEUE, AppointmentStatus.IN_CONSULTATION, AppointmentStatus.SKIPPED] },
       },
@@ -622,6 +656,7 @@ export function createReceptionRouter(prisma: PrismaClient) {
             timeZone: policy.timeZone,
             status: AppointmentStatus.CONFIRMED,
             source: BookingSource.WALKIN,
+            explicitSlotRequested: Boolean(item.recordedAt),
             idempotencyKey: `outage_${item.localTempRef}`,
             patientGender: item.gender ?? null,
             patientAge: item.age ?? null,
@@ -679,8 +714,12 @@ export function createReceptionRouter(prisma: PrismaClient) {
         })
       } else if (item.actionType === 'CHECK_IN' && item.appointmentId) {
         const existingAppt = await prisma.appointment.findUnique({ where: { id: item.appointmentId } })
-        if (!existingAppt || existingAppt.status === AppointmentStatus.CANCELLED || existingAppt.status === AppointmentStatus.COMPLETED) {
-          const detail = existingAppt ? `Newer server state is ${existingAppt.status}` : 'Appointment not found'
+        if (!existingAppt || existingAppt.status === AppointmentStatus.CANCELLED || existingAppt.status === AppointmentStatus.COMPLETED || ((existingAppt as { clinicId?: string }).clinicId && (existingAppt as { clinicId?: string }).clinicId !== clinicId)) {
+          const detail = !existingAppt
+            ? 'Appointment not found'
+            : ((existingAppt as { clinicId?: string }).clinicId && (existingAppt as { clinicId?: string }).clinicId !== clinicId)
+              ? 'Cross-clinic appointment rejected'
+              : `Newer server state is ${existingAppt.status}`
           await prisma.offlineOutageBatch?.create?.({
             data: {
               clinicId,
@@ -722,6 +761,11 @@ export function createReceptionRouter(prisma: PrismaClient) {
         })
       } else if (item.actionType === 'CASH_PAYMENT' && item.appointmentId) {
         const existingAppt = await prisma.appointment.findUnique({ where: { id: item.appointmentId } })
+        const cashApptClinic = (existingAppt as { clinicId?: string } | null)?.clinicId
+        if (cashApptClinic && cashApptClinic !== clinicId) {
+          results.push({ localTempRef: item.localTempRef, status: 'CONFLICT', appointmentId: item.appointmentId, detail: 'Cross-clinic appointment rejected.' })
+          continue
+        }
         if (existingAppt?.paymentStatus === PaymentStatus.CAPTURED || existingAppt?.paymentStatus === PaymentStatus.CASH_COLLECTED) {
           results.push({
             localTempRef: item.localTempRef,

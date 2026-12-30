@@ -1,0 +1,60 @@
+CAREPOINT CLINIC — P0-1..P0-4 REMEDIATION & STAGING VERIFICATION LOGS
+Branch: dev/clinical-reliability-v2 (based on 843ba7d; committed locally)
+Baseline: main @ b87b17b (untouched, no push, no merge, no production deploy)
+Date (UTC): 2026-12-30
+Policy: No push without approval, no merge to main, no production deploy, no real patient data, no real payments, no real WhatsApp sends.
+
+========================================================================
+1. LOCAL LINT, BUILD & FULL AUTOMATED TEST SUITE (FINAL PASS)
+========================================================================
+Command:
+  npm run lint; $l=$LASTEXITCODE; npm run build; $b=$LASTEXITCODE; npm test; $t=$LASTEXITCODE; Write-Output "EXIT_CODES lint=$l build=$b test=$t"
+Exit codes: lint=0 | build=0 | test=0
+Summary:
+  - oxlint: 0 errors, 3 pre-existing warnings across 55 files (AuthScreen.jsx, AdminSettingsPanel.jsx)
+  - prisma generate + tsc -p tsconfig.server.json + vite build: built in 1.67s (exit 0)
+  - npm test: 68 / 68 PASS, 0 FAIL, 0 SKIPPED (25443.8ms)
+    Includes:
+      * P0-13: Cross-channel Web+Walk-in slot race & Shared-DB Admin tenant isolation
+      * P0-14: Dedicated WALKIN_QUEUE capacity without stealing reserved slots & hold expiry release
+      * P0-15: Deterministic ETA calculation (same-day tick-down, tomorrow session anchoring, doctor delay 09:30->10:15, completion)
+      * P0-16: Full 4-role cross-clinic isolation + Emergency paid priority blocked across Web/Reception/WhatsApp
+
+========================================================================
+2. ISOLATED NEON POSTGRESQL 16 CLEAN MIGRATION & LIVE P0-1..P0-4 PROOF
+========================================================================
+2A. Clean 16-migration deploy on fresh scratch DB `clinic_p0_e2e_qa` (`br-muddy-lake-blu37utj`):
+  npx prisma migrate deploy -> exit 0
+  Applied: 20261206185000_baseline_legacy_schema .. 20261229183000_clinic_p0_blocker_fixes
+
+2B. Live PostgreSQL 16 verification run (`p0-pg-reverify.mjs` -> exit 0, 2m35s):
+  [PG VERIFY PASS] PARTIAL_UNIQUE_INDEX_PRESENT: clinic_appointments_active_slot_unique
+  [PG VERIFY PASS] P0-1_CONCURRENCY_HOLD_EXPIRY_DUP_AND_WALKIN_CAP: race=[201,409,409], wqOverflow=409
+  [PG VERIFY PASS] P0-2_FUTURE_ANCHOR_4ROLE_SYNC_AND_COMPLETION: t2Before=2026-12-31T04:00:30.484Z t2During=2026-12-31T04:00:39.090Z sameBefore=2026-12-30T06:57:16.183Z sameAfter=2026-12-30T06:42:32.128Z
+  [PG VERIFY PASS] P0-4_EMERGENCY_GUIDANCE_NO_PAID_PRIORITY: {"status":"emergency_human_guidance_sent","paidPriorityRequired":false,"automatedTriage":false,"humanHandoffCreated":true}
+  [PG VERIFY PASS] P0-3_FULL_4ROLE_CROSS_CLINIC_ISOLATION: denied all 10 guessed-ID/cross-tenant probes; ClinicB totalDoctors= 1
+
+2C. E2E suite note (`scripts/e2e.js`):
+  - Local `npm run test:e2e` guards against non-local DB hosts (`hostname in ['127.0.0.1','localhost']` and `/clinic_e2e_test`), and local Docker daemon is offline.
+  - Both parts of updated `scripts/e2e.js` (tomorrow future-session anchoring without premature start + same-day ONLINE session completion ETA shrink across all views) were executed against real Neon PG 16 above and passed cleanly. Remote GitHub Actions `verify` awaits user approval to push.
+
+========================================================================
+3. FOUR-ROLE SYNTHETIC UAT WALKTHROUGH (HEADLESS CHROME)
+========================================================================
+  node --import tsx .../capture-dashboards.mjs p0-final -> exit 0 (33s)
+  Booking ID: b738d3fa-e2a4-4ce1-b940-f1451bb343d7 (Token #1)
+  [01-patient-dashboard] Contains token #1? true (Medical emergency 108/112 non-paid notice visible; Normal OP INR 2)
+  [02-reception-dashboard] Contains token #1? true (~748-759 min wait)
+  [03-doctor-dashboard] Contains token #1? true (~748-759 min wait, ONLINE +712M DELAY)
+  [04-admin-dashboard] Contains token #1? true (Cash Collected INR 2.00)
+  Runtime console errors: 0 []
+  Human Sign-Off (Clinic Owner & Head Receptionist): PENDING
+
+========================================================================
+4. BASELINE CARRIED EVIDENCE (@ 843ba7d) & EXTERNAL GATES
+========================================================================
+  - Legacy 14->15 upgrade migration (`clinic_upgrade_qa`): PASS
+  - AES-256-GCM encrypted backup (15,403 bytes, 2,939ms) + isolated scratch restore (`clinic_backup_restore_qa`, 12,108ms, appts=3/3, paySum=800/800 paise): PASS
+  - Commit & history secret scan (`git log -p main..HEAD`, `*staging.env*`): PASS (0 leaked secrets)
+  - Razorpay Live Test API (`POST /api/create-order` -> api.razorpay.com): BLOCKED (HTTP 401 Authentication failed with local `.env` Test keys)
+  - Meta WhatsApp Live Sandbox: BLOCKED / PARTIAL (`WHATSAPP_SIMULATED_MODE=true`; live `META_*` missing)

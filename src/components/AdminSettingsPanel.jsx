@@ -54,6 +54,7 @@ function AdminSettingsPanel({
             gracePeriodMinutes: configRes.policy.gracePeriodMinutes ?? 10,
             maxRequeueCount: configRes.policy.maxRequeueCount ?? 2,
             reservationHoldMinutes: configRes.policy.reservationHoldMinutes ?? 10,
+            walkInDailyCapacity: configRes.policy.walkInDailyCapacity ?? 20,
             defaultConsultationFeeInr: ((configRes.policy.consultationFeePaise ?? 200) / 100).toFixed(2),
           })
         }
@@ -79,6 +80,7 @@ function AdminSettingsPanel({
           gracePeriodMinutes: Number(policyForm.gracePeriodMinutes),
           maxRequeueCount: Number(policyForm.maxRequeueCount),
           reservationHoldMinutes: Number(policyForm.reservationHoldMinutes),
+          walkInDailyCapacity: Number(policyForm.walkInDailyCapacity),
           consultationFeePaise: Math.round(Number(policyForm.defaultConsultationFeeInr) * 100),
         }),
       })
@@ -536,6 +538,10 @@ function AdminSettingsPanel({
               <label>
                 Unpaid Hold Expiry (min)
                 <input type="number" min="5" max="60" value={policyForm.reservationHoldMinutes} onChange={(e) => setPolicyForm((c) => ({ ...c, reservationHoldMinutes: e.target.value }))} />
+              </label>
+              <label>
+                Walk-In Queue Cap / Session
+                <input type="number" min="1" max="200" value={policyForm.walkInDailyCapacity} onChange={(e) => setPolicyForm((c) => ({ ...c, walkInDailyCapacity: e.target.value }))} />
               </label>
             </div>
             <button type="submit" className="portal-primary-button" disabled={policySaving}>

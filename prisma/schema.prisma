@@ -104,6 +104,7 @@ model Clinic {
   emergencyFeePaise           Int      @default(500) @map("emergency_fee_paise")
   requirePaymentBeforeConfirm Boolean  @default(true) @map("require_payment_before_confirm")
   allowWalkInAtClinicPay      Boolean  @default(true) @map("allow_walk_in_at_clinic_pay")
+  walkInDailyCapacity         Int      @default(20) @map("walk_in_daily_capacity") @db.SmallInt
   isActive                    Boolean  @default(true) @map("is_active")
   createdAt                   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt                   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -320,6 +321,7 @@ model Appointment {
   source                BookingSource     @default(WEB)
   idempotencyKey        String?           @unique @map("idempotency_key") @db.VarChar(128)
   isEmergency           Boolean           @default(false) @map("is_emergency")
+  isUnreservedWalkIn    Boolean           @default(false) @map("is_unreserved_walk_in")
   tokenNumber           Int?              @map("token_number")
   queuePosition         Int?              @map("queue_position")
   requeueCount          Int               @default(0) @map("requeue_count") @db.SmallInt
@@ -469,6 +471,7 @@ model WhatsAppBookingSession {
 
 model HelpDeskTicket {
   id               String    @id @default(uuid()) @db.Uuid
+  clinicId         String    @default("00000000-0000-4000-8000-000000000099") @map("clinic_id") @db.Uuid
   userId           String?   @map("user_id") @db.Uuid
   phone            String    @db.VarChar(20)
   patientName      String?   @map("patient_name") @db.VarChar(160)
@@ -480,6 +483,7 @@ model HelpDeskTicket {
   resolvedByUserId String?   @map("resolved_by_user_id") @db.Uuid
   user             User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
 
+  @@index([clinicId, status, createdAt])
   @@index([status, createdAt])
   @@index([phone, status])
   @@map("clinic_help_desk_tickets")

@@ -38,7 +38,7 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
   const payment = details?.payment
   const feePaise = payment?.amountPaise ?? appointment?.consultationFeePaise ?? 200
   const feeRupeeLabel = `₹${Math.round(feePaise / 100)}`
-  const feeTypeLabel = appointment?.isEmergency ? 'Emergency OP' : 'Normal OP'
+  const feeTypeLabel = 'Standard OP'
   const isPaid = payment?.status === 'CAPTURED'
 
   return (
@@ -70,7 +70,6 @@ export default function PublicPayPage({ appointmentId, sig, onNavigate }) {
               <div className="appointment-summary">
                 <strong>
                   {appointment.tokenNumber ? `Token #${appointment.tokenNumber}` : `Hold Ref ${appointment.id.slice(0, 8).toUpperCase()}`} · {appointment.patientName}
-                  {appointment.isEmergency ? ' (EMERGENCY OP)' : ''}
                 </strong>
                 <span>
                   {appointment.doctor?.fullName} ({appointment.doctor?.specialization}) · {appointment.appointmentDate} at {appointment.slotLabel}

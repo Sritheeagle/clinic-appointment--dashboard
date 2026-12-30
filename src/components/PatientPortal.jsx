@@ -682,10 +682,10 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
     const settledStatuses = ['CAPTURED', 'CASH_COLLECTED', 'WAIVED']
     const isPaid = settledStatuses.includes(appointment.paymentStatus) || settledStatuses.includes(payRecord?.status)
     const payBusy = paymentBusyId === appointment.id
-    const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || (appointment.isEmergency ? 500 : 200)
+    const feePaise = payRecord?.amountPaise || appointment.consultationFeePaise || 200
     const feeAmountLabel = `INR ${(feePaise / 100).toFixed(0)}`
     const feeRupeeLabel = `₹${(feePaise / 100).toFixed(0)}`
-    const feeTypeLabel = appointment.isEmergency ? 'Emergency OP' : appointment.dependant ? 'Family OP' : 'Normal OP'
+    const feeTypeLabel = appointment.dependant ? 'Family OP' : 'Normal OP'
     const isRazorpay = payRecord?.provider === 'RAZORPAY'
     const badgeLabel = appointment.paymentStatus || payRecord?.status || (isPaid ? 'CAPTURED' : 'PENDING')
     return (
@@ -1045,6 +1045,10 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           View appointment history
         </button>
       </header>
+
+      <div className="portal-notice" role="note" aria-label="Emergency care contact">
+        <strong>Medical emergency?</strong> Call <strong>108 / 112</strong> immediately or come directly to the Carepoint Emergency / Triage Desk — urgent care never requires booking, online payment, or an OP queue token.
+      </div>
 
       {receiptData && (
         <section className="portal-card" aria-label="OP Consultation Receipt" style={{ borderColor: '#166534' }}>

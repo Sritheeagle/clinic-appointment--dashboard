@@ -465,9 +465,12 @@ async function main() {
     const updatedSecondEstimate = Date.parse(
       updatedWaits.data.appointments.find(({ tokenNumber }) => tokenNumber === 2).estimatedStartTime,
     )
+    // Future-session invariant: moving tomorrow's token #1 to IN_CONSULTATION must preserve tomorrow's
+    // session start anchoring (it must NOT falsely jump tomorrow's #2 wait back to today).
+    const scheduledDayStartMs = Date.parse(`${dateKey}T00:00:00.000Z`)
     assert.ok(
-      updatedSecondEstimate < secondEstimatedStart,
-      'The next patient estimate must update when the previous appointment enters consultation.',
+      updatedSecondEstimate >= scheduledDayStartMs,
+      'Tomorrow session ETA must remain anchored to tomorrow and never start a future session early.',
     )
 
     const completion = await request(baseUrl, '/api/doctor/records', {
@@ -497,6 +500,106 @@ async function main() {
     assertStatus(queueAfterCompletion, 200, 'Queue refresh after completion')
     assert.equal(queueAfterCompletion.data.queue.length, 1)
     assert.equal(queueAfterCompletion.data.queue[0].tokenNumber, 2)
+
+    const afterCompletionAppts = await request(
+      baseUrl,
+      `/api/appointments?date=${dateKey}`,
+      { cookie: doctorCookie },
+    )
+    const afterCompletionSecondEstimate = Date.parse(
+      afterCompletionAppts.data.appointments.find(({ tokenNumber }) => tokenNumber === 2).estimatedStartTime,
+    )
+    const queueSecondEstimate = Date.parse(queueAfterCompletion.data.queue[0].estimatedStartTime)
+    assert.equal(
+      afterCompletionSecondEstimate,
+      queueSecondEstimate,
+      'Queue API and appointments API must return identical server-derived ETA.',
+    )
+    assert.ok(
+      afterCompletionSecondEstimate >= scheduledDayStartMs,
+      'Tomorrow scheduled #2 slot must stay anchored to its future appointment day even after #1 completes.',
+    )
+
+    // Same-day active ONLINE session ETA progression check: when #1 finishes early, #2 estimate drops strictly earlier
+    const todayDateKey = getClinicDateKey(new Date(), process.env.CLINIC_TIME_ZONE)
+    const todayOnline = await request(baseUrl, '/api/doctor/session/status', {
+      method: 'POST',
+      cookie: doctorCookie,
+      body: { status: 'ONLINE' },
+    })
+    assertStatus(todayOnline, 200, 'Doctor same-day session ONLINE')
+
+    const sameDayWalkIn1 = await request(baseUrl, '/api/reception/bookings', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        patientUserId: patient1.user.id,
+        specialtyId: createdSpecialtyId,
+        doctorId: createdDoctorProfileId,
+        appointmentDate: todayDateKey,
+        source: 'WALKIN',
+        walkInMode: 'WALKIN_QUEUE',
+        paymentMethod: 'CASH',
+      },
+    })
+    assertStatus(sameDayWalkIn1, 201, 'Same-day walk-in #1')
+    createdAppointmentIds.push(sameDayWalkIn1.data.appointment.id)
+
+    const sameDayWalkIn2 = await request(baseUrl, '/api/reception/bookings', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        patientUserId: patient2.user.id,
+        specialtyId: createdSpecialtyId,
+        doctorId: createdDoctorProfileId,
+        appointmentDate: todayDateKey,
+        source: 'WALKIN',
+        walkInMode: 'WALKIN_QUEUE',
+        paymentMethod: 'CASH',
+      },
+    })
+    assertStatus(sameDayWalkIn2, 201, 'Same-day walk-in #2')
+    createdAppointmentIds.push(sameDayWalkIn2.data.appointment.id)
+
+    for (const apptId of [sameDayWalkIn1.data.appointment.id, sameDayWalkIn2.data.appointment.id]) {
+      const checkIn = await request(baseUrl, `/api/appointments/${apptId}/status`, {
+        method: 'PATCH',
+        cookie: doctorCookie,
+        body: { status: 'IN_QUEUE' },
+      })
+      assertStatus(checkIn, 200, 'Same-day check-in')
+    }
+
+    const sameDayBeforeRes = await request(baseUrl, `/api/queue/today?date=${todayDateKey}`, { cookie: doctorCookie })
+    const sameDaySecondBefore = Date.parse(
+      sameDayBeforeRes.data.queue.find((entry) => entry.id === sameDayWalkIn2.data.appointment.id).estimatedStartTime,
+    )
+    assertStatus(
+      await request(baseUrl, `/api/appointments/${sameDayWalkIn1.data.appointment.id}/status`, {
+        method: 'PATCH',
+        cookie: doctorCookie,
+        body: { status: 'IN_CONSULTATION' },
+      }),
+      200,
+      'Same-day #1 IN_CONSULTATION',
+    )
+    assertStatus(
+      await request(baseUrl, `/api/appointments/${sameDayWalkIn1.data.appointment.id}/status`, {
+        method: 'PATCH',
+        cookie: doctorCookie,
+        body: { status: 'COMPLETED' },
+      }),
+      200,
+      'Same-day #1 COMPLETED',
+    )
+    const sameDayAfterRes = await request(baseUrl, `/api/queue/today?date=${todayDateKey}`, { cookie: doctorCookie })
+    const sameDaySecondAfter = Date.parse(
+      sameDayAfterRes.data.queue.find((entry) => entry.id === sameDayWalkIn2.data.appointment.id).estimatedStartTime,
+    )
+    assert.ok(
+      sameDaySecondAfter < sameDaySecondBefore,
+      'Same-day #2 estimatedStartTime must drop strictly earlier once active #1 consultation completes.',
+    )
 
     const returningVisit = await request(baseUrl, '/api/appointments', {
       method: 'POST',

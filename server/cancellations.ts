@@ -32,13 +32,24 @@ export async function previewDoctorSessionCancellation(
   {
     doctorId,
     sessionDate,
+    callerClinicId,
     timeZone = process.env.CLINIC_TIME_ZONE ?? 'Asia/Kolkata',
   }: {
     doctorId: string
     sessionDate: string
+    callerClinicId?: string
     timeZone?: string
   },
 ) {
+  if (callerClinicId && typeof prisma.doctorProfile?.findUnique === 'function') {
+    const doc = await prisma.doctorProfile.findUnique({
+      where: { id: doctorId },
+      select: { id: true, clinicId: true },
+    }).catch(() => null) as { id: string; clinicId?: string } | null
+    if (!doc || (doc.clinicId && doc.clinicId !== callerClinicId)) {
+      return { error: 'Doctor profile does not belong to your clinic.' as const, statusCode: 403 as const }
+    }
+  }
   const dateValue = appointmentDateValue(sessionDate)
   const affected = await prisma.appointment.findMany({
     where: {
@@ -88,6 +99,7 @@ export async function cancelDoctorSessionByAdmin(
     reason,
     actorUserId,
     actorRole,
+    callerClinicId,
     timeZone: _timeZone = process.env.CLINIC_TIME_ZONE ?? 'Asia/Kolkata',
   }: {
     doctorId: string
@@ -95,6 +107,7 @@ export async function cancelDoctorSessionByAdmin(
     reason: string
     actorUserId: string
     actorRole: UserRole
+    callerClinicId?: string
     timeZone?: string
   },
 ) {
@@ -129,6 +142,9 @@ export async function cancelDoctorSessionByAdmin(
     }
 
     const clinicId = (doctor as { clinicId?: string }).clinicId ?? DEFAULT_CLINIC_ID
+    if (callerClinicId && (doctor as { clinicId?: string }).clinicId && clinicId !== callerClinicId) {
+      return { error: 'Doctor profile does not belong to your clinic.' as const, statusCode: 403 as const }
+    }
 
     if (typeof (tx as { doctorSession?: { upsert?: unknown } }).doctorSession?.upsert === 'function') {
       await tx.doctorSession.upsert({
@@ -231,6 +247,7 @@ export async function applyDisruptionReschedule(
     newStartTimeIso,
     actorUserId,
     actorRole,
+    callerClinicId,
     timeZone = process.env.CLINIC_TIME_ZONE ?? 'Asia/Kolkata',
   }: {
     appointmentId: string
@@ -239,6 +256,7 @@ export async function applyDisruptionReschedule(
     newStartTimeIso: string
     actorUserId: string
     actorRole: UserRole
+    callerClinicId?: string
     timeZone?: string
   },
 ) {
@@ -251,6 +269,10 @@ export async function applyDisruptionReschedule(
     const oldAppt = await tx.appointment.findUnique({ where: { id: appointmentId } })
     if (!oldAppt) {
       return { error: 'Appointment not found.' as const, statusCode: 404 as const }
+    }
+    const oldClinicId = (oldAppt as { clinicId?: string }).clinicId
+    if (callerClinicId && oldClinicId && oldClinicId !== callerClinicId) {
+      return { error: 'Appointment does not belong to your clinic.' as const, statusCode: 403 as const }
     }
     if (actorRole === UserRole.PATIENT && oldAppt.patientId !== actorUserId) {
       return { error: 'You cannot reschedule another patient appointment.' as const, statusCode: 403 as const }
@@ -309,6 +331,10 @@ export async function applyDisruptionReschedule(
     })
     if (!targetDoctor || !targetDoctor.isAvailable || !targetDoctor.user.isActive || !targetDoctor.specialty.isActive) {
       return { error: 'Target doctor is unavailable.' as const, statusCode: 409 as const }
+    }
+    const targetDocClinic = (targetDoctor as { clinicId?: string }).clinicId
+    if (oldClinicId && targetDocClinic && targetDocClinic !== oldClinicId) {
+      return { error: 'Target doctor belongs to a different clinic.' as const, statusCode: 403 as const }
     }
 
     const schedule = targetDoctor.schedules[0]

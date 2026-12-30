@@ -1088,12 +1088,14 @@ export async function verifyAppointmentPaymentByStaff(
     method = 'CLINIC_DESK',
     recordedByUserId,
     reason,
+    callerClinicId,
   }: {
     appointmentId: string
     providerReference?: string
     method?: 'CLINIC_DESK' | 'CASH' | 'PAY_AT_CLINIC' | 'WAIVED'
     recordedByUserId?: string
     reason?: string
+    callerClinicId?: string
   },
 ) {
   const appointment = await prisma.appointment.findUnique({
@@ -1114,6 +1116,10 @@ export async function verifyAppointmentPaymentByStaff(
 
   if (!appointment) {
     return { error: 'Appointment not found.' as const, statusCode: 404 as const }
+  }
+  const apptClinicId = (appointment as { clinicId?: string }).clinicId
+  if (callerClinicId && apptClinicId && apptClinicId !== callerClinicId) {
+    return { error: 'Appointment does not belong to your clinic.' as const, statusCode: 403 as const }
   }
 
   if (appointment.status === AppointmentStatus.CANCELLED || appointment.status === AppointmentStatus.NO_SHOW) {
@@ -1596,6 +1602,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
 
   router.get('/appointment/:appointmentId', authenticate, async (request: Request, response: Response) => {
     const authUser = requireAuthUser(request)
+    const callerClinicId = authUser.clinicId || DEFAULT_CLINIC_ID
 
     const parsedId = z.string().uuid().safeParse(request.params.appointmentId)
     if (!parsedId.success) {
@@ -1603,9 +1610,26 @@ export function createPaymentRouter(prisma: PrismaClient) {
       return
     }
 
+    if (typeof prisma.appointment?.findUnique === 'function') {
+      const targetAppt = await prisma.appointment.findUnique({
+        where: { id: parsedId.data },
+        select: { clinicId: true, patientId: true },
+      }).catch(() => null) as { clinicId?: string; patientId?: string } | null
+      if (targetAppt) {
+        if (targetAppt.clinicId && targetAppt.clinicId !== callerClinicId) {
+          response.status(403).json({ error: 'Appointment belongs to a different clinic.' })
+          return
+        }
+        if (authUser.role === UserRole.PATIENT && targetAppt.patientId !== authUser.id) {
+          response.status(403).json({ error: 'You cannot inspect another patient payment.' })
+          return
+        }
+      }
+    }
+
     const payments = typeof prisma.payment?.findMany === 'function'
       ? await prisma.payment.findMany({
-        where: { appointmentId: parsedId.data, userId: authUser.id },
+        where: { appointmentId: parsedId.data, ...(authUser.role === UserRole.PATIENT ? { userId: authUser.id } : { clinicId: callerClinicId }) },
         orderBy: { createdAt: 'desc' },
         take: 10,
       })
@@ -1636,8 +1660,11 @@ export function createPaymentRouter(prisma: PrismaClient) {
         providerReference: z.string().trim().min(2).max(80).optional(),
       }).safeParse(request.body ?? {})
 
+      const authUser = requireAuthUser(request)
       const result = await verifyAppointmentPaymentByStaff(prisma, {
         appointmentId: parsedId.data,
+        recordedByUserId: authUser.id,
+        callerClinicId: authUser.clinicId || DEFAULT_CLINIC_ID,
         ...(parsedBody.success && parsedBody.data.providerReference
           ? { providerReference: parsedBody.data.providerReference }
           : {}),
@@ -1946,8 +1973,8 @@ export function createPaymentRouter(prisma: PrismaClient) {
 
     const existingOrder = await prisma.payment.findUnique({
       where: { providerOrderId: parsed.data.razorpay_order_id },
-    })
-    if (!existingOrder || existingOrder.userId !== authUser.id) {
+    }) as ({ id: string; userId: string; clinicId?: string } & Record<string, unknown>) | null
+    if (!existingOrder || existingOrder.userId !== authUser.id || (existingOrder.clinicId && existingOrder.clinicId !== (authUser.clinicId || DEFAULT_CLINIC_ID))) {
       response.status(404).json({ error: 'Payment order not found.' })
       return
     }
@@ -1977,8 +2004,8 @@ export function createPaymentRouter(prisma: PrismaClient) {
       return
     }
 
-    const payment = await prisma.payment.findUnique({ where: { id: parsedId.data } })
-    if (!payment || payment.userId !== authUser.id) {
+    const payment = await prisma.payment.findUnique({ where: { id: parsedId.data } }) as ({ id: string; userId: string; clinicId?: string; status: PaymentStatus; provider: string; providerOrderId: string | null } & Record<string, unknown>) | null
+    if (!payment || payment.userId !== authUser.id || (payment.clinicId && payment.clinicId !== (authUser.clinicId || DEFAULT_CLINIC_ID))) {
       response.status(404).json({ error: 'Payment record not found.' })
       return
     }
@@ -2080,6 +2107,7 @@ export function createPaymentRouter(prisma: PrismaClient) {
       where: { id: parsedId.data },
       select: {
         id: true,
+        clinicId: true,
         patientId: true,
         tokenNumber: true,
         appointmentDate: true,
@@ -2103,6 +2131,11 @@ export function createPaymentRouter(prisma: PrismaClient) {
 
     if (!appointment) {
       response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+    const apptClinicId = (appointment as { clinicId?: string }).clinicId
+    if (apptClinicId && apptClinicId !== (authUser.clinicId || DEFAULT_CLINIC_ID)) {
+      response.status(403).json({ error: 'Receipt belongs to a different clinic.' })
       return
     }
     if (authUser.role === UserRole.PATIENT && appointment.patientId !== authUser.id) {
@@ -2168,6 +2201,7 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
         where: { id: appointmentId },
         select: {
           id: true,
+          clinicId: true,
           patientId: true,
           status: true,
           isEmergency: true,
@@ -2177,6 +2211,11 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
       })
       if (!appointment) {
         response.status(404).json({ error: 'Appointment not found.' })
+        return
+      }
+      const apptClinicId = (appointment as { clinicId?: string }).clinicId
+      if (authUser && apptClinicId && apptClinicId !== (authUser.clinicId || DEFAULT_CLINIC_ID)) {
+        response.status(403).json({ error: 'Appointment belongs to a different clinic.' })
         return
       }
       if (!validPublicSig && authUser && authUser.role === UserRole.PATIENT && appointment.patientId !== authUser.id) {
@@ -2388,6 +2427,7 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
       where: { id: parsedId.data },
       select: {
         id: true,
+        clinicId: true,
         patientId: true,
         tokenNumber: true,
         appointmentDate: true,
@@ -2411,6 +2451,11 @@ export function createRazorpayCheckoutRouter(prisma: PrismaClient) {
 
     if (!appointment) {
       response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+    const apptClinicId = (appointment as { clinicId?: string }).clinicId
+    if (apptClinicId && apptClinicId !== (authUser.clinicId || DEFAULT_CLINIC_ID)) {
+      response.status(403).json({ error: 'Receipt belongs to a different clinic.' })
       return
     }
     if (authUser.role === UserRole.PATIENT && appointment.patientId !== authUser.id) {
@@ -2591,6 +2636,7 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
       where: { id: parsedId.data },
       select: {
         id: true,
+        clinicId: true,
         patientId: true,
         tokenNumber: true,
         appointmentDate: true,
@@ -2614,6 +2660,11 @@ export function createPaymentWebhookRouter(prisma: PrismaClient) {
 
     if (!appointment) {
       response.status(404).json({ error: 'Appointment not found.' })
+      return
+    }
+    const apptClinicId = (appointment as { clinicId?: string }).clinicId
+    if (apptClinicId && apptClinicId !== (authUser.clinicId || DEFAULT_CLINIC_ID)) {
+      response.status(403).json({ error: 'Receipt belongs to a different clinic.' })
       return
     }
     if (authUser.role === UserRole.PATIENT && appointment.patientId !== authUser.id) {

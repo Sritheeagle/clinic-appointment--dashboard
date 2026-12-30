@@ -71,6 +71,7 @@ export async function scanUpcomingAppointmentReminders(
     take: 50,
     select: {
       id: true,
+      clinicId: true,
       appointmentDate: true,
       startTime: true,
       tokenNumber: true,
@@ -97,6 +98,7 @@ export async function scanUpcomingAppointmentReminders(
 
     const firstName = appointment.dependant?.fullName || appointment.patient.firstName
     outboxRows.push({
+      clinicId: (appointment as { clinicId?: string }).clinicId ?? '00000000-0000-4000-8000-000000000099',
       appointmentId: appointment.id,
       type: NotificationType.APPOINTMENT_REMINDER,
       dedupeKey: `reminder:${appointment.id}`,

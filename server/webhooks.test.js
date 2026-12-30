@@ -688,12 +688,20 @@ test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency
     assert.equal(prisma.appointments[0].patientAge, 34)
     assert.equal(prisma.appointments[0].healthIssue, 'Seasonal allergy')
 
-    // 2. Emergency OP workflow
-    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+    // 2. Emergency guidance must direct to immediate human care without paid priority or automated triage
+    const emergencyTextRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(buildTextWebhook('Emergency OP')),
     })
+    assert.equal(emergencyTextRes.status, 200)
+    const emergencyTextPayload = await emergencyTextRes.json()
+    assert.equal(emergencyTextPayload.status, 'emergency_human_guidance_sent')
+    assert.equal(emergencyTextPayload.paidPriorityRequired, false)
+    assert.equal(emergencyTextPayload.automatedTriage, false)
+    assert.equal(emergencyTextPayload.humanHandoffCreated, true)
+    assert.equal(prisma.appointments.length, 1, 'Emergency prompt must never create an automatic paid booking')
+
     const emDocRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -702,19 +710,16 @@ test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency
         list_reply: { id: `emg_doc:${doctorId}`, title: 'Dr. Maya Sen' },
       })),
     })
-    assert.equal((await emDocRes.json()).status, 'collecting_emergency_vitals')
+    const emDocPayload = await emDocRes.json()
+    assert.equal(emDocPayload.status, 'emergency_human_guidance_sent')
+    assert.equal(emDocPayload.paidPriorityRequired, false)
+    assert.equal(prisma.appointments.length, 1)
 
-    const emBookRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
+    await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildTextWebhook('BP 165/95, High fever 103F')),
+      body: JSON.stringify(buildTextWebhook('Reset')),
     })
-    const emBookPayload = await emBookRes.json()
-    assert.equal(emBookPayload.status, 'booked')
-    assert.match(emBookPayload.paymentLinkUrl || '', /\/pay\//)
-    assert.match(emBookPayload.paymentLinkUrl || '', /\?sig=[a-f0-9]+/)
-    assert.equal(prisma.appointments[1].isEmergency, true)
-    assert.equal(prisma.appointments[1].vitals, 'BP 165/95, High fever 103F')
 
     // 3. Family OP flow creates a dependant and confirms booking with dependantId
     await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
@@ -796,7 +801,7 @@ test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency
     assert.equal(depBookedPayload.status, 'booked')
     assert.match(depBookedPayload.paymentLinkUrl || '', /\/pay\//)
     assert.match(depBookedPayload.paymentLinkUrl || '', /\?sig=[a-f0-9]+/)
-    assert.equal(prisma.appointments[2].dependantId, prisma.dependants[0].id)
+    assert.equal(prisma.appointments[1].dependantId, prisma.dependants[0].id)
 
     // 4. Help Desk fallback halts bot flow & logs ticket
     const helpRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
@@ -805,8 +810,9 @@ test('POST /api/webhooks/whatsapp supports Returning Patient shortcut, Emergency
       body: JSON.stringify(buildTextWebhook('Contact Staff')),
     })
     assert.equal((await helpRes.json()).status, 'help_desk_halted')
-    assert.equal(prisma.helpDeskTickets.length, 1)
-    assert.equal(prisma.helpDeskTickets[0].status, 'OPEN')
+    assert.equal(prisma.helpDeskTickets.length, 3)
+    assert.equal(prisma.helpDeskTickets[0].botStep, 'EMERGENCY_TRIAGE_HANDOFF')
+    assert.equal(prisma.helpDeskTickets[2].status, 'OPEN')
 
     const haltedRes = await fetch(`${baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',

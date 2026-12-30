@@ -86,11 +86,13 @@ export async function listAvailableSlots(
   now = new Date(),
   timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC',
   client: PrismaClient = prisma,
+  clinicId?: string,
 ) {
   const weekday = getClinicWeekday(date)
   const doctors = await client.doctorProfile.findMany({
     where: {
       specialtyId,
+      ...(clinicId ? { clinicId } : {}),
       isAvailable: true,
       user: { isActive: true },
       schedules: { some: { dayOfWeek: weekday } },
@@ -112,13 +114,14 @@ export async function listAvailableSlots(
     where: {
       doctorId: { in: doctors.map(({ id }) => id) },
       appointmentDate: dateValue,
-      status: { not: AppointmentStatus.CANCELLED },
+      status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
     },
-    select: { doctorId: true, startTime: true, endTime: true },
+    select: { doctorId: true, startTime: true, endTime: true, isUnreservedWalkIn: true },
   })
   const bookingsByDoctor = new Map<string, BookedInterval[]>()
 
   for (const appointment of bookedAppointments) {
+    if ((appointment as { isUnreservedWalkIn?: boolean }).isUnreservedWalkIn) continue
     const doctorBookings = bookingsByDoctor.get(appointment.doctorId) ?? []
     doctorBookings.push({ startTime: appointment.startTime, endTime: appointment.endTime })
     bookingsByDoctor.set(appointment.doctorId, doctorBookings)
@@ -166,10 +169,12 @@ export async function listSpecialtySlotAvailability(
   timeZone = process.env.CLINIC_TIME_ZONE ?? 'UTC',
   client: PrismaClient = prisma,
   lookaheadDays = 14,
+  clinicId?: string,
 ): Promise<SpecialtySlotAvailability> {
   const specialtyDoctors = await client.doctorProfile.findMany({
     where: {
       specialtyId,
+      ...(clinicId ? { clinicId } : {}),
       isAvailable: true,
       user: { isActive: true },
     },
@@ -207,13 +212,14 @@ export async function listSpecialtySlotAvailability(
     where: {
       doctorId: { in: specialtyDoctors.map(({ id }) => id) },
       appointmentDate: { gte: startValue, lte: endValue },
-      status: { not: AppointmentStatus.CANCELLED },
+      status: { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] },
     },
-    select: { doctorId: true, appointmentDate: true, startTime: true, endTime: true },
+    select: { doctorId: true, appointmentDate: true, startTime: true, endTime: true, isUnreservedWalkIn: true },
   })
 
   const bookingsByDoctorAndDate = new Map<string, BookedInterval[]>()
   for (const appointment of bookedAppointments) {
+    if ((appointment as { isUnreservedWalkIn?: boolean }).isUnreservedWalkIn) continue
     const appointmentDateKey = appointment.appointmentDate.toISOString().slice(0, 10)
     const key = `${appointment.doctorId}:${appointmentDateKey}`
     const list = bookingsByDoctorAndDate.get(key) ?? []

@@ -15,6 +15,7 @@ export type ClinicPolicyConfig = {
   emergencyFeePaise: number
   requirePaymentBeforeConfirm: boolean
   allowWalkInAtClinicPay: boolean
+  walkInDailyCapacity: number
 }
 
 export async function resolveClinicPolicy(
@@ -27,6 +28,7 @@ export async function resolveClinicPolicy(
   const defaultGrace = Number(environment.CLINIC_GRACE_PERIOD_MINUTES ?? 10)
   const defaultMaxRequeue = Number(environment.CLINIC_MAX_REQUEUE_COUNT ?? 2)
   const defaultHoldMin = Number(environment.CLINIC_RESERVATION_HOLD_MINUTES ?? 15)
+  const defaultWalkInCap = Number(environment.CLINIC_WALKIN_DAILY_CAPACITY ?? 20)
   const reqPayRaw = environment.CLINIC_REQUIRE_PAYMENT_BEFORE_CONFIRM?.trim().toLowerCase()
   const defaultRequirePay = reqPayRaw === 'true'
     ? true
@@ -48,6 +50,7 @@ export async function resolveClinicPolicy(
     emergencyFeePaise: Number.isInteger(defaultEmergency) && defaultEmergency > 0 ? defaultEmergency : 500,
     requirePaymentBeforeConfirm: defaultRequirePay,
     allowWalkInAtClinicPay: true,
+    walkInDailyCapacity: Number.isInteger(defaultWalkInCap) && defaultWalkInCap >= 1 ? defaultWalkInCap : 20,
   }
 
   const clinicClient = (db as { clinic?: { findUnique?: (args: unknown) => Promise<Partial<ClinicPolicyConfig> | null> } }).clinic
@@ -72,6 +75,7 @@ export async function resolveClinicPolicy(
       emergencyFeePaise: row.emergencyFeePaise ?? fallback.emergencyFeePaise,
       requirePaymentBeforeConfirm: row.requirePaymentBeforeConfirm ?? fallback.requirePaymentBeforeConfirm,
       allowWalkInAtClinicPay: row.allowWalkInAtClinicPay ?? fallback.allowWalkInAtClinicPay,
+      walkInDailyCapacity: row.walkInDailyCapacity ?? fallback.walkInDailyCapacity,
     }
   } catch {
     return fallback

@@ -8,7 +8,7 @@ import {
 import { recordAppointmentStateEvent, recordAuditLog, resolveClinicPolicy } from './audit.js'
 import { DEFAULT_CLINIC_ID } from './config.js'
 import { getMetaConfiguration, recordSimulatedWhatsAppMessage, formatWhatsAppNotificationFallbackText, type WhatsAppPayload } from './notifications/meta-whatsapp.js'
-import { formatClinicTime, formatDatabaseTime, getClinicWeekday, localTimeToUtc } from './time.js'
+import { formatClinicTime, formatDatabaseTime, getClinicDateKey, getClinicWeekday, localTimeToUtc } from './time.js'
 
 type Transaction = Prisma.TransactionClient
 
@@ -284,8 +284,7 @@ export async function computeDoctorQueueProjection(
   let activeRemainingMinutes = 0
   if (activeConsult) {
     const startedMs = activeConsult.consultationStartedAt?.getTime() ?? activeConsult.startTime.getTime()
-    const elapsedMin = Math.max(0, Math.floor((now.getTime() - startedMs) / 60_000))
-    activeRemainingMinutes = Math.max(2, avgMin - elapsedMin)
+    activeRemainingMinutes = Math.max(2, Math.ceil((startedMs + avgMin * 60_000 - now.getTime()) / 60_000))
   }
 
   const orderedWaiting = sortQueueCandidates(
@@ -314,6 +313,8 @@ export async function computeDoctorQueueProjection(
     })
   }
 
+  const clinicTodayKey = getClinicDateKey(now, timeZone)
+  const isFutureSessionDate = doctorSession.sessionDate > clinicTodayKey
   const baseClockMs = now.getTime()
   const sessionStartDelayMs = doctorSession.status === DoctorSessionStatus.NOT_STARTED && doctorSession.scheduledStartAt
     ? Math.max(0, new Date(doctorSession.scheduledStartAt).getTime() - baseClockMs)
@@ -325,12 +326,16 @@ export async function computeDoctorQueueProjection(
     const scheduledWaitMin = Math.max(0, Math.ceil((new Date(appointment.startTime).getTime() - baseClockMs) / 60_000))
 
     let waitMinutes: number
-    if (appointment.status === AppointmentStatus.IN_QUEUE) {
-      // Checked-in patient: add doctor start delay / active pause if session hasn't caught up yet
-      const baseDelay = doctorSession.status === DoctorSessionStatus.ONLINE
+    if (isFutureSessionDate && doctorSession.status !== DoctorSessionStatus.ONLINE) {
+      // Preserve accurate future-session start anchoring so tomorrow's queue never jumps to today before session start
+      const futureAnchorMin = Math.ceil(sessionStartDelayMs / 60_000) + doctorSession.delayMinutes + positionWaitMin
+      waitMinutes = Math.max(scheduledWaitMin + doctorSession.delayMinutes, futureAnchorMin)
+    } else if (appointment.status === AppointmentStatus.IN_QUEUE) {
+      // Checked-in same-day patient: live queue position drives ETA once doctor is ONLINE or consulting today
+      const doctorActivelyConsulting = doctorSession.status === DoctorSessionStatus.ONLINE || (!isFutureSessionDate && Boolean(activeConsult))
+      waitMinutes = doctorActivelyConsulting
         ? Math.max(0, positionWaitMin)
-        : Math.max(positionWaitMin, Math.ceil(sessionStartDelayMs / 60_000) + doctorSession.delayMinutes)
-      waitMinutes = baseDelay
+        : Math.max(positionWaitMin + doctorSession.delayMinutes, Math.ceil(sessionStartDelayMs / 60_000) + doctorSession.delayMinutes + positionWaitMin)
     } else {
       // Confirmed (not yet checked in): max of scheduled offset (+ delay) and queue position estimate
       waitMinutes = Math.max(scheduledWaitMin + doctorSession.delayMinutes, positionWaitMin + doctorSession.delayMinutes)
@@ -532,12 +537,14 @@ export async function skipQueueAppointment(
     actorUserId,
     actorRole,
     reason,
+    callerClinicId,
     now = new Date(),
   }: {
     appointmentId: string
     actorUserId: string
     actorRole: string
     reason?: string
+    callerClinicId?: string
     now?: Date
   },
 ) {
@@ -545,6 +552,10 @@ export async function skipQueueAppointment(
     const existing = await tx.appointment.findUnique({ where: { id: appointmentId } })
     if (!existing) {
       return { error: 'Appointment not found.' as const, statusCode: 404 as const }
+    }
+    const existingClinicId = (existing as { clinicId?: string }).clinicId
+    if (callerClinicId && existingClinicId && existingClinicId !== callerClinicId) {
+      return { error: 'Appointment does not belong to your clinic.' as const, statusCode: 403 as const }
     }
 
     await tx.$queryRaw(Prisma.sql`
@@ -603,6 +614,7 @@ export async function requeueAppointment(
     actorRole,
     reason,
     priorityOverride = false,
+    callerClinicId,
     now = new Date(),
   }: {
     appointmentId: string
@@ -610,6 +622,7 @@ export async function requeueAppointment(
     actorRole: string
     reason?: string
     priorityOverride?: boolean
+    callerClinicId?: string
     now?: Date
   },
 ) {
@@ -617,6 +630,10 @@ export async function requeueAppointment(
     const existing = await tx.appointment.findUnique({ where: { id: appointmentId } })
     if (!existing) {
       return { error: 'Appointment not found.' as const, statusCode: 404 as const }
+    }
+    const existingClinicId = (existing as { clinicId?: string }).clinicId
+    if (callerClinicId && existingClinicId && existingClinicId !== callerClinicId) {
+      return { error: 'Appointment does not belong to your clinic.' as const, statusCode: 403 as const }
     }
 
     await tx.$queryRaw(Prisma.sql`
