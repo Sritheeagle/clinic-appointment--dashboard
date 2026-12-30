@@ -108,8 +108,36 @@ Jobs:
   - deploy (163161230739): SKIPPED
 
 ========================================================================
-7. UNRESOLVED EXTERNAL BLOCKERS
+7. RAZORPAY TEST MODE PRE-FLIGHT & MIGRATION 16 CHECKSUM AUDIT (2026-12-30)
+========================================================================
+7A. Staging vs. Production Endpoint & Webhook Target Check:
+  - vercel.json rewrite /api/* -> https://carepoint-clinic-rpdg.onrender.com/api/$1
+  - Probe GET https://carepoint-clinic-rpdg.onrender.com/api/clinic/config -> HTTP 404 (main @ b87b17b production)
+  - Probe GET https://clinic.srivoratech.in/api/clinic/config -> HTTP 404 (main @ b87b17b production)
+  - Existing Razorpay Test Mode Webhook U9cDxJ3lKooTLH (https://carepoint-clinic-rpdg.onrender.com/api/webhooks/razorpay)
+    points to PRODUCTION and subscribes only [payment.failed, payment.captured, order.paid, payment_link.paid] (missing refund events).
+  - Status: STOPPED without modifying U9cDxJ3lKooTLH or Live webhooks; separate staging Test Mode webhook proposed for approval.
+
+7B. Razorpay Test Mode Key Auth Probe:
+  - Dashboard (Test Mode): rzp_test_U9awjwQStWU6B5 (Active, secrets carepoint-test-active & carepoint-render-test masked)
+  - Local .env (rzp_test_U9av4...): POST https://api.razorpay.com/v1/orders -> HTTP 401 BAD_REQUEST_ERROR: Authentication failed
+  - RAZORPAY_WEBHOOK_SECRET locally: UNSET
+  - Status: BLOCKED for live Test checkout/webhook/refund verification until valid Test secret for rzp_test_U9awjwQStWU6B5 + staging webhook URL are approved/configured.
+
+7C. Migration 16 (`20261229183000_clinic_p0_blocker_fixes`) Read-Only Checksum & Schema Audit:
+  - OLD Draft (neondb, 2026-12-29T13:03:34.685Z): 65778862e4b6ba6f25934c735e9c173255c4ad7101d8243854abe7cf7c6fe87d
+  - 708b6e8 (clinic_p0_e2e_qa, 2026-12-30T06:37:09.067Z): 4c38e025bd59e1bd53bbca4810e226abf74586ac3a2fe04434302de8a6f71de2
+  - 67cfbde (clinic_mig_clean, clinic_mig_upgrade, HEAD): 0d95f706342bb88af75b04643154ab9963f64c3c4886c8af7fb61fae27108bd3
+  - main (b87b17b): only migrations 1..14 exist (Migration 16 not on main).
+  - Read-only SQL on `neondb`: appt_count=3 (overlap_cnt=0), ticket_count=0, missing walk_in_daily_capacity,
+    is_unreserved_walk_in (SQLSTATE 42703), and clinic_help_desk_tickets.clinic_id; old index lacks is_unreserved_walk_in filter.
+  - Read-only SQL on `clinic_p0_e2e_qa`: appt_count=0, ticket_count=2 (both user_clinic_id=null); columns present, missed 67cfbde backfill/conflict block.
+  - Prisma `migrate status` reported "Database schema is up to date!" on both (does not re-verify applied checksums).
+  - Action: Zero `_prisma_migrations` edits or resets executed; forward-only Reconciliation Migration 17 prepared for review.
+
+========================================================================
+8. UNRESOLVED EXTERNAL BLOCKERS
 ========================================================================
   - Local workstation limits: docker info -> exit 1 (Docker Desktop offline); no local PG 17 installed (verified in CI #62 above).
-  - External Blocker 1 (Razorpay Test Mode): BLOCKED (local `.env` Test credentials previously failed HTTP 401; `RAZORPAY_WEBHOOK_SECRET` unset locally).
-  - External Blocker 2 (Meta WhatsApp Sandbox): BLOCKED / PARTIAL (tests run in `WHATSAPP_SIMULATED_MODE=true`; live `META_*` secrets missing).
+  - External Blocker 1 (Razorpay Test Mode): BLOCKED (Test Webhook targets production render host; local .env holds stale 401 key; matching Test secret + staging webhook approval needed).
+  - External Blocker 2 (Meta WhatsApp Sandbox): BLOCKED / PARTIAL (tests run in `WHATSAPP_SIMULATED_MODE=true`; live `META_*` secrets + recipient approval pending).

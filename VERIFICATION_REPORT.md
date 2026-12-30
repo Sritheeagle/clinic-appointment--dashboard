@@ -47,11 +47,16 @@
 
 ---
 
-## 3. Separate External Integration & Pilot Readiness Blockers
+## 3. Separate External Integration, Staging Webhook & Migration 16 Audit Findings
 
-1. **`BLOCKED` — Razorpay Test Mode Live API Verification:** Local `.env` Test Mode keys returned `HTTP 401 Authentication failed` on `https://api.razorpay.com/v1/orders` in prior staging checks, and `RAZORPAY_WEBHOOK_SECRET` is unset locally. Live Test Mode order/capture/webhook/refund verification remains **BLOCKED** until valid regenerated Test Mode credentials are configured in Render/staging env.
-2. **`BLOCKED` / `PARTIAL` — Meta WhatsApp Business Sandbox Verification:** Outbound messages currently run in `WHATSAPP_SIMULATED_MODE=true`. Live Meta sandbox delivery, template rendering, and signed webhook verification remain **BLOCKED** (marked `PARTIAL` in simulation; `SKIP` in CI E2E) until `META_*` sandbox credentials are configured and `WHATSAPP_SIMULATED_MODE=false` is tested with approved numbers.
-3. **`PENDING` — Operational Sign-Off:** Clinic owner + head receptionist walkthrough sign-off and 3-session pilot baseline remain pending before any real-clinic pilot.
+1. **`BLOCKED` — Razorpay Test Mode Live Checkout, Webhook & Refund Verification:**
+   * **Existing Test Webhook Targets Production (`STOPPED` before modifying):** [vercel.json](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/vercel.json#L55-L57) proxies `/api/*` for `clinic.srivoratech.in` to `https://carepoint-clinic-rpdg.onrender.com`, and `GET https://carepoint-clinic-rpdg.onrender.com/api/clinic/config` + `GET https://clinic.srivoratech.in/api/clinic/config` both return `404` (`main @ b87b17b`). Thus Razorpay Test Mode webhook `U9cDxJ3lKooTLH` (`https://carepoint-clinic-rpdg.onrender.com/api/webhooks/razorpay`, `Enabled`, missing refund events) currently targets **production**, not isolated staging. No webhook was modified.
+   * **API Key Mismatch (`HTTP 401`):** Razorpay Dashboard **Test Mode** active key is `rzp_test_U9awjwQStWU6B5` (2 masked secrets: `carepoint-test-active`, `carepoint-render-test`), whereas local `.env` still holds `rzp_test_U9av4...` (`HTTP 401 Authentication failed` on `POST https://api.razorpay.com/v1/orders`) and lacks `RAZORPAY_WEBHOOK_SECRET`. Existing keys were left intact; live Test checkout/webhook/refund verification awaits explicit approval to provision an isolated staging webhook URL + Test secret.
+2. **`BLOCKED` / `PARTIAL` — Meta WhatsApp Business Sandbox Verification:** Outbound messages remain in `WHATSAPP_SIMULATED_MODE=true` until separate sandbox recipient approval (`+91 91820 30946` vs `+91 98664 34947`) and `META_ACCESS_TOKEN` / `META_VERIFY_TOKEN` / `META_APP_SECRET` setup.
+3. **`ACTION REQUIRED (FOR REVIEW)` — Migration 16 (`20261229183000_clinic_p0_blocker_fixes`) Checksum Drift on Persistent Neon Staging DBs:**
+   * Three historical checksums exist (`65778862...` Dec 29 draft, `4c38e025...` `708b6e8`, `0d95f706...` `67cfbde`). `main` (`b87b17b`) only contains migrations `1..14`.
+   * Read-only inspection on `steep-art-77136749`: **`neondb`** applied `65778862...` and is **missing** `walk_in_daily_capacity`, `is_unreserved_walk_in`, and `clinic_help_desk_tickets.clinic_id` (`SQLSTATE 42703` when querying `is_unreserved_walk_in`), while **`clinic_p0_e2e_qa`** applied `4c38e025...` (`0` appts, `2` unlinked help-desk tickets); both falsely pass `prisma migrate status` as `up to date` because migration names match. Zero `_prisma_migrations` edits or resets were performed; a forward-only Reconciliation Migration 17 proposal is documented in [TEST_RESULTS.txt](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/TEST_RESULTS.txt) for review.
+4. **`PENDING` — Operational Sign-Off:** Clinic owner + head receptionist walkthrough sign-off and 3-session pilot baseline remain pending before any real-clinic pilot.
 
 ## 4. Overall Readiness Verdicts
 
