@@ -14,17 +14,17 @@ Audited files: `.env.example`, `.gitignore`, `render.yaml`, `server/config.ts`, 
 | `JWT_SECRET` | `SET` (len=64, valid >=32 bytes) | Configure unique signing key per clinic/environment in Render & GitHub Secrets. |
 | `PUBLIC_PAYMENT_SIGNING_SECRET` | `MISSING` locally (auto-derived dev fallback only) | **Required in production/staging Render env** (fails closed on startup unless explicitly configured). |
 | `MFA_ENCRYPTION_KEY` | `MISSING` locally | Required in Render/host env when TOTP MFA is enabled for clinical/admin roles. |
-| `RAZORPAY_KEY_ID` | `SET` (`rzp_test_...`) — **previously returned HTTP 401 from Test API** | **BLOCKED (Razorpay Test Mode):** Regenerate Test Mode Key ID & Key Secret in Razorpay Dashboard (Test Mode) and set in Render backend env. |
-| `RAZORPAY_KEY_SECRET` | `SET` (`len=24`) — **paired with 401 key above** | **BLOCKED (Razorpay Test Mode):** Set regenerated secret in Render backend env only (never in Vercel/Vite frontend). |
-| `RAZORPAY_WEBHOOK_SECRET` | `MISSING` | **BLOCKED (Razorpay Test Mode):** Set webhook signing secret from Razorpay Dashboard (Test Mode Webhooks) in Render env; production fails closed HTTP `503` if unset. |
-| `VITE_RAZORPAY_KEY_ID` | `SET` (`rzp_test_...`) | Public Test Key ID only; keep synchronized with regenerated `RAZORPAY_KEY_ID` in Vercel/Vite build env. |
-| `META_ACCESS_TOKEN` | `MISSING` | **BLOCKED (Meta Sandbox):** Generate Meta System User / Test token and configure in Render backend env. |
-| `META_PHONE_NUMBER_ID` | `MISSING` | **BLOCKED (Meta Sandbox):** Configure WhatsApp Business Sandbox Phone Number ID in Render backend env. |
-| `META_WABA_ID` | `MISSING` | **BLOCKED (Meta Sandbox):** Configure WABA ID in Render backend env. |
-| `META_GRAPH_API_VERSION` | `MISSING` | Configure supported Graph API version (e.g., `v22.0`) in Render backend env. |
-| `META_VERIFY_TOKEN` | `MISSING` | Configure matching random verify token in Meta App Webhook and Render backend env. |
-| `META_APP_SECRET` | `MISSING` | Configure Meta App Secret in Render backend env for `X-Hub-Signature-256` validation (fails closed `503` in production). |
-| `META_TEMPLATE_*` | `MISSING` | Set approved `BOOKING`, `QUEUE_READY`, `DELAY_ALERT`, `REMINDER` template names alongside `WHATSAPP_SIMULATED_MODE=false`. |
+| `RAZORPAY_KEY_ID` | `SET` (`rzp_test_...`) — **returned HTTP `401` (`Authentication failed`) from Test API** | **BLOCKED (Razorpay Login Required):** Dashboard redirected to login screen; once signed in under **Test Mode**, retrieve/regenerate Test Mode Key ID & Key Secret and configure on Render backend env. |
+| `RAZORPAY_KEY_SECRET` | `SET` (`len=24`) — **paired with `401` key above** | **BLOCKED (Razorpay Login Required):** Update Render backend env + local `.env` with valid Test Mode secret only (never in Vercel/Vite frontend). |
+| `RAZORPAY_WEBHOOK_SECRET` | `MISSING` | **BLOCKED (Razorpay Login Required):** Verify/configure Test Mode Webhook secret in Razorpay Dashboard (`Test Mode -> Webhooks`) and Render env; production fails closed HTTP `503` if unset. |
+| `VITE_RAZORPAY_KEY_ID` | `SET` (`rzp_test_...`) | Public Test Key ID only; keep synchronized with active `RAZORPAY_KEY_ID` in Vercel/Vite build env. |
+| `META_ACCESS_TOKEN` | `MISSING` (`Not generated yet` in Meta API Setup) | **BLOCKED (Token Generation Required):** Click `Generate token` in Meta App `1471349838388991` -> `WhatsApp -> API Setup` (Facebook OAuth consent) or configure Sandbox System User token in Render/local `.env`. |
+| `META_PHONE_NUMBER_ID` | Discovered in Meta Sandbox: `1515757541601430` (`+1-555-190-2930`) | Configure `META_PHONE_NUMBER_ID=1515757541601430` in Render/staging `.env`. Approved sandbox test recipients: `+91 91820 30946`, `+91 98664 34947`. |
+| `META_WABA_ID` | Discovered in Meta Sandbox: `1855006215651968` | Configure `META_WABA_ID=1855006215651968` in Render/staging `.env`. |
+| `META_GRAPH_API_VERSION` | Discovered in Meta Sandbox: `v25.0` | Configure `META_GRAPH_API_VERSION=v25.0` in Render/staging `.env`. |
+| `META_VERIFY_TOKEN` | Configured (masked) in Meta Webhook (`wa-configurations-v2`); `MISSING` locally | Ensure `META_VERIFY_TOKEN` in Render/staging `.env` matches the webhook verify token set on `https://carepoint-clinic-rpdg.onrender.com/api/webhooks/whatsapp`. |
+| `META_APP_SECRET` | Present (masked) in Meta App Basic Settings; `MISSING` locally | Requires Facebook password re-auth to unmask (`Show`) in Meta `App Settings -> Basic`, then configure in Render/staging `.env` for `X-Hub-Signature-256` validation. |
+| `META_TEMPLATE_*` | Approved active templates found (`Active - Quality pending`): `carepoint_booking_confirmed`, `carepoint_queue_ready`, `carepoint_delay_alert` (plus `hello_world`) | Map `META_TEMPLATE_BOOKING=carepoint_booking_confirmed`, `META_TEMPLATE_QUEUE_READY=carepoint_queue_ready`, `META_TEMPLATE_DELAY_ALERT=carepoint_delay_alert` (and template for `META_TEMPLATE_REMINDER`) in Render/staging `.env`. |
 | `WHATSAPP_SIMULATED_MODE` | `true` in unit/staging tests | Switch to `false` only after all 10 `META_*` settings are configured for live sandbox tests. |
 | `UPSTASH_REDIS_REST_*` | `MISSING` | Configure in Render env for distributed multi-instance rate limiting. |
 
