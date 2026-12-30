@@ -3799,3 +3799,127 @@ button {
     box-shadow: none !important;
   }
 }
+
+/* Booking Stepper, Quick Dates, Slot Period Grouping & SOAP Tags */
+.booking-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+
+.booking-stepper li {
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #64748b;
+}
+
+.booking-stepper li.step-done {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.booking-stepper li.step-active {
+  border-color: #166534;
+  background: #166534;
+  color: #ffffff;
+}
+
+.quick-date-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.quick-date-chip {
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid #dce8df;
+  background: #ffffff;
+  color: #384b40;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quick-date-chip.active {
+  border-color: #166534;
+  background: #edf7f0;
+  color: #166534;
+}
+
+.doctor-slot-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.doctor-slot-count {
+  padding: 3px 9px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #edf7f0;
+  color: #166534;
+  border: 1px solid #dce8df;
+  white-space: nowrap;
+}
+
+.slot-period-groups {
+  display: grid;
+  gap: 10px;
+}
+
+.slot-period-group {
+  display: grid;
+  gap: 6px;
+}
+
+.slot-period-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.consult-patient-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.consult-patient-strip span {
+  padding: 3px 9px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #f8fafc;
+  color: #0f172a;
+  border: 1px solid #e2e8f0;
+}
+
+.soap-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.soap-badge {
+  padding: 2px 7px;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #f0fdf4;
+  color: #166534;
+  border: 1px solid #bbf7d0;
+}

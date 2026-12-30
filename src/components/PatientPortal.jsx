@@ -12,6 +12,37 @@ function localDateKey(date) {
   return `${year}-${month}-${day}`
 }
 
+function shiftLocalDateKey(baseKey, offsetDays) {
+  const d = new Date(`${baseKey}T12:00:00.000Z`)
+  d.setUTCDate(d.getUTCDate() + offsetDays)
+  return d.toISOString().slice(0, 10)
+}
+
+function getClinicHour(isoValue, timeZone) {
+  const hourStr = new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    hour12: false,
+    timeZone,
+  }).format(new Date(isoValue))
+  const parsed = Number.parseInt(hourStr, 10)
+  return Number.isNaN(parsed) ? 12 : parsed % 24
+}
+
+function groupSlotsByClinicPeriod(slots, timeZone) {
+  const groups = [
+    { key: 'morning', label: 'Morning (Before 12 PM)', items: [] },
+    { key: 'afternoon', label: 'Afternoon (12 PM – 5 PM)', items: [] },
+    { key: 'evening', label: 'Evening (After 5 PM)', items: [] },
+  ]
+  for (const slot of slots) {
+    const hour = getClinicHour(slot.startTime, timeZone)
+    if (hour < 12) groups[0].items.push(slot)
+    else if (hour < 17) groups[1].items.push(slot)
+    else groups[2].items.push(slot)
+  }
+  return groups.filter((group) => group.items.length > 0)
+}
+
 function formatTime(value, timeZone) {
   return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone }).format(new Date(value))
 }
@@ -1197,6 +1228,12 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
           <div>
             <h2>{rescheduleTarget ? 'Reschedule OP visit' : 'Book OP visit'}</h2>
             <p>1. Specialty → 2. Date → 3. Choose Time &amp; Confirm</p>
+            <ol className="booking-stepper" aria-label="OP Booking Steps">
+              <li className={specialtyId ? 'step-done' : 'step-active'}>1. Department</li>
+              <li className={selectedSlot ? 'step-done' : specialtyId ? 'step-active' : ''}>2. Date &amp; Time</li>
+              <li className={!rescheduleTarget && (selectedDependantId || user.firstName) ? 'step-done' : ''}>3. Patient</li>
+              <li className={selectedSlot ? 'step-active' : ''}>4. Review &amp; OP ₹2</li>
+            </ol>
           </div>
           {rescheduleTarget && (
             <button
@@ -1252,6 +1289,22 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
               value={date}
               onChange={(event) => handleDateChange(event.target.value)}
             />
+            <div className="quick-date-strip" role="group" aria-label="Quick date selection">
+              {[
+                { label: 'Today', key: today },
+                { label: 'Tomorrow', key: shiftLocalDateKey(today, 1) },
+                { label: '+2 Days', key: shiftLocalDateKey(today, 2) },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`quick-date-chip${date === opt.key ? ' active' : ''}`}
+                  onClick={() => handleDateChange(opt.key)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </label>
           {!rescheduleTarget && (
             <label htmlFor="patient-dependant-select">
@@ -1479,33 +1532,49 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                       className={`doctor-slot-card${preferredDoctorId === doctor.doctorId ? ' doctor-slot-preferred' : ''}`}
                       key={doctor.doctorId}
                     >
-                      <div>
-                        <span className="doctor-specialty">{doctor.specialty}</span>
-                        <h3>Dr. {doctor.doctorName}</h3>
+                      <div className="doctor-slot-card-header">
+                        <div>
+                          <span className="doctor-specialty">{doctor.specialty}</span>
+                          <h3>Dr. {doctor.doctorName}</h3>
+                        </div>
+                        <span className="doctor-slot-count">
+                          {doctor.availableSlots.length ? `${doctor.availableSlots.length} open` : 'Full'}
+                        </span>
                       </div>
-                      <div className="slot-buttons">
-                        {doctor.availableSlots.length ? doctor.availableSlots.map((slot) => (
-                          <button
-                            className="slot-button touch-target"
-                            key={slot.startTime}
-                            type="button"
-                            onClick={() => {
-                              setPreferredDoctorId(doctor.doctorId)
-                              setSlotTakenMessage('')
-                              setError('')
-                              setSelectedSlot({
-                                ...slot,
-                                dateKey: date,
-                                doctorId: doctor.doctorId,
-                                doctorName: doctor.doctorName,
-                                specialtyId: doctor.specialtyId,
-                                specialtyName: doctor.specialty || selectedSpecialty?.name || '',
-                              })
-                            }}
-                          >
-                            {formatTime(slot.startTime, timeZone)}
-                          </button>
-                        )) : (
+                      {doctor.availableSlots.length ? (
+                        <div className="slot-period-groups">
+                          {groupSlotsByClinicPeriod(doctor.availableSlots, timeZone).map((group) => (
+                            <div className="slot-period-group" key={group.key}>
+                              <span className="slot-period-label">{group.label}</span>
+                              <div className="slot-buttons">
+                                {group.items.map((slot) => (
+                                  <button
+                                    className="slot-button touch-target"
+                                    key={slot.startTime}
+                                    type="button"
+                                    onClick={() => {
+                                      setPreferredDoctorId(doctor.doctorId)
+                                      setSlotTakenMessage('')
+                                      setError('')
+                                      setSelectedSlot({
+                                        ...slot,
+                                        dateKey: date,
+                                        doctorId: doctor.doctorId,
+                                        doctorName: doctor.doctorName,
+                                        specialtyId: doctor.specialtyId,
+                                        specialtyName: doctor.specialty || selectedSpecialty?.name || '',
+                                      })
+                                    }}
+                                  >
+                                    {formatTime(slot.startTime, timeZone)}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="slot-buttons">
                           <div className="doctor-no-slots">
                             <span className="portal-muted">No times on this date</span>
                             {doctorNextDate && doctorNextDate !== date && (
@@ -1518,8 +1587,8 @@ function PatientPortal({ user, view = 'dashboard', onNavigate, onUserUpdate }) {
                               </button>
                             )}
                           </div>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </article>
                   )
                 })}

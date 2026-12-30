@@ -1469,8 +1469,18 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           <p>
             {isCompletedEdit
               ? 'Updates sync immediately to the patient history and clinic admin views.'
-              : 'Record symptoms, diagnosis, medications, and treatment notes. Saving completes the OP visit.'}
+              : 'Record structured SOAP clinical notes and e-prescription. Saving completes the OP visit.'}
           </p>
+          <div className="consult-patient-strip">
+            <span>OP Token #{targetAppointment.tokenNumber ?? 'Pending'}</span>
+            {targetAppointment.patientGender && <span>{targetAppointment.patientGender}</span>}
+            {targetAppointment.patientAge !== null && targetAppointment.patientAge !== undefined && (
+              <span>Age {targetAppointment.patientAge}</span>
+            )}
+            {targetAppointment.healthIssue && (
+              <span>Reported: {targetAppointment.healthIssue}</span>
+            )}
+          </div>
         </div>
 
         <div className="rx-template-toolbar">
@@ -1533,7 +1543,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
         </div>
 
         <label htmlFor={`${idPrefix}-symptoms-${targetAppointment.id}`}>
-          Symptoms
+          <span className="soap-label-row">Symptoms <span className="soap-badge">S · Subjective</span></span>
           <textarea
             id={`${idPrefix}-symptoms-${targetAppointment.id}`}
             name="symptoms"
@@ -1544,7 +1554,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           />
         </label>
         <label htmlFor={`${idPrefix}-diagnosis-${targetAppointment.id}`}>
-          Diagnosis
+          <span className="soap-label-row">Diagnosis <span className="soap-badge">A · Assessment</span></span>
           <textarea
             id={`${idPrefix}-diagnosis-${targetAppointment.id}`}
             name="diagnosis"
@@ -1555,7 +1565,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           />
         </label>
         <label htmlFor={`${idPrefix}-prescriptions-${targetAppointment.id}`}>
-          Medications / prescriptions
+          <span className="soap-label-row">Medications / prescriptions <span className="soap-badge">P · Plan / Rx</span></span>
           <textarea
             id={`${idPrefix}-prescriptions-${targetAppointment.id}`}
             name="prescriptions"
@@ -1565,7 +1575,7 @@ function QueuePortal({ user, view = 'dashboard', onNavigate }) {
           />
         </label>
         <label htmlFor={`${idPrefix}-notes-${targetAppointment.id}`}>
-          Treatment notes
+          <span className="soap-label-row">Treatment notes <span className="soap-badge">O · Findings &amp; Follow-up</span></span>
           <textarea
             id={`${idPrefix}-notes-${targetAppointment.id}`}
             name="notes"
