@@ -148,6 +148,7 @@ export async function getDoctorSessionSnapshot(
 ): Promise<DoctorSessionSnapshot> {
   const dateKey = queueDate.toISOString().slice(0, 10)
   const weekday = getClinicWeekday(dateKey)
+  const alignedNowMs = Math.floor(now.getTime() / 60_000) * 60_000
 
   const scheduleClient = (db as {
     doctorSchedule?: { findUnique?: (args: unknown) => Promise<{ startTime: Date } | null> }
@@ -199,13 +200,13 @@ export async function getDoctorSessionSnapshot(
   } else if (
     (status === DoctorSessionStatus.NOT_STARTED || status === DoctorSessionStatus.OFFLINE)
     && scheduledStartAt
-    && now.getTime() > scheduledStartAt.getTime()
+    && alignedNowMs > scheduledStartAt.getTime()
   ) {
-    lateStartMinutes = Math.max(0, Math.ceil((now.getTime() - scheduledStartAt.getTime()) / 60_000))
+    lateStartMinutes = Math.max(0, Math.ceil((alignedNowMs - scheduledStartAt.getTime()) / 60_000))
   }
 
   const activePauseMinutes = status === DoctorSessionStatus.PAUSED && session?.pausedAt
-    ? Math.max(1, Math.ceil((now.getTime() - session.pausedAt.getTime()) / 60_000))
+    ? Math.max(1, Math.ceil((alignedNowMs - session.pausedAt.getTime()) / 60_000))
     : 0
 
   const delayMinutes = Math.max(bufferMinutes, lateStartMinutes + totalPaused + activePauseMinutes)
@@ -258,8 +259,10 @@ export async function computeDoctorQueueProjection(
     throw new Error('Doctor profile was not found while projecting queue.')
   }
 
+  const alignedNowMs = Math.floor(now.getTime() / 60_000) * 60_000
+  const alignedNow = new Date(alignedNowMs)
   const avgMin = Math.max(5, doctor.averageConsultationMinutes || 15)
-  const doctorSession = await getDoctorSessionSnapshot(db, doctorId, queueDate, now, timeZone)
+  const doctorSession = await getDoctorSessionSnapshot(db, doctorId, queueDate, alignedNow, timeZone)
 
   const rows = await db.appointment.findMany({
     where: {
@@ -284,7 +287,7 @@ export async function computeDoctorQueueProjection(
   let activeRemainingMinutes = 0
   if (activeConsult) {
     const startedMs = activeConsult.consultationStartedAt?.getTime() ?? activeConsult.startTime.getTime()
-    activeRemainingMinutes = Math.max(2, Math.ceil((startedMs + avgMin * 60_000 - now.getTime()) / 60_000))
+    activeRemainingMinutes = Math.max(2, Math.ceil((startedMs + avgMin * 60_000 - alignedNowMs) / 60_000))
   }
 
   const orderedWaiting = sortQueueCandidates(
@@ -308,14 +311,14 @@ export async function computeDoctorQueueProjection(
       waitMinutes: 0,
       etaRangeMin: 0,
       etaRangeMax: 0,
-      estimatedStartTime: now,
-      etaUpdatedAt: now,
+      estimatedStartTime: alignedNow,
+      etaUpdatedAt: alignedNow,
     })
   }
 
-  const clinicTodayKey = getClinicDateKey(now, timeZone)
+  const clinicTodayKey = getClinicDateKey(alignedNow, timeZone)
   const isFutureSessionDate = doctorSession.sessionDate > clinicTodayKey
-  const baseClockMs = now.getTime()
+  const baseClockMs = alignedNowMs
   const sessionStartDelayMs = doctorSession.status === DoctorSessionStatus.NOT_STARTED && doctorSession.scheduledStartAt
     ? Math.max(0, new Date(doctorSession.scheduledStartAt).getTime() - baseClockMs)
     : 0
@@ -352,7 +355,7 @@ export async function computeDoctorQueueProjection(
       etaRangeMin,
       etaRangeMax,
       estimatedStartTime,
-      etaUpdatedAt: now,
+      etaUpdatedAt: alignedNow,
     })
   }
 

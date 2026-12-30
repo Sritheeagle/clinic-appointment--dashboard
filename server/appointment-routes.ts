@@ -996,7 +996,7 @@ export function createAppointmentRouter(prisma: PrismaClient) {
             ? {
               queuePosition: entryProj.queuePosition,
               waitMinutes: entryProj.waitMinutes,
-              estimatedStartTime: entry.estimatedStartTime ?? entryProj.estimatedStartTime,
+              estimatedStartTime: entryProj.estimatedStartTime ?? entry.estimatedStartTime,
               etaRangeMin: entryProj.etaRangeMin,
               etaRangeMax: entryProj.etaRangeMax,
               etaUpdatedAt: entryProj.etaUpdatedAt.toISOString(),

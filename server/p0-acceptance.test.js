@@ -1208,3 +1208,121 @@ test('P0-16: Full multi-clinic isolation (Admin/Reception/Doctor/Patient + guess
     server.close()
   }
 })
+
+test('P0-17: Appointments API and Queue API return identical minute-aligned server-derived ETA across delays and four roles', async () => {
+  const { computeDoctorQueueProjection } = await import('./queue.ts')
+  const t1 = new Date('2026-12-30T04:45:18.442Z')
+  const t2 = new Date('2026-12-30T04:45:18.474Z')
+  const waitId = randomUUID()
+  const activeId = randomUUID()
+  const docMockId = randomUUID()
+  const mockDb = {
+    doctorProfile: { findUnique: async () => ({ averageConsultationMinutes: 15, isAvailable: true }) },
+    doctorSchedule: { findUnique: async () => ({ startTime: new Date('1970-01-01T09:30:00.000Z'), endTime: new Date('1970-01-01T17:00:00.000Z') }) },
+    doctorSession: { findUnique: async () => ({ status: 'ONLINE', scheduledStartAt: new Date('2026-12-30T04:00:00.000Z'), actualStartAt: new Date('2026-12-30T04:45:00.000Z'), totalPausedMinutes: 0, pausedAt: null }) },
+    doctorQueueDay: { findUnique: async () => ({ delayBufferMinutes: 0 }) },
+    appointment: {
+      findMany: async () => [
+        { id: activeId, status: 'IN_CONSULTATION', isEmergency: false, queuePosition: 0, startTime: new Date('2026-12-30T04:30:00.000Z'), tokenNumber: 1, consultationStartedAt: new Date('2026-12-30T04:40:00.000Z'), createdAt: t1 },
+        { id: waitId, status: 'IN_QUEUE', isEmergency: false, queuePosition: 1, startTime: new Date('2026-12-30T04:45:00.000Z'), tokenNumber: 2, consultationStartedAt: null, createdAt: t1 },
+      ],
+    },
+  }
+  const p1 = await computeDoctorQueueProjection(mockDb, docMockId, new Date('2026-12-30T00:00:00.000Z'), t1, 'Asia/Kolkata')
+  const p2 = await computeDoctorQueueProjection(mockDb, docMockId, new Date('2026-12-30T00:00:00.000Z'), t2, 'Asia/Kolkata')
+  assert.equal(p1.entriesById.get(waitId)?.estimatedStartTime?.getTime(), p2.entriesById.get(waitId)?.estimatedStartTime?.getTime())
+  assert.equal(p1.entriesById.get(waitId)?.estimatedStartTime?.toISOString().endsWith(':00.000Z'), true)
+
+  const prisma = createStatefulClinicPrisma()
+  const { docId, specId, todayKey } = await seedClinicEnvironment(prisma)
+  const { server, baseUrl } = await startTestApp(prisma)
+  try {
+    const admin = await loginAs(baseUrl, 'admin-p0@clinic.test', 'AdminPass123!')
+    const staff = await loginAs(baseUrl, 'desk-p0@clinic.test', 'StaffPass123!')
+    const doctor = await loginAs(baseUrl, 'doc-p0@clinic.test', 'DocPass123!')
+    const patient = await loginAs(baseUrl, 'patient-p0@clinic.test', 'PatientPass123!')
+
+    const slots = await fetchDoctorAvailableSlots(baseUrl, specId, docId, todayKey)
+    assert.ok(slots.length >= 2)
+
+    const b1Res = await fetch(`${baseUrl}/api/reception/bookings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: staff.cookie },
+      body: JSON.stringify({
+        fullName: 'Walkin One',
+        specialtyId: specId,
+        doctorId: docId,
+        appointmentDate: todayKey,
+        startTime: slots[0].startTime,
+        source: 'WALKIN',
+        paymentMethod: 'CASH',
+      }),
+    })
+    assert.equal(b1Res.status, 201)
+    const firstId = (await b1Res.json()).appointment.id
+
+    const b2Res = await fetch(`${baseUrl}/api/appointments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: patient.cookie },
+      body: JSON.stringify({ specialtyId: specId, doctorId: docId, appointmentDate: todayKey, startTime: slots[1].startTime }),
+    })
+    assert.equal(b2Res.status, 201)
+    const secondId = (await b2Res.json()).appointment.id
+    const secondRow = prisma.appointments.find((a) => a.id === secondId)
+    secondRow.status = 'IN_QUEUE'
+    secondRow.paymentStatus = 'PAID'
+    secondRow.tokenNumber = 2
+    // Inject intentionally stale DB estimatedStartTime (99 minutes earlier) to verify live projection takes precedence
+    secondRow.estimatedStartTime = new Date(Date.now() - 99 * 60_000)
+
+    const firstRow = prisma.appointments.find((a) => a.id === firstId)
+    firstRow.status = 'IN_QUEUE'
+
+    const startDocRes = await fetch(`${baseUrl}/api/doctor/session/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: doctor.cookie },
+      body: JSON.stringify({ status: 'ONLINE', doctorId: docId, sessionDate: todayKey }),
+    })
+    assert.equal(startDocRes.status, 200)
+
+    const callNextRes = await fetch(`${baseUrl}/api/doctor/call-next`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: doctor.cookie },
+      body: JSON.stringify({ queueDate: todayKey }),
+    })
+    assert.equal(callNextRes.status, 200)
+
+    const startConsultRes = await fetch(`${baseUrl}/api/appointments/${firstId}/status`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: doctor.cookie },
+      body: JSON.stringify({ status: 'IN_CONSULTATION' }),
+    })
+    assert.equal(startConsultRes.status, 200)
+
+    const completeRes = await fetch(`${baseUrl}/api/doctor/records`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: doctor.cookie },
+      body: JSON.stringify({ appointmentId: firstId, symptoms: 'Fever', diagnosis: 'Viral', prescriptions: 'Paracetamol' }),
+    })
+    assert.equal(completeRes.status, 201)
+
+    // Sequentially read Patient (/api/appointments) then 50ms later Staff/Doctor/Admin (/api/queue/today)
+    const patientAppts = await (await fetch(`${baseUrl}/api/appointments?date=${todayKey}`, { headers: { cookie: patient.cookie } })).json()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const staffQueue = await (await fetch(`${baseUrl}/api/queue/today?date=${todayKey}`, { headers: { cookie: staff.cookie } })).json()
+    const docQueue = await (await fetch(`${baseUrl}/api/queue/today?date=${todayKey}`, { headers: { cookie: doctor.cookie } })).json()
+    const adminQueue = await (await fetch(`${baseUrl}/api/queue/today?date=${todayKey}`, { headers: { cookie: admin.cookie } })).json()
+
+    const patItem = patientAppts.appointments.find((a) => a.id === secondId)
+    const staffItem = staffQueue.queue.find((a) => a.id === secondId)
+    const docItem = docQueue.queue.find((a) => a.id === secondId)
+    const adminItem = adminQueue.queue.find((a) => a.id === secondId)
+
+    assert.ok(patItem?.estimatedStartTime)
+    assert.equal(Date.parse(patItem.estimatedStartTime), Date.parse(staffItem.estimatedStartTime))
+    assert.equal(Date.parse(docItem.estimatedStartTime), Date.parse(staffItem.estimatedStartTime))
+    assert.equal(Date.parse(adminItem.estimatedStartTime), Date.parse(staffItem.estimatedStartTime))
+  } finally {
+    server.close()
+  }
+})

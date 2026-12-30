@@ -1,72 +1,70 @@
-# P0 Implementation & Verification Report (`dev/clinical-reliability-v2`)
+# P0 Implementation & CI Failure Remediation Report (`dev/clinical-reliability-v2`)
 
-**Base Commit Audited Previously:** `843ba7d331144bc0ff0791e905c171668d7db31d`  
+**Audited Failed CI Commit:** `708b6e8` (`GitHub Actions Run #61`, Run ID `52714109031`, Job `verify` `163143304860`)  
 **Main Branch:** `b87b17b` (untouched; no merge, no push, no production deployment)  
-**Verification Date:** 2026-12-30
+**Verification Date (UTC):** 2026-12-30  
 
 ---
 
-## P0-1 through P0-4 Remediation Status Table
+## 1. GitHub Actions Run #61 Failure Analysis (`52714109031`)
 
-| Gate | Status | Summary of Code Fix & Database/UI Guarantees | Executed Proof |
-| --- | --- | --- | --- |
-| **P0-1: Web + Cash Walk-In Double Booking** | **`PASS`** | Eliminated `WALKIN` bypass for reserved slots in [server/booking.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/booking.ts); separated dedicated `WALKIN_QUEUE` mode (`walkInDailyCapacity` on `Clinic`, `isUnreservedWalkIn` on `Appointment`) in [prisma/schema.prisma](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/prisma/schema.prisma), [server/slots.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/slots.ts), [server/reception-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/reception-routes.ts), and [QueuePortal.jsx](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/src/components/QueuePortal.jsx); enforced PG partial unique index `clinic_appointments_active_slot_unique` in [migration.sql](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/prisma/migrations/20261229183000_clinic_p0_blocker_fixes/migration.sql). | `npm test` (`P0-13`, `P0-14`) + Live Neon PG 16 `[PG VERIFY PASS] P0-1_CONCURRENCY_HOLD_EXPIRY_DUP_AND_WALKIN_CAP: race=[201,409,409], wqOverflow=409`. |
-| **P0-2: GitHub Actions E2E ETA Failure** | **`PASS` *(Local & Live PG; CI push pending approval)*** | Preserved strict future-session start anchoring on tomorrow sessions (`DoctorSession` no longer auto-starts future days; `computeDoctorQueueProjection` anchors future `NOT_STARTED` sessions to `scheduledStartAt`) in [server/queue.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/queue.ts) & [server/appointment-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/appointment-routes.ts); fixed the objectively flawed immediate-decrement assumption on tomorrow's unstarted queue in [scripts/e2e.js](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/scripts/e2e.js) while verifying both future anchoring and same-day `ONLINE` active consult completion drop across all views. | `npm test` (`P0-15` fixed UTC/`Asia/Kolkata` fixtures) + Live Neon PG 16 `[PG VERIFY PASS] P0-2_FUTURE_ANCHOR_4ROLE_SYNC_AND_COMPLETION`. |
-| **P0-3: Cross-Clinic Data Leak (Shared DB)** | **`PASS`** | Scoped `GET /api/queue/today`, `GET /api/admin/users`, public `/clinic/config`, `/specialties`, `/slots`, patient/doctor/reception/admin/payment/cancellation/help-desk routes, and outbox reminder creation to `callerClinicId`; added `clinic_id` to `clinic_help_desk_tickets` in [server/admin-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/admin-routes.ts), [server/appointment-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/appointment-routes.ts), [server/payments.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/payments.ts), [server/cancellations.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/cancellations.ts), [server/reception-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/reception-routes.ts), [server/notifications/worker.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/notifications/worker.ts). | `npm test` (`P0-13`, `P0-16`) + Live Neon PG 16 `[PG VERIFY PASS] P0-3_FULL_4ROLE_CROSS_CLINIC_ISOLATION: denied all 10 guessed-ID/cross-tenant probes; ClinicB totalDoctors= 1`. |
-| **P0-4: Emergency Paid Priority** | **`PASS`** | Removed paid emergency priority booking from `createConfirmedAppointment`, `POST /api/appointments`, `POST /api/reception/bookings`, and WhatsApp keywords/buttons/legacy payloads (`EMERGENCY`, `URGENT`, `emergency_op`, `emg_doc:*`, mid-session trigger); replaced paid surcharge labels with clinic-approved `108 / 112` + direct Emergency Desk non-paid care guidance in [server/webhooks.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/webhooks.ts), [PatientPortal.jsx](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/src/components/PatientPortal.jsx), and [PublicPayPage.jsx](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/src/components/PublicPayPage.jsx). | `npm test` (`P0-4`, `P0-16`, `webhooks.test.js`) + Live Neon PG 16 `[PG VERIFY PASS] P0-4_EMERGENCY_GUIDANCE_NO_PAID_PRIORITY`. |
+* **Run URL:** `https://github.com/Sritheeagle/clinic-appointment--dashboard/actions/runs/52714109031`
+* **Job Outcomes on Commit `708b6e8`:**
+  * `verify` (`163143304860`): Steps `[1]..[7]` = `success` (including `Install`, `Generate Prisma client`, `Run unit tests`); Step `[8] Run isolated end-to-end workflow` = `failure` (`exit 1`); Steps `[9] Lint and build` & `[10] Docker` = `skipped`.
+  * `deploy` (`163143783338`): `skipped`.
+* **Exact Failing Assertion (`scripts/e2e.js:513:12`):**
+  ```text
+  AssertionError [ERR_ASSERTION]: Queue API and appointments API must return identical server-derived ETA.
+      code: 'ERR_ASSERTION'
+      operator: 'strictEqual'
+      actual:   1798688718442
+      expected: 1798688718474
+  ```
+* **Root Cause (32 ms drift + stale read preference):**
+  1. [server/appointment-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/appointment-routes.ts#L999) (`GET /api/appointments`) returned `entry.estimatedStartTime ?? entryProj.estimatedStartTime`, preferring the stale persisted `estimatedStartTime` written during `POST /api/doctor/records` (`recalculateQueue` at `.442 ms`) instead of the live projection, whereas `GET /api/queue/today` returned `proj?.estimatedStartTime ?? appointment.estimatedStartTime` computed at `.474 ms` (`32 ms` later).
+  2. [server/queue.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/queue.ts#L163-L355) (`getDoctorSessionSnapshot` & `computeDoctorQueueProjection`) computed `estimatedStartTime = new Date(baseClockMs + waitMinutes * 60_000)` from unquantized millisecond `now.getTime()`, leaking sub-second millisecond offsets across consecutive API calls.
+  3. Additionally, [migration.sql](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/prisma/migrations/20261229183000_clinic_p0_blocker_fixes/migration.sql) lacked non-destructive duplicate-slot conflict preservation when upgrading dirty migration-15 databases that already had overlapping `(doctor_id, start_time)` active rows.
 
----
-
-## Overall Readiness Verdicts (Evaluated Separately)
-
-* **Synthetic Demo Readiness:** **`READY FOR CONTROLLED DEMO`** — All 4 P0 engineering gates are resolved, `npm run lint` (`exit 0`), `npm run build` (`exit 0`), `npm test` (`68/68 PASS`), clean 16-migration PostgreSQL 16 deploy + live PG 16 P0 verification (`exit 0`), and 4-role headless Chrome UAT (`0` runtime console errors) all pass.
-* **Real-Clinic Pilot Readiness:** **`NOT READY` (`BLOCKED` on External Credentials, CI Push & Sign-Off)** — Live external Test Mode credentials and human operational sign-off remain pending (see Open Blockers below).
-
----
-
-## Code Diff Summary (20 Modified Files + 1 New Migration)
-
-```
-prisma/schema.prisma                   |   4 +   (walkInDailyCapacity, isUnreservedWalkIn, HelpDeskTicket.clinicId)
-prisma/migrations/20261229183000_clinic_p0_blocker_fixes/migration.sql (new partial unique index + DDL)
-scripts/e2e.js                         | 107 +-  (preserve tomorrow anchoring; test same-day ONLINE completion ETA drop)
-server/admin-routes.ts                 | 175 +-  (complete clinicId isolation + walkInDailyCapacity policy)
-server/appointment-routes.ts           | 110 +-  (public/queue/session/reschedule/skip/requeue/help-desk clinicId + P0-4 block)
-server/audit.ts                        |   4 +   (walkInDailyCapacity on ClinicPolicyConfig)
-server/booking.ts                      | 101 +-  (strict explicit slot lock, dedicated WALKIN_QUEUE cap, P0-4 guard)
-server/cancellations.ts                |  26 +   (callerClinicId enforcement on session cancel/reschedule)
-server/notifications/worker.ts         |   2 +   (clinicId preserved on reminder outbox inserts)
-server/payments.ts                     |  61 +-  (callerClinicId enforcement across all payment & receipt endpoints)
-server/queue.ts                        |  33 +-  (same-day active tick-down, tomorrow session anchoring, clinic checks)
-server/reception-routes.ts             |  52 +-  (walkInMode RESERVED_SLOT vs WALKIN_QUEUE, clinic isolation, P0-4 guard)
-server/slots.ts                        |  14 +-  (clinicId filter + exclude unreserved walk-in queue from slot blocks)
-server/webhooks.ts                     | 198 +-  (non-paid human emergency guidance + mid-session emergency + clinicId)
-server/doctor-patient-workflow.test.js |  12 +-  (mock fidelity for reservedUntil/NOT/where.id.in/isUnreservedWalkIn)
-server/p0-acceptance.test.js           | 394 +   (new P0-13..P0-16 regression suites)
-server/webhooks.test.js                |  34 +-  (updated emergency guidance + zero paid triage assertions)
-src/components/AdminSettingsPanel.jsx  |   6 +   (walkInDailyCapacity input)
-src/components/PatientPortal.jsx       |   8 +-  (108/112 non-paid emergency notice, standard OP fee display)
-src/components/PublicPayPage.jsx       |   3 +-  (standard OP label)
-src/components/QueuePortal.jsx         |  70 +-  (Next Open Slot vs Dedicated Walk-In Queue UI + search mapping fix)
-```
+* **Root Fix Applied (No Tests Disabled or Weakened):**
+  * [server/appointment-routes.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/appointment-routes.ts#L999): Changed `GET /api/appointments` to return `entryProj.estimatedStartTime ?? entry.estimatedStartTime` symmetrically with `GET /api/queue/today`.
+  * [server/queue.ts](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/queue.ts#L163-L355): Aligned projection clocks to exact minute boundaries (`alignedNowMs = Math.floor(now.getTime() / 60_000) * 60_000`), removing millisecond jitter between `POST /api/doctor/records`, `GET /api/queue/today`, and `GET /api/appointments`.
+  * [migration.sql](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/prisma/migrations/20261229183000_clinic_p0_blocker_fixes/migration.sql): Added help-desk `clinic_id` user backfill plus non-destructive conflict preservation (`is_unreserved_walk_in = true`, `disruption_reason = 'PRE_MIGRATION_DUPLICATE_SLOT_CONFLICT'`, `PRE_MIGRATION_DUPLICATE_SLOT_CONFLICT` state event in `clinic_appointment_state_events`) before creating `clinic_appointments_active_slot_unique`.
+  * [server/p0-acceptance.test.js](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/server/p0-acceptance.test.js): Added `P0-17` regression test asserting zero millisecond drift and strict `estimatedStartTime` parity across `/api/appointments`, `/api/queue/today`, stale DB overrides, and all 4 roles.
 
 ---
 
-## Remaining Open Blockers (External & Operational)
+## 2. Verification Gates & Status Summary
 
-1. **`BLOCKED` — Razorpay Test Mode Live Credentials:** Configure regenerated Test Mode `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (backend host env) and matching `VITE_RAZORPAY_KEY_ID` (frontend build env). See [REDACTED_CONFIG_REPORT.md](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/REDACTED_CONFIG_REPORT.md).
-2. **`BLOCKED` / `PARTIAL` — Meta WhatsApp Sandbox Credentials:** Configure `META_ACCESS_TOKEN`, `META_PHONE_NUMBER_ID`, `META_WABA_ID`, `META_GRAPH_API_VERSION`, `META_VERIFY_TOKEN`, `META_APP_SECRET`, and the four `META_TEMPLATE_*` variables, then flip `WHATSAPP_SIMULATED_MODE=false` for sandbox verification.
-3. **`PENDING` — Remote GitHub Actions CI Run:** Local commit is ready on `dev/clinical-reliability-v2`; push awaits explicit user approval.
-4. **`PENDING` — Clinic Owner & Head Receptionist Sign-Off:** Human walkthrough approval & 3-session pilot baseline remain pending before real-clinic launch.
+| Gate | Status | Executed Evidence |
+| --- | --- | --- |
+| **Lint & Build (`oxlint`, `prisma generate`, `tsc`, `vite build`)** | **`PASS`** | `npm run lint` (`exit 0`, 0 errors / 3 warnings), `npm run build` (`exit 0`, 1.30s Vite bundle). |
+| **Unit & P0 Acceptance Suite (`npm test`)** | **`PASS`** | **69 / 69 PASS**, 0 fail, 0 skipped (`exit 0`), including new `P0-17` ETA parity & `P0-13..P0-16` suites. |
+| **Migration 16 — Clean Install (Empty DB -> 1..16)** | **`PASS`** | Applied all 16 migrations to empty `clinic_mig_clean` (Neon PG 16.16); `prisma migrate status` reports up to date (`exit 0`). |
+| **Migration 16 — Dirty Upgrade (Seeded Migration 15 -> 16)** | **`PASS`** | Seeded overlapping active `WEB` + `WALKIN` pair + Clinic B help-desk ticket into `clinic_mig_upgrade`; `prisma migrate deploy` preserved `2/2` rows (`0` deletions), flagged conflict via `PRE_MIGRATION_DUPLICATE_SLOT_CONFLICT`, backfilled `clinic_id`, and rejected post-migration duplicate reserved inserts (`exit 0`). |
+| **Real PostgreSQL P0 + Run #61 E2E Parity (`p0-pg-reverify.mjs`)** | **`PASS`** | Executed on isolated Neon PG 16.16 (`clinic_p0_e2e_qa`, `Asia/Kolkata`, Node `v24.22.1`): P0-1 concurrency `[201,409,409]`, future-session anchoring (`2026-12-31T04:00:00.000Z` exact parity `tApptAfter === tQueueAfter`), same-day completion ETA shrink (`09:21:00Z -> 09:07:00Z` with 45ms sequential parity), 4-role sync, P0-3 10-probe cross-clinic denial, P0-4 non-paid emergency guidance (`exit 0`). |
+| **4-Role Synthetic UI Walkthrough (`capture-dashboards.mjs`)** | **`PASS`** | Booking ID `eaf98db6-6872-4902-b4f2-78f7f21ea478` (`Token #1`): verified synchronized Token `#1` & ETA across Patient, Reception, Doctor, and Admin dashboards with `0` browser runtime errors (`exit 0`). |
+| **Local Docker / Postgres 17 Daemon & Container Build** | **`BLOCKED`** | `docker info` exited `1` (Docker Desktop daemon offline on Windows host) and no local PostgreSQL 17 server installed (`False`). Staging PostgreSQL ran against isolated Neon PG 16.16 (`steep-art-77136749`); container build (`Docker` job #10) must be verified by GitHub Actions after approved dev push. |
 
 ---
 
-## Artifacts & Updated 4-Role Walkthrough Screenshots
+## 3. Separate External Integration & Pilot Readiness Blockers
 
-* Raw Test & Neon PG 16 Logs: [TEST_RESULTS.txt](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/TEST_RESULTS.txt)
-* Redacted Env & Unblock Checklist: [REDACTED_CONFIG_REPORT.md](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/REDACTED_CONFIG_REPORT.md)
-* Updated 4-Role Headless Chrome UAT (`b738d3fa-e2a4-4ce1-b940-f1451bb343d7`, `Token #1`, `0` console errors):
-  * [Patient Dashboard](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/p0-final/01-patient-dashboard.png)
-  * [Reception Desk](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/p0-final/02-reception-dashboard.png)
-  * [Doctor Dashboard](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/p0-final/03-doctor-dashboard.png)
-  * [Admin Overview](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/p0-final/04-admin-dashboard.png)
+1. **`BLOCKED` — Razorpay Test Mode Live API Verification:** Local `.env` Test Mode keys returned `HTTP 401 Authentication failed` on `https://api.razorpay.com/v1/orders` in prior staging checks, and `RAZORPAY_WEBHOOK_SECRET` is unset locally. Live Test Mode order/capture/webhook/refund verification remains **BLOCKED** until valid regenerated Test Mode credentials are configured in Render/staging env.
+2. **`BLOCKED` / `PARTIAL` — Meta WhatsApp Business Sandbox Verification:** Outbound messages currently run in `WHATSAPP_SIMULATED_MODE=true`. Live Meta sandbox delivery, template rendering, and signed webhook verification remain **BLOCKED** (marked `PARTIAL` in simulation) until `META_*` sandbox credentials are configured and `WHATSAPP_SIMULATED_MODE=false` is tested with approved numbers.
+3. **`PENDING` — Remote GitHub Actions CI & Operational Sign-Off:** Remote `verify` CI green run on `dev/clinical-reliability-v2` (including CI PostgreSQL 17 & Docker job) awaits approval to push, and clinic owner + receptionist human sign-off remains pending.
+
+## 4. Overall Readiness Verdicts
+
+* **Synthetic / Local + Neon PG 16 Staging Readiness:** **`READY FOR CI PUSH REVIEW`** (all local unit/P0/migration/UI checks pass after the fix).
+* **Real-Clinic Pilot Readiness:** **`NOT READY` (`BLOCKED` on Remote GitHub CI Verification, Live Razorpay Test Mode Keys, Live Meta WhatsApp Sandbox Credentials, and Human Owner/Receptionist Sign-Off).**
+
+---
+
+## 5. Four-Role Synthetic UAT Screenshots (Post CI-Fix, Booking `eaf98db6-6872-4902-b4f2-78f7f21ea478`, Token `#1`)
+
+* [Patient Dashboard](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/ci-fix/01-patient-dashboard.png)
+* [Reception Dashboard](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/ci-fix/02-reception-dashboard.png)
+* [Doctor Dashboard](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/ci-fix/03-doctor-dashboard.png)
+* [Admin Dashboard](file:///C:/Users/rajub/.gemini/antigravity/brain/0aaa57e5-103e-4bd5-acf5-01a2cd5cf924/screenshots/ci-fix/04-admin-dashboard.png)
+* Detailed Logs & Exit Codes: [TEST_RESULTS.txt](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/TEST_RESULTS.txt)
+* Redacted Config & Blocker Matrix: [REDACTED_CONFIG_REPORT.md](file:///c:/Users/rajub/.copilot/chats/85d6f852-20d2-4457-ab61-f95f61f75de4/clinic-app/REDACTED_CONFIG_REPORT.md)
