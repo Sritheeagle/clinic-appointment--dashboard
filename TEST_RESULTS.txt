@@ -88,10 +88,28 @@ Synthetic uncut workflow Booking ID: eaf98db6-6872-4902-b4f2-78f7f21ea478 (Token
   Runtime console errors: 0 []
 
 ========================================================================
-6. DOCKER / ENVIRONMENT LIMITS & UNRESOLVED EXTERNAL BLOCKERS
+6. GITHUB ACTIONS RUN #62 VERIFICATION (COMMIT 67cfbde)
 ========================================================================
-  - docker info -> exit 1 (//./pipe/dockerDesktopLinuxEngine unavailable; Docker Desktop daemon offline locally)
-  - Local PostgreSQL 17 service: not installed locally (C:\Program Files\PostgreSQL\17 = False)
-  - Therefore local Docker image build & Dockerized PG 17 E2E were not executed locally; PG verification used isolated Neon PostgreSQL 16.16 (`steep-art-77136749`). CI PostgreSQL 17 + Docker job will run on GitHub Actions upon approved push.
+Workflow Run URL: https://github.com/Sritheeagle/clinic-appointment--dashboard/actions/runs/52719160004
+Branch: dev/clinical-reliability-v2 | Commit: 67cfbdeac6dacf7abb84050be551f99d3071ad0b
+Jobs:
+  - verify (163160275851): COMPLETED SUCCESSFULLY (1m 37s)
+    * Run unit tests: 69 / 69 PASS (0 fail, 0 cancelled, 0 skipped, 7383.08ms)
+    * Run isolated end-to-end workflow (PG 17 @ 127.0.0.1:5432/clinic_e2e_test): SUCCESS
+      - Applied all 16 migrations (20261206185000 .. 20261229183000_clinic_p0_blocker_fixes)
+      - PASS system health, PostgreSQL connectivity, and clinic_payments FK verification
+      - PASS role login, JWT session cookies, admin doctor create/read/update, and duplicate rejection
+      - PASS slot availability, patient booking, token assignment, and patient data isolation
+      - PASS doctor queue access, status transitions, wait-time persistence, and admin analytics
+      - PASS visit records, returning-patient alerts, doctor-scoped history, and safe CSV export
+      - SKIP WhatsApp delivery: provider credentials are intentionally disabled; no external messages were sent
+    * Lint and build: SUCCESS (3s)
+    * Build, test, and lint in Docker: SUCCESS (51s)
+  - deploy (163161230739): SKIPPED
+
+========================================================================
+7. UNRESOLVED EXTERNAL BLOCKERS
+========================================================================
+  - Local workstation limits: docker info -> exit 1 (Docker Desktop offline); no local PG 17 installed (verified in CI #62 above).
   - External Blocker 1 (Razorpay Test Mode): BLOCKED (local `.env` Test credentials previously failed HTTP 401; `RAZORPAY_WEBHOOK_SECRET` unset locally).
   - External Blocker 2 (Meta WhatsApp Sandbox): BLOCKED / PARTIAL (tests run in `WHATSAPP_SIMULATED_MODE=true`; live `META_*` secrets missing).

@@ -43,20 +43,20 @@
 | **Migration 16 — Dirty Upgrade (Seeded Migration 15 -> 16)** | **`PASS`** | Seeded overlapping active `WEB` + `WALKIN` pair + Clinic B help-desk ticket into `clinic_mig_upgrade`; `prisma migrate deploy` preserved `2/2` rows (`0` deletions), flagged conflict via `PRE_MIGRATION_DUPLICATE_SLOT_CONFLICT`, backfilled `clinic_id`, and rejected post-migration duplicate reserved inserts (`exit 0`). |
 | **Real PostgreSQL P0 + Run #61 E2E Parity (`p0-pg-reverify.mjs`)** | **`PASS`** | Executed on isolated Neon PG 16.16 (`clinic_p0_e2e_qa`, `Asia/Kolkata`, Node `v24.22.1`): P0-1 concurrency `[201,409,409]`, future-session anchoring (`2026-12-31T04:00:00.000Z` exact parity `tApptAfter === tQueueAfter`), same-day completion ETA shrink (`09:21:00Z -> 09:07:00Z` with 45ms sequential parity), 4-role sync, P0-3 10-probe cross-clinic denial, P0-4 non-paid emergency guidance (`exit 0`). |
 | **4-Role Synthetic UI Walkthrough (`capture-dashboards.mjs`)** | **`PASS`** | Booking ID `eaf98db6-6872-4902-b4f2-78f7f21ea478` (`Token #1`): verified synchronized Token `#1` & ETA across Patient, Reception, Doctor, and Admin dashboards with `0` browser runtime errors (`exit 0`). |
-| **Local Docker / Postgres 17 Daemon & Container Build** | **`BLOCKED`** | `docker info` exited `1` (Docker Desktop daemon offline on Windows host) and no local PostgreSQL 17 server installed (`False`). Staging PostgreSQL ran against isolated Neon PG 16.16 (`steep-art-77136749`); container build (`Docker` job #10) must be verified by GitHub Actions after approved dev push. |
+| **Local Docker / Remote CI PG 17 & Container Build** | **`PASS` *(CI Run #62)* / `BLOCKED` *(Local Host)*** | GitHub Actions Run `#62` (`52719160004` on `67cfbde`) completed **`verify`** (`1m 37s`): Unit tests (`69/69`), PG 17 isolated E2E (`exit 0`, all 16 migrations + 5 suites PASS), `Lint and build`, and `Build, test, and lint in Docker` (`51s`). `deploy` job was **skipped**. (Docker Desktop daemon remains offline on the local Windows workstation.) |
 
 ---
 
 ## 3. Separate External Integration & Pilot Readiness Blockers
 
 1. **`BLOCKED` — Razorpay Test Mode Live API Verification:** Local `.env` Test Mode keys returned `HTTP 401 Authentication failed` on `https://api.razorpay.com/v1/orders` in prior staging checks, and `RAZORPAY_WEBHOOK_SECRET` is unset locally. Live Test Mode order/capture/webhook/refund verification remains **BLOCKED** until valid regenerated Test Mode credentials are configured in Render/staging env.
-2. **`BLOCKED` / `PARTIAL` — Meta WhatsApp Business Sandbox Verification:** Outbound messages currently run in `WHATSAPP_SIMULATED_MODE=true`. Live Meta sandbox delivery, template rendering, and signed webhook verification remain **BLOCKED** (marked `PARTIAL` in simulation) until `META_*` sandbox credentials are configured and `WHATSAPP_SIMULATED_MODE=false` is tested with approved numbers.
-3. **`PENDING` — Remote GitHub Actions CI & Operational Sign-Off:** Remote `verify` CI green run on `dev/clinical-reliability-v2` (including CI PostgreSQL 17 & Docker job) awaits approval to push, and clinic owner + receptionist human sign-off remains pending.
+2. **`BLOCKED` / `PARTIAL` — Meta WhatsApp Business Sandbox Verification:** Outbound messages currently run in `WHATSAPP_SIMULATED_MODE=true`. Live Meta sandbox delivery, template rendering, and signed webhook verification remain **BLOCKED** (marked `PARTIAL` in simulation; `SKIP` in CI E2E) until `META_*` sandbox credentials are configured and `WHATSAPP_SIMULATED_MODE=false` is tested with approved numbers.
+3. **`PENDING` — Operational Sign-Off:** Clinic owner + head receptionist walkthrough sign-off and 3-session pilot baseline remain pending before any real-clinic pilot.
 
 ## 4. Overall Readiness Verdicts
 
-* **Synthetic / Local + Neon PG 16 Staging Readiness:** **`READY FOR CI PUSH REVIEW`** (all local unit/P0/migration/UI checks pass after the fix).
-* **Real-Clinic Pilot Readiness:** **`NOT READY` (`BLOCKED` on Remote GitHub CI Verification, Live Razorpay Test Mode Keys, Live Meta WhatsApp Sandbox Credentials, and Human Owner/Receptionist Sign-Off).**
+* **CI / Synthetic / Isolated PG Staging Readiness:** **`READY FOR STAGING SANDBOX SETUP`** (GitHub Actions CI Run `#62` green across PG 17 E2E & Docker, unit suite `69/69` pass, and clean/dirty Migration 16 upgrades pass).
+* **Real-Clinic Pilot Readiness:** **`NOT READY` (`BLOCKED` on Live Razorpay Test Mode Keys, Live Meta WhatsApp Sandbox Credentials, and Human Owner/Receptionist Sign-Off).**
 
 ---
 
